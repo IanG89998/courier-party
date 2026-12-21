@@ -1,0 +1,24 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "x86",
+      "displayName": "Windows 32-bit",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/build"
+    },
+    {
+      "name": "x86-lab",
+      "displayName": "Windows 32-bit, test hooks (test copies only)",
+      "inherits": "x86",
+      "binaryDir": "${sourceDir}/build-lab",
+      "cacheVariables": { "NVCOOP_LAB": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "x86", "configuration": "Debug" },
+    { "name": "release", "configurePreset": "x86", "configuration": "Release" },
+    { "name": "lab", "configurePreset": "x86-lab", "configuration": "Release" }
+  ]
+}
