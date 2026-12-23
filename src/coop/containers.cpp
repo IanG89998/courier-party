@@ -3,6 +3,7 @@
 #include "coop/containers.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <tuple>
 
@@ -21,6 +22,41 @@ namespace coop
             if (count != 0)
                 out.push_back({std::get<0>(kind), static_cast<int32_t>(count), std::get<1>(kind), std::get<2>(kind)});
         return out;
+    }
+
+    int32_t TotalOf(const std::vector<net::ItemCount>& items, uint32_t item)
+    {
+        int64_t total = 0;
+        for (const net::ItemCount& i : items)
+            if (i.item == item)
+                total += i.count;
+        return static_cast<int32_t>(std::clamp<int64_t>(total, INT32_MIN, INT32_MAX));
+    }
+
+    ContainerTake PlanContainerTake(const std::vector<net::ItemCount>& have, const net::ItemCount& want)
+    {
+        ContainerTake plan;
+        plan.missing = want.count < 0 ? -want.count : 0;
+        std::vector<net::ItemCount> stacks;
+        for (const net::ItemCount& i : have)
+            if (i.item == want.item && i.count > 0)
+                stacks.push_back(i);
+        auto distance = [&want](const net::ItemCount& i) {
+            return std::make_pair(i.mods != want.mods, std::abs(static_cast<int>(i.health) - want.health));
+        };
+        std::stable_sort(stacks.begin(), stacks.end(),
+            [&](const net::ItemCount& a, const net::ItemCount& b) { return distance(a) < distance(b); });
+        for (net::ItemCount& i : stacks)
+        {
+            int32_t n = std::min(i.count, plan.missing);
+            if (n <= 0)
+                break;
+            i.count = -n;
+            plan.removes.push_back(i);
+            plan.taken += n;
+            plan.missing -= n;
+        }
+        return plan;
     }
 
     std::vector<net::ItemCount> MovesWithPlayer(const std::vector<net::ItemCount>& boxBefore,

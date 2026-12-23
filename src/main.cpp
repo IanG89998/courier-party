@@ -7,6 +7,7 @@
 #include "coop/activator_uses.h"
 #include "coop/clock.h"
 #include "coop/coop.h"
+#include "coop/held_spot.h"
 #include "coop/copy_kill.h"
 #include "coop/vats_feel.h"
 #include "coop/game_mode.h"
@@ -19,9 +20,11 @@
 #include "coop/rtm_ini.h"
 #include "speech.h"
 #include "display.h"
+#include "video_textures.h"
 #include "voice_out.h"
 #include "game/steam.h"
 #include "crash.h"
+#include "memory_watch.h"
 #include "dll_blocker.h"
 #include "dev/commands.h"
 #include "dev/lab_channel.h"
@@ -31,22 +34,68 @@
 #include "dev/second_copy.h"
 #ifdef NVCOOP_LAB
 #include "dev/focus_input.h"
+#include "dev/heap_watch.h"
+#include "dev/mem_map.h"
+#include "dev/video_watch.h"
+#include "dev/talk_lab.h"
 #include "dev/test_documents.h"
 #include "dev/test_mute.h"
 #include "dev/test_window.h"
 #endif
 #include "coop/party_perks.h"
+#include "coop/scripted_holds.h"
 #include "game/addresses.h"
 #include "game/far_cells.h"
 #include "game/far_interior.h"
+#include "game/heap_guard.h"
+#include "game/physics_guard.h"
+#include "game/sweep_check.h"
+#include "game/second_world.h"
+#include "game/scene_graph.h"
+#include "game/shot_world.h"
 #include "game/npc_takes.h"
 #include "game/load_items.h"
+#include "game/load_level.h"
+#include "dev/half_loaded.h"
 #include "coop/container_guard.h"
 #include "game/game.h"
 #include "game/escape_menu.h"
 #include "game/level_up.h"
 #include "game/perk_menu.h"
+#include "game/helmet_guard.h"
+#include "game/attach_lock.h"
+#include "game/cell_lock.h"
+#include "game/light_queue_guard.h"
+#include "game/walk_guard.h"
+#include "game/navmesh_guard.h"
+#include "game/ground_guard.h"
+#include "game/follower_guard.h"
+#include "game/move_guard.h"
+#include "game/area_warp.h"
+#include "game/built_cells.h"
+#include "game/form_ids.h"
+#include "game/region_guard.h"
+#include "game/combat_group_guard.h"
+#include "game/body_swap_guard.h"
+#include "game/copy_guard.h"
+#include "game/weapon_guard.h"
+#include "game/idle_guard.h"
 #include "game/patrol_guard.h"
+#include "game/swim_table.h"
+#include "game/script_guard.h"
+#include "game/cell_wait.h"
+#include "game/task_cancel.h"
+#include "game/talk_end.h"
+#include "game/texture_table.h"
+#include "game/device_back.h"
+#include "game/purge_guard.h"
+#include "game/vertex_buffers.h"
+#include "game/phys_watch.h"
+#include "game/task_watch.h"
+#include "game/water_list.h"
+#include "game/physics_list.h"
+#include "game/child_finished.h"
+#include "game/engine_guards.h"
 #include "game/reload_guard.h"
 #include "game/remove_all_items.h"
 #include "game/inspector.h"
@@ -60,17 +109,28 @@
 #include "game/terminals.h"
 #include "game/activations.h"
 #include "game/mines.h"
+#include "game/havok.h"
 #include "game/items.h"
 #include "game/progress.h"
 #include "game/dialogue.h"
+#include "game/disguise.h"
+#include "game/pickpocket.h"
 #include "game/sleepwait.h"
 #include "game/steam.h"
 #include "game/quests.h"
+#include "game/party_items.h"
+#include "game/screen.h"
 #include "game/npcs.h"
 #include "game/standins.h"
+#include "game/gates.h"
+#include "game/triggers.h"
+#include "game/friend_progress.h"
 #include "log.h"
 #include "version.h"
 #include "plugin.h"
+#include "mark_key.h"
+#include "video.h"
+#include "recorder_rows.h"
 
 #include <algorithm>
 #include <shlobj.h>
@@ -107,6 +167,7 @@
     game::Dialogue g_dialogue;
     game::Inspector g_inspector;
     game::Mirror g_mirror;
+    coop::ScriptedHolds g_scriptedHolds;
     bool g_cutscene = false;
     bool g_waitForHostLoad = false;
     void FollowHostSaves(uint32_t now);
@@ -135,6 +196,9 @@
     float MaxHitDistance() { return game::LoadedReach() * 1.5f; }
 
     coop::ThreatTable g_threats;
+#ifdef NVCOOP_LAB
+    uint32_t g_labZeroUntil = 0;
+#endif
 
     coop::KillCredits g_killCredits;
     std::set<uint32_t> g_lootedBodies;
@@ -149,8 +213,16 @@
     uint8_t g_partyPerksLogged = 0xFF, g_othersPerksLogged = 0xFF;
     bool g_fovAfterLoad = false;
 
-    struct HeldTo { uint8_t player; TESObjectREFR* target; };
+    struct HeldTo { uint8_t player; TESObjectREFR* target; uint32_t at; };
     std::map<uint32_t, HeldTo> g_forced;
+    struct Fought { uint8_t player; uint32_t at; };
+    constexpr uint32_t kTurnAgainMs = 2500;
+    constexpr uint32_t kFoughtMs = 3000;
+    constexpr uint32_t kTurnMs = 10000;    // how long an enemy's fight with the player it turns to is started again if it ends
+    std::map<uint32_t, Fought> g_fought;   // the player each enemy near us last fought, in the host's game
+    constexpr uint32_t kBackMs = 20000;    // how long after a revive the enemies of that fight can still be turned back
+    std::map<uint32_t, uint32_t> g_downFights;   // enemies with a player down in their fight, and when last
+    std::map<uint32_t, uint32_t> g_turning;   // enemies we turn to another player, and since when
     struct FriendKill { coop::CopyKill kill; uint32_t since = 0; };
     std::map<uint32_t, FriendKill> g_friendKills;
     constexpr size_t kMaxFriendKills = 64;
@@ -210,10 +282,10 @@ namespace
         return folder.substr(0, folder.find_last_of("\\/") + 1);
     }
 
+std::string PlayerSettingsPath() { return PluginFolder() + "..\\..\\config\\NVCoop.ini"; }
+
 namespace
 {
-
-    std::string PlayerSettingsPath() { return PluginFolder() + "..\\..\\config\\NVCoop.ini"; }
 
     std::string g_pausingMenus;
 
@@ -761,7 +833,8 @@ namespace
                 std::string name = ours && *game::Name(ours) ? game::Name(ours) : "Companion";
                 std::string doing = leader == net::kCompanionWaiting ? "waiting" : leader == g_coop.MyPlayerId() ?
                     "following you" : "following " + g_coop.NameOf(leader);
-                if (game::AskChoice(name + " (" + doing + ")", {"Follow me", "Wait here", "Talk", "Cancel"},
+                if (game::AskChoice(name + " (" + doing + ")", {"Follow me", "Wait here", "Trade", "Talk",
+                    "Cancel"},
                     kCompanionQuestion))
                     g_companionAsked = ref;
             }
@@ -778,6 +851,12 @@ namespace
         else if (choice == 1)
             g_coop.OrderCompanion(ref, net::CompanionOrderKind::Wait);
         else if (choice == 2)
+        {
+            // the game's own trade line only works for our own companions, and here they aren't: the host's has them
+            if (TESObjectREFR* ours = g_npcs.OurRefOf(ref))
+                game::OpenContainerScreen(ours, game::kScreenCompanion);
+        }
+        else if (choice == 3)
         {
             g_dialogue.AllowTalk(ref, now + 15000);
             if (TESObjectREFR* ours = g_npcs.OurRefOf(ref))
@@ -1099,6 +1178,10 @@ namespace
             LOG_INFO("Chat panel: preview off (a game loaded)");
         }
         g_forced.clear();
+        g_fought.clear();
+        g_turning.clear();
+        g_downFights.clear();
+        game::KeepNoTargets();
         g_threats.Clear();
         g_killCredits.Clear();
         g_friendKills.clear();
@@ -1139,6 +1222,7 @@ namespace
             game::Notify("NVCoop couldn't start, see NVCoop.log");
             return;
         }
+        StandAfterLoad();
         game::CheckMoverMap();
         if (!g_madeBeforeLoad.empty())
             LOG_DEBUG("Made characters after the load:%s", game::DescribeRefs(g_madeBeforeLoad).c_str());
@@ -1502,6 +1586,7 @@ namespace
 
     void LetGo(uint32_t enemy)
     {
+        game::KeepTarget(enemy, nullptr);
         if (g_forced.erase(enemy))
             game::ForceTarget(game::LookupRef(enemy), nullptr);
     }
@@ -1529,8 +1614,12 @@ namespace
             if (a == game::Player() || g_standIns.IsStandIn(a) || game::IsDead(a) || game::IsTeammate(a))
                 continue;
             if (uint32_t target = game::CombatTarget(a))
-                if (int id = g_standIns.PlayerIdOf(game::LookupRef(target)); id >= 0)
+                if (int id = target == game::RefId(game::Player()) ? coop::kHostPlayerId :
+                    g_standIns.PlayerIdOf(game::LookupRef(target)); id >= 0)
+                {
                     ++enemies[static_cast<uint8_t>(id)];
+                    g_fought[game::RefId(a)] = {static_cast<uint8_t>(id), now};
+                }
         }
         for (const auto& [id, remote] : g_coop.Remotes())
             g_coop.SetFighting(id, enemies.count(id) > 0);
@@ -1549,12 +1638,14 @@ namespace
                 ++it;
                 continue;
             }
+            game::KeepTarget(it->first, nullptr);
             game::ForceTarget(game::LookupRef(it->first), nullptr);
             it = g_forced.erase(it);
         }
         if (!hosting)
         {
             g_threats.Clear();
+            game::KeepNoTargets();
             return;
         }
         if (!coop::IsDue(now, g_nextThreatLook))
@@ -1565,6 +1656,30 @@ namespace
             LetGo(enemy);
             g_threats.Forget(enemy);
         }
+        // an enemy whose player goes down turns to one who stands. The game either has it go on at the one who is down or
+        // ends its fight, so those are weighed too, hurt or not, and their fight is started again
+        auto isDown = [](uint8_t id) {
+            auto remote = g_coop.Remotes().find(id);
+            return id == coop::kHostPlayerId ? g_downed : remote != g_coop.Remotes().end() && remote->second.Downed();
+        };
+        // those already on one who stands are weighed as well, so they can go back to the other after a revive
+        bool someoneDown = g_downed || std::any_of(g_coop.Remotes().begin(), g_coop.Remotes().end(),
+            [](const auto& r) { return r.second.Downed(); });
+        for (auto it = g_fought.begin(); it != g_fought.end();)
+        {
+            if (now - it->second.at > kFoughtMs)
+            {
+                it = g_fought.erase(it);
+                continue;
+            }
+            if (someoneDown)
+                g_threats.Fights(it->first, now);
+            if (isDown(it->second.player))
+                g_turning[it->first] = now;
+            ++it;
+        }
+        std::erase_if(g_turning, [&](const auto& t) { return now - t.second > kTurnMs; });
+        std::erase_if(g_downFights, [&](const auto& d) { return now - d.second > kBackMs; });
         for (uint32_t enemy : g_threats.Enemies())
         {
             TESObjectREFR* e = game::LookupRef(enemy);
@@ -1575,20 +1690,24 @@ namespace
                 g_threats.Forget(enemy);
                 continue;
             }
-            if (game::IsTeammate(e) || !game::CombatTarget(e))
-            {
+            uint32_t fightsRef = game::CombatTarget(e);
+            bool fights = fightsRef != 0;
+            if (game::IsTeammate(e) || !fights)
                 LetGo(enemy);
+            if (game::IsTeammate(e) || (!fights && !g_turning.count(enemy)))
                 continue;
-            }
+            // whoever wears the armour of its side is left out, unless it fights them already
+            auto spared = [&](TESObjectREFR* who) { return game::RefId(who) != fightsRef && game::OnTheirSide(e, who); };
             std::vector<coop::ThreatTable::Player> players;
             if (me.space == at.space)
-                players.push_back({coop::kHostPlayerId, std::hypot(me.x - at.x, me.y - at.y), g_downed});
+                players.push_back({coop::kHostPlayerId, std::hypot(me.x - at.x, me.y - at.y), g_downed,
+                    spared(game::Player())});
             for (const auto& [id, remote] : g_coop.Remotes())
             {
                 coop::Pose them;
                 TESObjectREFR* who = g_standIns.Character(id);
                 if (who && game::GetPose(who, them) && them.space == at.space)
-                    players.push_back({id, std::hypot(them.x - at.x, them.y - at.y), remote.Downed()});
+                    players.push_back({id, std::hypot(them.x - at.x, them.y - at.y), remote.Downed(), spared(who)});
             }
             int pick = g_threats.Pick(enemy, players, now);
             if (pick < 0)
@@ -1596,15 +1715,30 @@ namespace
                 LetGo(enemy);
                 continue;
             }
-            auto held = g_forced.find(enemy);
-            if (held != g_forced.end() && held->second.player == pick)
-                continue;
+            int from = fightsRef == game::RefId(game::Player()) ? coop::kHostPlayerId :
+                g_standIns.PlayerIdOf(game::LookupRef(fightsRef));
             TESObjectREFR* target = pick == coop::kHostPlayerId ? game::Player() :
                 g_standIns.Character(static_cast<uint8_t>(pick));
+            // while one of them is down, and for a while after so it can go back to them, the game's own pick is
+            // overruled too: a hostile enemy goes on at whom it fights otherwise. Else it is weighed as ever
+            if (std::any_of(players.begin(), players.end(), [](const auto& p) { return p.downed; }))
+                g_downFights[enemy] = now;
+            bool overrule = g_downFights.count(enemy) > 0;
+            game::KeepTarget(enemy, overrule ? target : nullptr);
+            auto held = g_forced.find(enemy);
+            if (held != g_forced.end() && held->second.player == pick &&
+                (!overrule || from < 0 || from == pick || now - held->second.at < kTurnAgainMs))
+                continue;
             if (!target)
                 continue;
             game::ForceTarget(e, target);
-            g_forced[enemy] = HeldTo{static_cast<uint8_t>(pick), target};
+            // the stop can end the new fight too: looked at again soon
+            if (fights && fightsRef != game::RefId(target) && overrule)
+            {
+                g_turning[enemy] = now;
+                g_nextThreatLook = now + 250;
+            }
+            g_forced[enemy] = HeldTo{static_cast<uint8_t>(pick), target, now};
             LOG_DEBUG("Threat: %08X %s goes for %s", enemy, game::Name(e),
                 pick == coop::kHostPlayerId ? "the host" : g_coop.NameOf(static_cast<uint8_t>(pick)).c_str());
         }
@@ -1803,6 +1937,137 @@ namespace
         *reinterpret_cast<volatile int*>(0x10) = 1;
     }
 
+    bool g_loadAhead = true;   // lab: "farahead off" to compare
+    bool g_labOldRoom = false;   // lab: the limit as before 2026-12-22, and nothing unloaded to make room
+
+    // The models nothing uses, a part every frame until all are gone: all at once stopped the game for up to 0.46 s.
+    // True: there is more to do
+    bool TidyModels(unsigned freeMb)
+    {
+        static unsigned s_parts = 0, s_freeMb = 0;
+        static double s_total = 0, s_longest = 0, s_rest = 0;
+        static std::string s_longestWas;
+        if (!s_parts)
+        {
+            s_total = s_longest = s_rest = 0;
+            s_freeMb = freeMb;
+        }
+        game::ModelPart p = game::FreeModelsPart(3.0 + s_parts / 20);   // longer in time, so that it always ends
+        ++s_parts;
+        s_total += p.ms;
+        s_rest = (std::max)(s_rest, p.ms - p.jobMs);
+        if (p.ms > s_longest)
+        {
+            s_longest = p.ms;
+            s_longestWas = p.what;
+        }
+        if (p.more)
+            return true;
+        LOG_INFO("Far areas: %s the models nothing uses in %.0f ms (%u MB free before it): %u parts, the longest %.1f ms "
+            "(%s; getting ready and tidying up %.1f at most)", p.done ? "unloaded" : "couldn't unload", s_total, s_freeMb,
+            s_parts, s_longest, s_longestWas.c_str(), s_rest);
+        s_parts = 0;
+        return false;
+    }
+
+    // Unloads what our game keeps loaded only in case it's needed again, a few ms at a time and once for each look at the
+    // memory: kept cells, then the models nothing uses, then the textures. True: all of it was gone through
+    bool TidyMemory(const coop::FarMemory& m, unsigned& cellsFreed, bool& moreModels)
+    {
+        static int s_step = 0;   // 0 cells, 1 models, 2 textures
+        LARGE_INTEGER f, a, b;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&a);
+        auto ms = [&] {
+            QueryPerformanceCounter(&b);
+            return (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+        };
+        if (s_step == 0)
+        {
+            unsigned freed = 0;
+            while (ms() < 4 && game::FreeUnusedCell())
+                ++freed;
+            cellsFreed += freed;
+            if (freed)
+                LOG_INFO("Far areas: unloaded %u cells our game kept in %.0f ms (%u so far; %u MB free before it)", freed,
+                    ms(), cellsFreed, m.freeMb);
+            else
+                s_step = 1;
+            if (freed)
+                return false;
+        }
+        const bool textures = s_step == 2;
+        s_step = textures ? 0 : 2;
+        if (!textures)
+        {
+            moreModels = TidyModels(m.freeMb);
+            return false;
+        }
+        bool done = game::FreeUnused(game::Unused::Textures);
+        LOG_INFO("Far areas: %s the textures nothing uses in %.0f ms (%u MB free before it)", done ? "unloaded" :
+            "couldn't unload", ms(), m.freeMb);
+        return true;
+    }
+
+    // Our game is getting short of memory, or already so short that a far area a friend needs was refused
+    void NoteFarMemory(bool refused, const coop::FarMemory& m, uint32_t now)
+    {
+        static uint32_t s_since = 0, s_looks = 0, s_nextNote = 0, s_nextTidy = 0;
+        static unsigned s_freed = 0;
+        static coop::FarMemory s_start;
+        static coop::RefusedSpell s_spell;
+        coop::RefusedSpell::Say say = s_spell.Look(refused, now);
+        if (say == coop::RefusedSpell::Say::Off)
+        {
+            s_since = now;
+            s_freed = 0;
+            s_start = m;
+            s_nextNote = now + 30000;
+            s_nextTidy = 0;
+            LOG_WARN("Far areas: our game has %u MB of address space free (largest block %u MB, %u MB more set aside for "
+                "itself): nothing more is run for friends until there is room", m.freeMb, m.largestMb, m.reservedMb);
+        }
+        else if (say == coop::RefusedSpell::Say::OnAgain)
+        {
+            LOG_INFO("Far areas: run for friends again after %.1f s off, or no longer needed (%u MB free, "
+                "%u before; largest block %u MB; %u unused cells unloaded)", s_spell.LastedMs() / 1000.0, m.freeMb, s_start.freeMb, m.largestMb, s_freed);
+        }
+        static bool s_moreModels = false;
+        if (s_moreModels)
+        {
+            if (!game::InMenu())
+                s_moreModels = TidyModels(m.freeMb);
+        }
+        else if ((refused || (m.known && m.freeMb < coop::kFarTidyFreeMb)) && m.looks != s_looks && coop::IsDue(now, s_nextTidy) &&
+            !game::InMenu() && !g_labOldRoom)
+        {
+            s_looks = m.looks;
+            if (TidyMemory(m, s_freed, s_moreModels))
+                s_nextTidy = now + (refused ? 15000 : 60000);
+        }
+        if (refused && coop::IsDue(now, s_nextNote))
+        {
+            s_nextNote = now + 30000;
+            LOG_WARN("Far areas: still nothing more run for friends after %.0f s (%u MB free, largest block %u MB, %u "
+                "unused cells unloaded)", (now - s_since) / 1000.0, m.freeMb, m.largestMb, s_freed);
+        }
+    }
+
+    // Another outdoor world (Freeside, the Strip) needs more room to start than far cells do: a friend there can stand
+    // among NPCs that are held still while everything else still runs
+    void NoteOtherWorldMemory(bool refused, const coop::FarMemory& m, uint32_t now)
+    {
+        static coop::RefusedSpell s_spell;
+        coop::RefusedSpell::Say say = s_spell.Look(refused, now);
+        if (say == coop::RefusedSpell::Say::Off)
+            LOG_WARN("Second world: a friend is in another outdoor world, and our game is too short of memory to run it "
+                "(%u MB free, %u needed to start): NPCs near them are held still until there is room", m.freeMb,
+                coop::kFarTidyFreeMb);
+        else if (say == coop::RefusedSpell::Say::OnAgain)
+            LOG_INFO("Second world: run again after %.1f s off, or no longer needed (%u MB free)", s_spell.LastedMs() / 1000.0,
+                m.freeMb);
+    }
+
 #ifdef NVCOOP_LAB
     // Test runner: one game's view of shared state, to compare with the other game's. Each item is separated by
     // " ; ". NPCs are keyed by the host's reference (a friend's copies map back to it).
@@ -1845,12 +2110,12 @@ namespace
                 game::BaseInfo b = game::DescribeBase(a);
                 std::snprintf(one, sizeof(one), " ; npc %08X local=%08X base=%08X lbase=%08X lactor=%08X tmpl=%08X "
                     "name=\"%s\" factions=%s pos=%.0f,%.0f,%.0f space=%08X health=%.0f dead=%d anim=%d shown=%d "
-                    "destroyed=%d",
+                    "destroyed=%d on=%d",
                     host, local, b.base, b.leveledBase, b.leveledActor,
                     game::LabTemplate(a), name ? name : "", game::LabFactions(a).c_str(), at.x, at.y, at.z, at.space,
                     game::Health(a), game::IsDead(a) ? 1 : 0, game::AnimAction(a),
                     at.space == me.space && std::hypot(at.x - me.x, at.y - me.y) <= showDistance ? 1 : 0,
-                    game::IsDestroyed(a) ? 1 : 0);
+                    game::IsDestroyed(a) ? 1 : 0, game::IsEnabled(a) ? 1 : 0);
                 out += one;
             }
             return out;
@@ -1908,6 +2173,35 @@ namespace
             }
             return out;
         }
+        if (_stricmp(what, "itemmoves") == 0)   // how many item moves our game sent and carried out, all told
+        {
+            std::snprintf(one, sizeof(one), "moves sent=%u applied=%u carrying=%08X sank=%u", g_items.MovesSent(),
+                g_items.MovesApplied(), game::GrabbedItem(), g_items.Sank());
+            return one;
+        }
+        if (_stricmp(what, "bodyposes") == 0)   // how many body poses our game sent and heard
+        {
+            std::snprintf(one, sizeof(one), "poses sent=%u heard=%u", g_npcs.Bodies().PosesSent(),
+                g_npcs.Bodies().PosesHeard());
+            return one;
+        }
+        if (_strnicmp(what, "body ", 5) == 0)   // body <hex ref>: where some of its bones are, in our game
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(what + 5, nullptr, 16));
+            if (!ref || !game::IsActor(ref))
+                return "no such body here";
+            std::snprintf(one, sizeof(one), "body %08X dead=%d carrying=%d", game::RefId(ref), game::IsDead(ref) ? 1 : 0,
+                game::GrabbedItem() == game::RefId(ref) ? 1 : 0);
+            out = one;
+            for (const char* bone : {"Bip01 Pelvis", "Bip01 Head", "Bip01 L Hand", "Bip01 R Hand", "Bip01 L Foot",
+                     "Bip01 R Foot"})
+                if (float at[3]; game::NodeWorldPos(ref, bone, at))
+                {
+                    std::snprintf(one, sizeof(one), " ; bone %s pos=%.1f,%.1f,%.1f", bone, at[0], at[1], at[2]);
+                    out += one;
+                }
+            return out;
+        }
         if (_stricmp(what, "boxes") == 0)   // containers near us, nearest first
         {
             std::vector<TESObjectREFR*> boxes;
@@ -1923,6 +2217,20 @@ namespace
             }
             return out.empty() ? "none" : out;
         }
+        if (_strnicmp(what, "held ", 5) == 0)   // held <hex ref>: the weapon an NPC or a body has on
+        {
+            TESObjectREFR* who = game::LookupRef(std::strtoul(what + 5, nullptr, 16));
+            if (!who || !game::IsActor(who))
+                return "no such NPC here";
+            std::snprintf(one, sizeof(one), "held %08X%s", game::HeldWeaponId(who),
+                game::HoldsHarmless(who) ? " (ours)" : "");
+            return one;
+        }
+        if (_strnicmp(what, "weaponnodes ", 12) == 0)   // weaponnodes <hex ref>: where the weapon's model is on a body
+        {
+            std::string nodes = game::WeaponNodes(game::LookupRef(std::strtoul(what + 12, nullptr, 16)));
+            return nodes.empty() ? "none" : nodes;
+        }
         if (_strnicmp(what, "box ", 4) == 0)   // box <hex ref>: a container's items
         {
             TESObjectREFR* box = game::LookupRef(std::strtoul(what + 4, nullptr, 16));
@@ -1934,20 +2242,58 @@ namespace
             {
                 std::snprintf(one, sizeof(one), "%sitem %08X x%d", out.empty() ? "" : " ; ", item.id, item.count);
                 out += one;
+                if (item.health != net::kNoCondition)
+                    out += " at=" + std::to_string(item.health);
             }
             return out.empty() ? "empty" : out;
+        }
+        if (_stricmp(what, "world2") == 0)
+            return game::SecondWorldText();
+        if (_stricmp(what, "held") == 0)   // NPCs near our player that we hold still, and the host's last answer
+        {
+            for (const game::Npcs::HeldRow& h : g_npcs.HeldNow())
+            {
+                TESObjectREFR* ref = game::LookupRef(h.ref);
+                std::snprintf(one, sizeof(one), "%sheld %08X name=\"%s\" dist=%.0f hidden=%d answer=\"%s\"",
+                    out.empty() ? "" : " ; ", h.ref, ref ? game::Name(ref) : "", ref ? game::DistanceToPlayer(ref) : -1.0f,
+                    h.hidden ? 1 : 0, h.answer.c_str());
+                out += one;
+            }
+            return out.empty() ? "none" : out;
         }
         if (_stricmp(what, "standins") == 0)   // the friends' characters in our game
         {
             for (const auto& [id, remote] : g_coop.Remotes())
                 if (TESObjectREFR* who = g_standIns.Character(id))
                 {
-                    std::snprintf(one, sizeof(one), "%sstandin %u ref=%08X", out.empty() ? "" : " ; ",
-                        static_cast<unsigned>(id), game::RefId(who));
+                    // where it is, and where its player last said they are (read together, so they can be compared)
+                    coop::Pose at{}, want{};
+                    game::GetPose(who, at);
+                    remote.motion.Newest(want);
+                    std::snprintf(one, sizeof(one), "%sstandin %u ref=%08X downed=%d health=%.0f head=%.0f action=%d "
+                        "out=%d pos=%.0f,%.0f,%.0f space=%08X want=%.0f,%.0f,%.0f wantspace=%08X",
+                        out.empty() ? "" : " ; ", static_cast<unsigned>(id), game::RefId(who),
+                        remote.Downed() ? 1 : 0, remote.health, game::LabHeadHeight(who), game::AnimAction(who),
+                        (game::StanceFlags(who) & coop::Pose::kWeaponOut) ? 1 : 0, at.x, at.y, at.z, at.space,
+                        want.x, want.y, want.z, want.space);
                     out += one;
+                    std::snprintf(one, sizeof(one), " pos=%.0f,%.0f,%.0f space=%08X want=%.0f,%.0f,%.0f wantspace=%08X",
+                        at.x, at.y, at.z, at.space, want.x, want.y, want.z, want.space);
+                    out += one;
+                    out += " playing=\"" + game::LabPlaying(who) + "\"";
                 }
             return out.empty() ? "none" : out;
         }
+        if (_stricmp(what, "self") == 0)   // our own player: downed, game over, how high its head is
+        {
+            TESObjectREFR* me = game::Player();
+            std::snprintf(one, sizeof(one), "self 0 downed=%d over=%d locked=%d health=%.0f head=%.0f action=%d",
+                g_downed ? 1 : 0, g_gameOver ? 1 : 0, game::PlayerDisabledControls(), game::Health(me),
+                game::LabHeadHeight(me), game::AnimAction(me));
+            return one + std::string(" playing=\"") + game::LabPlaying(me) + "\"";
+        }
+        if (_stricmp(what, "screen") == 0)   // the screen effects active, and the weather
+            return game::LabScreen();
         if (_stricmp(what, "locks") == 0)   // doors, boxes and terminals near our player, and their locks
         {
             std::vector<TESObjectREFR*> doors, boxes, terminals;
@@ -1959,9 +2305,9 @@ namespace
                 if (!d.open || (game::RefId(ref) >> 24) == 0xFF)
                     return;
                 std::snprintf(one, sizeof(one), "%slock %08X kind=%s locked=%d tier=%d open=%d key=%d away=%d "
-                    "dist=%.0f", out.empty() ? "" : " ; ", game::RefId(ref), kind, game::GameSaysLocked(ref),
+                    "destroyed=%d dist=%.0f", out.empty() ? "" : " ; ", game::RefId(ref), kind, game::GameSaysLocked(ref),
                     game::LockTier(ref), d.open == 1 || d.open == 2 ? 1 : 0, game::LockNamesKey(ref) ? 1 : 0,
-                    d.leadsAway ? 1 : 0, game::DistanceToPlayer(ref));
+                    d.leadsAway ? 1 : 0, game::IsDestroyed(ref) ? 1 : 0, game::DistanceToPlayer(ref));
                 out += one;
             };
             for (TESObjectREFR* r : doors)
@@ -1972,6 +2318,8 @@ namespace
                 add(r, "terminal");
             return out.empty() ? "none" : out;
         }
+        if (_stricmp(what, "scene") == 0)   // the scene's portal graph and lights against our cell (far interiors)
+            return game::SceneText();
         if (_stricmp(what, "questscripts") == 0)   // scripts near our player that name a quest the host runs
         {
             std::vector<std::string> order = game::LoadOrder();
@@ -1987,8 +2335,79 @@ namespace
             }
             return out.empty() ? "none" : out;
         }
-        return "labstate npcs | rep | quests <hex ids> | box <hex ref> | locks | questscripts";
+        return "labstate npcs | rep | quests <hex ids> | held | box <hex ref> | locks | questscripts | scene | "
+            "standins | self | screen";
     }
+
+    // labwalk: our player walks through these points on its own legs, forward key held, so it climbs real stairs
+    std::vector<std::pair<float, float>> g_labRoute;
+    size_t g_labRouteAt = 0;
+
+    void LabWalkFrame()
+    {
+        constexpr float kThere = 45;
+        constexpr uint8_t kForwardKey = 0x11;   // DIK_W
+        coop::Pose me;
+        if (g_labRoute.empty() || g_labRouteAt >= g_labRoute.size() || !g_worldLoaded ||
+            !game::GetPose(game::Player(), me))
+            return;
+        while (g_labRouteAt < g_labRoute.size() && std::hypot(g_labRoute[g_labRouteAt].first - me.x,
+                g_labRoute[g_labRouteAt].second - me.y) < kThere)
+            ++g_labRouteAt;
+        bool walking = g_labRouteAt < g_labRoute.size();
+        if (walking)
+            game::Turn(game::Player(), std::atan2(g_labRoute[g_labRouteAt].first - me.x,
+                g_labRoute[g_labRouteAt].second - me.y));
+        dev::HoldKey(kForwardKey, walking);
+    }
+
+    std::string LabWalk(const char* points)
+    {
+        if (*points)   // labwalk <x>,<y> [<x>,<y> ...], or labwalk stop
+        {
+            g_labRoute.clear();
+            g_labRouteAt = 0;
+            dev::HoldKey(0x11, false);
+            float x, y;
+            int used = 0;
+            while (sscanf_s(points, " %f,%f%n", &x, &y, &used) == 2)
+            {
+                g_labRoute.push_back({x, y});
+                points += used;
+            }
+        }
+        coop::Pose me{};
+        game::GetPose(game::Player(), me);
+        char out[120];
+        std::snprintf(out, sizeof(out), "%s %zu of %zu pos=%.0f,%.0f,%.0f",
+            g_labRouteAt < g_labRoute.size() ? "walking" : "arrived", g_labRouteAt, g_labRoute.size(), me.x, me.y, me.z);
+        return out;
+    }
+#endif
+
+#ifdef NVCOOP_LAB
+    int g_labScriptMs = 0;
+
+    // Tests: how long frames took since "framecost reset", in steps of 0.1 ms (menus and loading screens left out)
+    struct LabFrameTimes { bool on = false; uint32_t frames = 0; double sumMs = 0, longestMs = 0; uint32_t steps[2000] = {}; } g_labFrames;
+
+    std::string LabFrames()
+    {
+        auto& f = g_labFrames;
+        auto part = [&f](double share)
+        {
+            uint32_t want = static_cast<uint32_t>(f.frames * share), seen = 0;
+            for (int i = 0; i < 2000; ++i)
+                if ((seen += f.steps[i]) > want)
+                    return i / 10.0;
+            return 200.0;
+        };
+        char all[200];
+        std::snprintf(all, sizeof(all), "frames=%u avg=%.2f median=%.1f p95=%.1f p99=%.1f p99.9=%.1f longest=%.1f", f.frames,
+            f.frames ? f.sumMs / f.frames : 0.0, part(0.5), part(0.95), part(0.99), part(0.999), f.longestMs);
+        return all;
+    }
+
 #endif
 
     std::string RunLabLine(std::string line)
@@ -2005,16 +2424,396 @@ namespace
 #ifdef NVCOOP_LAB
         if (_strnicmp(line.c_str(), "labstate ", 9) == 0)
             return g_worldLoaded ? LabState(line.c_str() + 9) : "no world loaded";
+        if (line == "labwalk" || line.compare(0, 8, "labwalk ") == 0)
+            return g_worldLoaded ? LabWalk(line.c_str() + 7) : "no world loaded";
         if (line == "grouptravel on" || line == "grouptravel off")   // tests: place players apart
         {
             g_coop.SetGroupTravel(line == "grouptravel on");
             return line == "grouptravel on" ? "group travel on" : "group travel off";
+        }
+        if (line.compare(0, 8, "labmark ") == 0)   // labmark <ms>: press the mark key that long from now
+        {
+            LabMark(std::strtoul(line.c_str() + 8, nullptr, 10));
+            return "will press";
+        }
+        if (line.compare(0, 9, "labvideo ") == 0)   // labvideo on | off | leastfree <GB> | state
+            return LabVideo(line.substr(9));
+        if (line == "labmarks")
+            return LabMarks();
+        if (line.compare(0, 8, "labnote ") == 0)
+        {
+            uint16_t mark = MarkToNote();
+            NoteMark(line.substr(8));
+            return "note for " + std::to_string(mark);
         }
         if (line == "farareas on" || line == "farareas off")   // tests: the host's Areas Around Far Friends
         {
             g_config.farAreas = line == "farareas on";
             return g_config.farAreas ? "far areas on" : "far areas off";
         }
+        if (line == "freedforms")   // tests: does the save guard know a freed form with this heap?
+            return game::LabFreedForms();
+        if (line == "gatemessage")   // the text of the message box that is open
+            return "message " + game::MessageText();
+        if (line.compare(0, 13, "messagepress ") == 0)
+            return game::LabPressMessage(std::atoi(line.c_str() + 13)) ? "pressed" : "no such button";
+        if (line == "gate")   // tests: the scenes that take everyone
+            return game::LabGate(g_coop);
+        if (line.compare(0, 11, "gatebutton ") == 0)
+            return game::LabGateButton(std::atoi(line.c_str() + 11));
+        if (line == "physicsguard on" || line == "physicsguard off")   // tests: who writes to memory Havok has freed
+            return "physicsguard " + game::HoldFreedPhysics(line == "physicsguard on");
+        if (line == "planewatch" || line == "planewatch unlist")   // tests: occlusion planes freed while the scene lists them
+            return "planewatch " + game::WatchPlanes(line == "planewatch unlist");
+        if (line == "intbuffer on" || line == "intbuffer off")   // tests: far_interior.cpp, off as before 2026-12-23
+            return game::LabInteriorBuffer(line == "intbuffer on"), line;
+        if (line == "halfloaded")
+            return dev::HalfLoadedText();
+        if (line == "loadlevel on" || line == "loadlevel off")   // tests: load_level.cpp, off as the game does it
+            game::LabLoadLevel(line == "loadlevel on");
+        if (line.compare(0, 9, "loadlevel") == 0)
+            return game::LabLoadLevels();
+        if (line == "heapguard")
+            return "heapguard" + game::FreedHeapText();
+        if (line.compare(0, 10, "heapguard ") == 0)   // tests: who still uses memory the game has freed
+            return "heapguard " + game::HoldFreedHeap(line.substr(10));
+        if (line == "sweepcheck on" || line == "sweepcheck off")   // tests: which call leaves a physics world's lists wrong
+            return "sweepcheck " + game::WatchSweeps(line == "sweepcheck on");
+        if (line == "secondworld on" || line == "secondworld off")   // tests: SecondOutdoorArea (on: every world)
+        {
+            g_config.secondWorld = line == "secondworld on" ? 3 : 0;
+            return line;
+        }
+        if (line == "scenekeep on" || line == "scenekeep off")   // tests: off attaches far cells as before 2026-12-21
+        {
+            game::KeepSceneGraph(line == "scenekeep on");
+            return game::KeepingSceneGraph() ? "scene graph kept" : "scene graph left to the game";
+        }
+        if (line == "scriptguard on" || line == "scriptguard off")   // tests: script_guard.cpp, off as the game does it
+        {
+            game::LabLoadedScriptsGuard(line == "scriptguard on");
+            return game::LabLoadedScripts();
+        }
+        if (line == "scriptguard")
+            return game::LabLoadedScripts();
+        if (line == "cellwait on" || line == "cellwait off")   // tests: cell_wait.cpp, off as the game does it
+        {
+            game::LabCellWait(line == "cellwait on");
+            return game::LabCellWaits();
+        }
+        if (line == "cellloads on" || line == "cellloads off" || line == "cellloads on meet" || line == "cellloads off meet" ||
+            line == "cellloads on meet stall")
+        {   // tests: cell_wait.cpp, off: a far cell attached while the loading thread builds one, as before
+            game::LabCellLoads(line.compare(10, 2, "on") == 0, line.find(" meet") != std::string::npos,
+                line.find(" stall") != std::string::npos);
+            return game::LabCellLoadsText();
+        }
+        if (line == "cellloads")
+            return game::LabCellLoadsText();
+        if (line == "cellwait")
+            return game::LabCellWaits();
+        if (line == "cancelhold on" || line == "cancelhold off")   // tests: task_cancel.cpp, off as the game does it
+        {
+            game::LabCancelHold(line == "cancelhold on");
+            return game::LabCancels();
+        }
+        if (line == "cancellate on" || line == "cancellate off")   // tests: cancel distant land's loads once they have begun
+        {
+            game::LabCancelLate(line == "cancellate on");
+            return game::LabCancels();
+        }
+        if (line == "waterwatch on" || line == "waterwatch off")   // tests: water_list.cpp
+        {
+            game::LabWaterWatch(line == "waterwatch on");
+            return game::LabWater();
+        }
+        if (line == "waterlock on" || line == "waterlock off")
+        {
+            game::LabWaterLock(line == "waterlock on");
+            return game::LabWater();
+        }
+        if (line == "waterguard")
+            return game::LabWaterGuard();
+        if (line == "water")
+            return game::LabWater();
+        if (line == "taskwatch on" || line == "taskwatch off")   // tests: task_watch.cpp
+        {
+            game::LabTaskWatch(line == "taskwatch on");
+            return game::LabTasks();
+        }
+        if (line == "childfix on" || line == "childfix off")   // tests: child_finished.cpp, off as the game does it
+        {
+            game::LabChildFinished(line == "childfix on");
+            return game::LabChildren();
+        }
+        if (line.rfind("childslow ", 0) == 0)
+        {
+            game::LabChildSlow(std::atoi(line.c_str() + 10));
+            return game::LabChildren();
+        }
+        if (line == "ownshots on" || line == "ownshots off")   // tests: shot_world.cpp, off as the game does it
+        {
+            game::LabOwnShots(line == "ownshots on");
+            return game::LabShots();
+        }
+        if (line == "ownshots")
+            return game::LabShots();
+        if (line == "regionguard on" || line == "regionguard off")   // tests: region_guard.cpp, off as the game does it
+            game::LabRegionGuard(line == "regionguard on");
+        if (line.rfind("regionguard", 0) == 0)
+            return game::LabRegions();
+        if (line == "regionnocell")
+            return game::LabRegionWithoutCell();
+        if (line == "groupguard on" || line == "groupguard off")   // tests: combat_group_guard.cpp, off as the game does it
+            game::LabCombatGroupGuard(line == "groupguard on");
+        if (line == "groupguard empty")
+            return game::LabEmptyCombatGroup();
+        if (line == "groupguard gone")   // the next NPC loaded with a fight finds its group gone
+            game::LabCombatGroupGone();
+        if (line == "groupguard end")   // the next fight that ends finds its group gone
+            game::LabCombatGroupGoneAtEnd();
+        if (line == "groupguard target")   // one NPC's fight is to lose a target, and finds its group gone
+            return game::LabCombatGroupGoneForTarget();
+        if (line.rfind("groupguard", 0) == 0)
+            return game::LabCombatGroups();
+        if (line == "walkguard on" || line == "walkguard off")   // tests: walk_guard.cpp, off as the game does it
+            game::LabWalkGuard(line == "walkguard on");
+        if (line.rfind("walkguard", 0) == 0)
+            return game::LabWalks();
+        if (line.rfind("walk ", 0) == 0 && g_worldLoaded)   // where an NPC is on its path
+        {
+            TESObjectREFR* npc = game::LookupRef(std::strtoul(line.c_str() + 5, nullptr, 16));
+            return npc ? game::WalkText(npc) : "no such reference here";
+        }
+        if (line.rfind("emptywalk ", 0) == 0 && g_worldLoaded)   // a walking NPC loses what walks it
+        {
+            TESObjectREFR* npc = game::LookupRef(std::strtoul(line.c_str() + 10, nullptr, 16));
+            return npc && game::LabEmptyWalk(npc) ? "emptied" : "not done";
+        }
+        if (line == "lightqueue on" || line == "lightqueue off")   // tests: light_queue_guard.cpp, off as the game does it
+            game::LabLightQueueGuard(line == "lightqueue on");
+        if (line == "lightqueue clash" || line == "lightqueue calm")   // the physics step's order of locks, all the time
+            game::LabLightQueueClash(line == "lightqueue clash");
+        if (line.rfind("lightqueue", 0) == 0)
+            return game::LabLightQueue();
+        if (line == "celllock on" || line == "celllock off")   // tests: attach_lock.cpp, off as the game and JIP do it
+            game::LabAttachCellLock(line == "celllock on");
+        if (line.rfind("celllock", 0) == 0)
+            return game::LabAttachCellLock() + "; " + game::LabCellLocks();
+        if (line == "followerguard on" || line == "followerguard off")   // tests: follower_guard.cpp and ForgetFollowers
+        {
+            game::LabFollowerGuard(line == "followerguard on");
+            game::LabFollowerLists(line == "followerguard on");
+        }
+        if (line.rfind("followerguard", 0) == 0)
+            return game::LabFollowers();
+        if (line.rfind("lostfollower ", 0) == 0)
+        {
+            char* rest = nullptr;
+            TESObjectREFR* leader = game::LookupRef(std::strtoul(line.c_str() + 13, &rest, 16));
+            TESObjectREFR* next = game::LookupRef(std::strtoul(rest, &rest, 16));
+            return game::LabLostFollower(leader, next, *rest ? rest + 1 : "off");
+        }
+        if (line == "helmetguard on" || line == "helmetguard off")   // tests: helmet_guard.cpp, off as the game does it
+            game::LabHelmetGuard(line == "helmetguard on");
+        if (line == "helmetguard empty" || line == "helmetguard cancelled" || line == "helmetguard gone")
+            game::LabNextHelmet(line.substr(12));
+        if (line.rfind("helmetguard", 0) == 0)
+            return game::LabHelmets();
+        if (line == "weaponguard on" || line == "weaponguard off")   // tests: weapon_guard.cpp, off as the game does it
+            game::LabWeaponGuard(line == "weaponguard on");
+        if (line.rfind("weaponguard slow ", 0) == 0)   // weaponguard slow <ms> <ref>,<ref>...
+        {
+            char* refs = nullptr;
+            int ms = static_cast<int>(std::strtol(line.c_str() + 17, &refs, 10));
+            game::LabWeaponSlow(ms, refs);
+        }
+        if (line.rfind("weaponguard", 0) == 0)
+            return game::LabWeapons();
+        if (line == "idleguard on" || line == "idleguard off")   // tests: idle_guard.cpp, off as the game does it
+            game::LabIdleGuard(line == "idleguard on");
+        if (line.rfind("idleguard", 0) == 0)
+            return game::LabIdles();
+        if (line.rfind("idleslots ", 0) == 0 && g_worldLoaded)
+            return game::LabIdleSlots(game::LookupRef(std::strtoul(line.c_str() + 10, nullptr, 16)));
+        if (line.rfind("idleshare ", 0) == 0 && g_worldLoaded)
+        {
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 10, nullptr, 16));
+            return game::LabShareIdle(ref) ? game::LabIdleSlots(ref) : "not shared";
+        }
+        if (line.rfind("idleplay ", 0) == 0 && g_worldLoaded)   // tests: idleplay <ref> <idle>, as we give one to a copy
+        {
+            char* rest = nullptr;
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 9, &rest, 16));
+            return game::PlayIdle(ref, std::strtoul(rest, nullptr, 16)) ? game::LabIdleSlots(ref) : "not played";
+        }
+        if (line == "copyguard on" || line == "copyguard off")   // tests: copy_guard.cpp, off as the game does it
+            game::LabCopyGuard(line == "copyguard on");
+        if (line.rfind("copyguard", 0) == 0)
+            return game::LabCopies();
+        if (line == "swapguard on" || line == "swapguard off")   // tests: body_swap_guard.cpp, off as the game does it
+            game::LabBodySwapGuard(line == "swapguard on");
+        if (line.rfind("swapguard slow ", 0) == 0)
+            game::LabBodySwapSlow(std::atoi(line.c_str() + 15));
+        if (line.rfind("swapguard", 0) == 0)
+            return game::LabBodySwaps();
+        if (line.rfind("copyrace ", 0) == 0)
+            return game::LabCopyRace(std::atoi(line.c_str() + 9));
+        if (line == "moveguard on" || line == "moveguard off")   // tests: move_guard.cpp, off as the game does it
+            game::LabMoveGuard(line == "moveguard on");
+        if (line.rfind("moveguard", 0) == 0)
+            return game::LabMoves();
+        if (line.rfind("takecontroller ", 0) == 0 && g_worldLoaded)   // tests: an NPC with no body in the physics
+            return game::LabTakeController(game::LookupRef(std::strtoul(line.c_str() + 15, nullptr, 16)));
+        if (line == "childfix")
+            return game::LabChildren();
+        if (line == "taskwatch")
+            return game::LabTasks();
+        if (line == "physwatch on" || line == "physwatch off")   // tests: phys_watch.cpp
+        {
+            game::LabPhysicsWatch(line == "physwatch on");
+            return game::LabPhysics();
+        }
+        if (line == "physwatch")
+            return game::LabPhysics();
+        if (line == "raylock on" || line == "raylock off")   // tests: physics_list.cpp, off as the game does it
+        {
+            game::LabPhysicsListLock(line == "raylock on");
+            return game::LabPhysicsList();
+        }
+        if (line == "raywaits")   // tests: what the waiting costs
+            return game::LabPhysicsWaits();
+        if (line == "framecost reset")
+        {
+            g_labFrames = LabFrameTimes();
+            g_labFrames.on = true;
+            return "counting frames";
+        }
+        if (line == "framecost")
+            return LabFrames();
+        if (line == "raylock")
+            return game::LabPhysicsList();
+        if (line == "cancelhold")
+            return game::LabCancels();
+        if (line.compare(0, 11, "labscripts ") == 0)   // tests: run a tiny script over and over, this many ms a frame
+        {
+            g_labScriptMs = std::clamp(std::atoi(line.c_str() + 11), 0, 50);
+            return "running scripts for " + std::to_string(g_labScriptMs) + " ms a frame";
+        }
+        if (line == "oldnpcs on" || line == "oldnpcs off")   // tests: the 2026-12-21 fixes for missing and frozen NPCs off, to show what they fix
+        {
+            game::Npcs::LabOldWay(line == "oldnpcs on");
+            coop::g_gridMargin = line == "oldnpcs on" ? 1 : 0;
+            return line;
+        }
+        if (line == "labmem")   // tests: where our address space goes
+            return dev::MemoryText();
+        if (line == "labcounts")   // tests: what it is made of
+            return dev::CountsText();
+        if (line == "labowners")   // tests: and who holds it
+            return dev::OwnersText();
+        if (line == "labheap on")
+            return dev::WatchHeaps();
+        if (line == "labheap")
+            return dev::HeapsText();
+        if (line.compare(0, 8, "labfill ") == 0)   // tests: take this much address space, to be near the limit
+            return dev::HoldMemory(std::strtoul(line.c_str() + 8, nullptr, 10));
+        if (line == "farroom old" || line == "farroom new")   // tests: the memory limit of before 2026-12-22, to show what it cost
+        {
+            g_labOldRoom = line == "farroom old";
+            return line;
+        }
+        if (line.compare(0, 8, "farwait ") == 0)   // tests: the host's game runs a friend's interior this many ms late
+        {
+            uint32_t ms = std::strtoul(line.c_str() + 8, nullptr, 10);
+            game::LabFarInteriorWait(ms);
+            return "farwait " + std::to_string(ms);
+        }
+        if (line == "farahead on" || line == "farahead off")
+        {
+            g_loadAhead = line == "farahead on";
+            return line;
+        }
+        if (line == "labqueue")   // tests: what waits to be sent to the other game
+        {
+            net::SendQueue q = net::LabSendQueue();
+            return "queue now=" + std::to_string(q.now) + " most=" + std::to_string(q.most);
+        }
+        if (line == "labtextures")
+            return video_textures::Describe();
+        if (line == "labfreecell")   // tests: unload one cell the game keeps
+            return game::FreeUnusedCell() ? "unloaded a cell" : "none to unload";
+        if (line.compare(0, 9, "labpurge ") == 0)   // tests: the game frees what it keeps but doesn't use
+            return dev::Purge(line.substr(9));
+        if (line == "bufferfix on" || line == "bufferfix off")   // tests: vertex_buffers.cpp, off as the game does it
+        {
+            game::LabBufferFix(line == "bufferfix on");
+            return game::LabBuffers();
+        }
+        if (line == "texturetable on" || line == "texturetable off")   // tests: texture_table.cpp, off as the game does it
+            game::LabTextureTable(line == "texturetable on");
+        if (line.compare(0, 12, "texturetable") == 0)
+            return game::LabTextureTableText();
+        if (line == "talkend on" || line == "talkend off")   // tests: talk_end.cpp, off as the game does it
+            game::LabTalkEnd(line == "talkend on");
+        if (line.compare(0, 7, "talkend") == 0)
+            return game::LabTalkEnds();
+        if (line == "purgeguard on" || line == "purgeguard off")   // tests: purge_guard.cpp, off as the game does it
+            game::LabPurgeGuard(line == "purgeguard on");
+        if (line.compare(0, 10, "purgeguard") == 0)
+            return game::LabPurges();
+        if (line == "labpurgeclash")   // tests: a loading screen is drawn while textures are let go; a freeze without the guard
+            return game::LabPurgeClash();
+        if (line == "labbuffers")
+            return game::LabBuffers();
+        if (line == "labbufferfail on" || line == "labbufferfail off")   // tests: DirectX refuses to make vertex buffers
+            return game::LabBufferFail(line == "labbufferfail on");
+        if (line.rfind("ownground", 0) == 0)   // tests: ownground [on|off], ground_guard.cpp
+            return game::LabOwnGround(line.size() > 10 ? line.substr(10) : "");
+        if (line.rfind("holdup", 0) == 0)   // tests: holdup [on|off|throwonly|nothrow|nomap|edge|<character>], navmesh_guard.cpp
+            return game::LabHoldUp(line.size() > 7 ? line.substr(7) : "");
+        if (line == "farground on" || line == "farground off")   // tests: the far ground when the physics area moves
+            return game::KeepFarGround(line == "farground on") ? "far ground put right" : "far ground left to the game";
+        if (line == "fallheight on" || line == "fallheight off")   // tests: the fall height of an NPC put back
+            return game::KeepFallHeight(line == "fallheight on") ? "fall height put right" : "fall height left as it is";
+        if (line.rfind("falltrace ", 0) == 0)   // tests: falltrace <ref>, or 0 for off
+        {
+            game::TraceFallOf(std::strtoul(line.c_str() + 10, nullptr, 16));
+            return "ok";
+        }
+        if (line.rfind("landprobe", 0) == 0)   // tests: landprobe [collision layer]
+            return game::LabLandProbe(line.size() > 10 ? static_cast<uint32_t>(atoi(line.c_str() + 10)) : 6);
+        if (line.rfind("pairs ", 0) == 0)   // tests: pairs <object>: whether the ground can hold its bodies up
+            return game::LabPairs(std::strtoul(line.c_str() + 6, nullptr, 16));
+        if (line.rfind("jumps ", 0) == 0)   // tests: jumps <character>: who moves it far; jumps 0: what was seen
+            return game::LabJumps(std::strtoul(line.c_str() + 6, nullptr, 16));
+        if (line == "builtcells on" || line == "builtcells off")   // tests: built_cells.cpp, off as the game does it
+        {
+            game::LabBuiltCells(line == "builtcells on");
+            return "ok";
+        }
+        if (line == "formids on" || line == "formids off")   // tests: form_ids.cpp, off as the game does it
+        {
+            game::LabFormIdGuard(line == "formids on");
+            return "ok";
+        }
+        if (line == "formids")
+            return game::FormIdGuardText();
+        if (line == "planes")   // tests: the occlusion planes the outdoor scene lists
+            return game::OcclusionPlanesText();
+        if (line == "areawarp on" || line == "areawarp off")   // tests: area_warp.cpp, off as the game does it
+        {
+            game::LabAreaWarp(line == "areawarp on");
+            return "ok";
+        }
+        if (line == "farforget on" || line == "farforget off")   // tests: a far cell the game unloads
+            return game::ForgetUnloadedCells(line == "farforget on") ? "forgotten when unloaded" : "kept as before";
+        if (line == "cellbuffer")   // tests: where the grid's cells are in the game's cell buffer
+            return game::CellBufferText();
+        if (line == "cellbuffer on" || line == "cellbuffer off")   // tests: the grid's cells kept in it
+            return game::GuardCellBuffer(line == "cellbuffer on") ? "grid cells kept" : "grid cells as before";
+        if (line == "labdevice" || line == "labdevice lose")   // tests: lose the graphics device and get it back
+            return dev::LoseDevice(line == "labdevice lose") + "; " + game::LabDeviceBack();
         if (line == "farland on" || line == "farland off")   // tests: load a far cell's land when attaching it
             return game::LoadFarLand(line == "farland on") ? "far land loaded" : "far land left to the game";
         if (line.compare(0, 8, "labkill ") == 0 && g_coop.GetRole() == coop::Role::Friend)
@@ -2068,6 +2867,44 @@ namespace
                 game::RefId(speaker));
             return out;
         }
+        if (line.compare(0, 11, "labkeepours") == 0)   // labkeepours <quest, hex>|0: the host's word on it is not taken
+        {
+            g_quests.LabKeepOurs(std::strtoul(line.c_str() + 11, nullptr, 16));
+            return "set";
+        }
+        if (line == "labtalk")   // the conversation screen: its state, line and options
+            return dev::TalkState();
+        if (line == "labtalk next")   // the click that skips the line being said
+            return dev::TalkNext();
+        if (line.compare(0, 13, "labtalk pick ") == 0)   // labtalk pick <line, hex>: clicks that option
+            return dev::TalkPick(std::strtoul(line.c_str() + 13, nullptr, 16));
+        if (line.compare(0, 7, "labvar ") == 0 && g_worldLoaded)
+            return dev::ScriptVariable(line.c_str() + 7);
+        if (line.compare(0, 9, "labfight ") == 0)
+        {
+            // labfight <host's NPC, hex>: whether it would attack each player, by its own game's rules ("me 100 player 1 0")
+            uint32_t hostRef = std::strtoul(line.c_str() + 9, nullptr, 16);
+            TESObjectREFR* npc = g_coop.GetRole() == coop::Role::Friend ? g_npcs.OurRefOf(hostRef) :
+                game::LookupRef(hostRef);
+            if (!npc || !game::IsActor(npc) || !g_worldLoaded)
+                return "no such NPC here";
+            std::string out = "me " + std::to_string(game::WouldAttack(npc, game::Player()));
+            for (const auto& other : g_coop.Remotes())
+                if (TESObjectREFR* standIn = g_standIns.Character(other.first))
+                    out += " player " + std::to_string(other.first) + " " + std::to_string(game::WouldAttack(npc, standIn));
+            return out;
+        }
+        if (line.compare(0, 10, "labattack ") == 0 && g_worldLoaded)
+        {
+            // labattack <NPC, hex> <whom, hex>: attacks as a pickpocket's victim does, without any theft
+            char* rest = nullptr;
+            TESObjectREFR* npc = game::LookupRef(std::strtoul(line.c_str() + 10, &rest, 16));
+            TESObjectREFR* whom = game::LookupRef(std::strtoul(rest, nullptr, 16));
+            if (!npc || !whom)
+                return "labattack <NPC, hex> <whom, hex>";
+            game::AttackThief(npc, whom);
+            return "attacks";
+        }
         if (line.compare(0, 10, "labtarget ") == 0)
         {
             // labtarget <host's NPC, hex>: who it fights here: "host", "player <id>" (a stand-in), "me", or a ref
@@ -2097,6 +2934,97 @@ namespace
             return game::LabOpenLock(ref, _strnicmp(line.c_str(), "labhack ", 8) == 0 ? net::LockHow::Hacked :
                 net::LockHow::Picked);
         }
+        if (_strnicmp(line.c_str(), "labzero ", 8) == 0)   // labzero <ms>: the others are told we have no health that long
+        {
+            g_labZeroUntil = GetTickCount() + std::min<unsigned long>(std::strtoul(line.c_str() + 8, nullptr, 10), 5000);
+            return "told";
+        }
+        if (_strnicmp(line.c_str(), "labpose ", 8) == 0)   // labpose <hex ref>: it plays the downed animation, down or not
+        {
+            TESObjectREFR* who = game::LookupRef(std::strtoul(line.c_str() + 8, nullptr, 16));
+            if (!who)
+                return "labpose <hex ref>";
+            game::PlayAnimFile(who, "Characters\\_Male\\IdleAnims\\dlcpittlayingonfloorinpain.kf");
+            return "playing";
+        }
+        if (_strnicmp(line.c_str(), "labkey ", 7) == 0)   // labkey <DIK scan code, hex> <ms>: a key held that long
+        {
+            char* rest = nullptr;
+            unsigned long scan = std::strtoul(line.c_str() + 7, &rest, 16), ms = std::strtoul(rest, nullptr, 10);
+            if (!scan || scan > 0xFF || !ms || ms > 10000)
+                return "labkey <DIK scan code, hex> <ms>";
+            dev::HoldKey(static_cast<uint8_t>(scan), true, ms);
+            return "held";
+        }
+        if (line.compare(0, 8, "lablook ") == 0)   // our player looks at it: lablook <hex ref>
+            return game::LabLook(game::LookupRef(std::strtoul(line.c_str() + 8, nullptr, 16))) ? "looking" : "not here";
+        if (line.compare(0, 8, "labgrab ") == 0)   // our player carries an item or a body: labgrab <hex ref>
+        {
+            uint32_t id = std::strtoul(line.c_str() + 8, nullptr, 16);
+            return game::LabGrab(game::LookupRef(id)) ? "carrying" : "not carried";
+        }
+        if (line == "labletgo")
+        {
+            game::LetGoOfGrab();
+            return "let go";
+        }
+        if (line.compare(0, 8, "labturn ") == 0)   // our player turns by <degrees>, clockwise
+        {
+            coop::Pose me{};
+            if (!game::GetPose(game::Player(), me))
+                return "no player";
+            float to = me.heading + std::strtof(line.c_str() + 8, nullptr) / 57.29578f;
+            game::Turn(game::Player(), to);
+            char said[32];
+            std::snprintf(said, sizeof(said), "faces %.1f", to * 57.29578f);
+            return said;
+        }
+        if (line.compare(0, 9, "labshift ") == 0)
+        {
+            // an item moved in our game alone, as its own physics does: labshift <hex ref> <x> <y> <z>, all relative
+            unsigned id = 0;
+            float x = 0, y = 0, z = 0;
+            TESObjectREFR* ref = sscanf_s(line.c_str() + 9, "%x %f %f %f", &id, &x, &y, &z) == 4 ?
+                game::LookupRef(id) : nullptr;
+            game::WorldItem w = game::ReadWorldItem(ref);
+            if (!game::IsThere(w))
+                return "no such item here";
+            game::MoveItem(ref, w.x + x, w.y + y, w.z + z, w.rx, w.ry, w.rz);
+            return "moved";
+        }
+        if (_strnicmp(line.c_str(), "labhurt ", 8) == 0)   // labhurt <hex ref> <damage>: our own player's hit
+        {
+            char* rest = nullptr;
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 8, &rest, 16));
+            float damage = static_cast<float>(std::strtod(rest, nullptr));
+            if (!ref || !game::IsActor(ref) || !(damage > 0))
+                return "labhurt <actor, hex> <damage>";
+            game::LabOwnHit(ref, damage);
+            return "hurt";
+        }
+        if (_strnicmp(line.c_str(), "labsenses ", 10) == 0)
+        {
+            // what an actor knows of each player in our game: how far, whether it sees and has noticed them
+            TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 10, nullptr, 16));
+            coop::Pose at, them;
+            if (!ref || !game::IsActor(ref) || !game::GetPose(ref, at))
+                return "labsenses <actor, hex>";
+            std::string out;
+            auto add = [&](int id, TESObjectREFR* who)
+            {
+                if (!who || !game::GetPose(who, them))
+                    return;
+                char one[160];
+                int senses = game::Senses(ref, who);
+                std::snprintf(one, sizeof(one), "%splayer %d distance=%.0f los=%d noticed=%d", out.empty() ? "" : " ; ",
+                    id, std::hypot(them.x - at.x, them.y - at.y), senses & 1, (senses >> 1) & 1);
+                out += one;
+            };
+            add(g_coop.MyPlayerId(), game::Player());
+            for (const auto& [id, remote] : g_coop.Remotes())
+                add(id, g_standIns.Character(id));
+            return out;
+        }
         if (_strnicmp(line.c_str(), "labface ", 8) == 0)
         {
             // an actor turns its body to face another, from where both are in our game: labface <hex ref> <hex target>
@@ -2107,6 +3035,22 @@ namespace
             if (!ref || !to || !game::IsActor(ref))
                 return "labface <actor, hex> <target, hex>";
             return game::LabFace(ref, to);
+        }
+        if (_strnicmp(line.c_str(), "labrefvars ", 11) == 0)   // labrefvars <hex ref>: its script's variables
+            return game::LabRefVars(std::strtoul(line.c_str() + 11, nullptr, 16));
+        if (_strnicmp(line.c_str(), "laboff ", 7) == 0)   // laboff <hex ref>: whether it is switched off in our game
+        {
+            const TESObjectREFR* ref = game::LookupRef(std::strtoul(line.c_str() + 7, nullptr, 16));
+            return !ref ? "no such reference here" : game::IsEnabled(ref) ? "on" : "off";
+        }
+        if (_strnicmp(line.c_str(), "labdropped ", 11) == 0)   // labdropped <hex ref or item>: our player has just dropped it
+            return game::LabStep(std::strtoul(line.c_str() + 11, nullptr, 16), 0x4) ? line : "no script on it here";
+        if (_strnicmp(line.c_str(), "labtake ", 8) == 0)   // labtake <hex item>: our player gets and uses one, unsent
+            return game::LabTake(std::strtoul(line.c_str() + 8, nullptr, 16)) ? line : "couldn't";
+        if (_strnicmp(line.c_str(), "labprogress ", 12) == 0)   // labprogress on|off: what a friend finds counts
+        {
+            game::LabFriendProgress(_stricmp(line.c_str() + 12, "off") != 0);
+            return line;
         }
         if (_strnicmp(line.c_str(), "labdoor ", 8) == 0)
         {
@@ -2276,6 +3220,15 @@ namespace
                 chair ? game::Name(chair) : "(none near)");
             return out;
         }
+#ifdef NVCOOP_LAB
+        if (line == "talktravel on" || line == "talktravel off")   // tests: EndTalkToTravel, off as before it
+        {
+            game::LabTalkTravel(line == "talktravel on");
+            return line;
+        }
+        if (line == "inmenu")
+            return std::string("menu=") + (game::InMenu() ? "1" : "0") + " talk=" + (game::InDialogue() ? "1" : "0");
+#endif
         if (line == "teleporter")
         {
             TESForm* item = game::TeleporterItem();
@@ -2367,6 +3320,16 @@ namespace
             *reinterpret_cast<volatile int*>(0x10) = 1;
             return "";
         }
+        if (line == "crashtest box")   // the game's own "pure virtual function call", on a thread of its own
+        {
+            HANDLE t = CreateThread(nullptr, 0, [](void*) -> DWORD {
+                reinterpret_cast<void(__cdecl*)()>(0x00EC60FA)();
+                return 0;
+            }, nullptr, 0, nullptr);
+            if (t)
+                CloseHandle(t);
+            return "asked for the game's error box";
+        }
         if (line == "crashtest exit")
         {
             std::atexit(CrashAtExit);
@@ -2379,11 +3342,12 @@ namespace
             errno_t error = strcpy_s(tiny, sizeof(tiny), line.c_str());
             return "the runtime said invalid parameter (" + std::to_string(error) + ") and the game went on";
         }
-        if (line == "freezetest")
+        if (line == "freezetest" || _strnicmp(line.c_str(), "freezetest ", 11) == 0)   // freezetest [seconds]
         {
-            LOG_WARN("Lab: stopping the game for 10 s on purpose");
-            Sleep(10000);
-            return "stopped 10 s";
+            int seconds = line.size() > 11 ? std::clamp(std::atoi(line.c_str() + 11), 1, 30) : 10;
+            LOG_WARN("Lab: stopping the game for %d s on purpose", seconds);
+            Sleep(seconds * 1000);
+            return "stopped " + std::to_string(seconds) + " s";
         }
         if (line == "modfix cancel")
         {
@@ -2466,6 +3430,60 @@ namespace
             return !npc ? "killhere <ref id, hex>: no such reference here" :
                 game::LabKillHere(npc) ? "ran" : "the console didn't take it";
         }
+        if (_strnicmp(line.c_str(), "labopen ", 8) == 0 && g_worldLoaded)
+        {
+            // labopen <host's NPC, hex> <2 pickpocket | 3 companion>: its items' screen, as the game opens it
+            unsigned hostRef = 0;
+            int mode = 0;
+            if (sscanf_s(line.c_str() + 8, "%x %d", &hostRef, &mode) != 2)
+                return "labopen <host's NPC, hex> <2 pickpocket | 3 companion>";
+            TESObjectREFR* npc = g_coop.GetRole() == coop::Role::Friend ? g_npcs.OurRefOf(hostRef) :
+                game::LookupRef(hostRef);
+            if (!npc || !game::IsActor(npc))
+                return "no such NPC here";
+            game::OpenContainerScreen(npc, mode);
+            return "asked";
+        }
+#ifdef NVCOOP_LAB
+        if (_strnicmp(line.c_str(), "labclick ", 9) == 0 && g_worldLoaded)
+        {
+            // labclick <item, hex> <count, below 0 to take>: in the open item screen, as a click, with the game's roll
+            char* rest = nullptr;
+            uint32_t item = std::strtoul(line.c_str() + 9, &rest, 16);
+            return game::LabScreenMove(item, std::atoi(rest));
+        }
+#endif
+        if (_strnicmp(line.c_str(), "labholds ", 9) == 0 && g_worldLoaded)
+        {
+            // labholds <host's NPC, hex>: the weapon it holds, what it wears, whether it's our companion here, and
+            // whether its items' screen is open
+            uint32_t hostRef = std::strtoul(line.c_str() + 9, nullptr, 16);
+            TESObjectREFR* npc = g_coop.GetRole() == coop::Role::Friend ? g_npcs.OurRefOf(hostRef) :
+                game::LookupRef(hostRef);
+            if (!npc || !game::IsActor(npc))
+                return "no such NPC here";
+            char one[64];
+            std::snprintf(one, sizeof(one), "weapon=%08X teammate=%d open=%d worn=", game::HeldWeaponId(npc),
+                game::IsTeammate(npc) ? 1 : 0, game::OpenContainer() == npc ? 1 : 0);
+            std::string out = one;
+            for (const net::WornItem& w : game::WornGear(npc))
+            {
+                std::snprintf(one, sizeof(one), "%08X,", w.item);
+                out += one;
+            }
+            return out;
+        }
+        if (line == "labcontrols" && game::Player())   // our player's switched-off controls, as the game's own bits
+        {
+            char bits[16];
+            std::snprintf(bits, sizeof(bits), "off=%02X", game::PlayerDisabledControls());
+            return bits;
+        }
+        if (_strnicmp(line.c_str(), "labfollow ", 10) == 0 && g_worldLoaded)   // <host's companion, hex>: follow me
+        {
+            g_coop.OrderCompanion(std::strtoul(line.c_str() + 10, nullptr, 16), net::CompanionOrderKind::FollowMe);
+            return "ordered";
+        }
         if (_strnicmp(line.c_str(), "boxmove ", 8) == 0 && g_worldLoaded)
         {
             // as the loot screen moves items: <count> below 0 takes that many from the container (or body) to our
@@ -2492,6 +3510,26 @@ namespace
                 game::RefreshItemList();
             }
             return "moved " + std::to_string(moved);
+        }
+        if (_strnicmp(line.c_str(), "boxcondition ", 13) == 0 && g_worldLoaded)
+        {
+            // all of <item> in the container is at <condition> (percent) from now on, in this game alone
+            char* rest = nullptr;
+            TESObjectREFR* box = game::LookupRef(std::strtoul(line.c_str() + 13, &rest, 16));
+            uint32_t item = std::strtoul(rest, &rest, 16);
+            long to = std::strtol(rest, nullptr, 10);
+            std::vector<game::Item> items;
+            if (!box || !item || to < 1 || to > 100 || !game::Contents(box, items))
+                return "boxcondition <container ref, hex> <item, hex> <condition, 1 to 100>: not that";
+            int32_t changed = 0;
+            for (const auto& i : items)
+                if (i.id == item && i.health != net::kNoCondition)
+                {
+                    game::ChangeItemNow(box, {item, -i.count, i.health, i.mods});
+                    game::ChangeItemNow(box, {item, i.count, static_cast<uint8_t>(to), i.mods});
+                    changed += i.count;
+                }
+            return "changed " + std::to_string(changed);
         }
         if (_strnicmp(line.c_str(), "trade ", 6) == 0 && g_worldLoaded)
         {
@@ -2547,10 +3585,11 @@ namespace
     {
         kPartMenus, kPartNetwork, kPartPlayer, kPartPlayers, kPartNpcs, kPartDoors, kPartContainers, kPartItems,
         kPartQuests, kPartDialogue, kPartCompanions, kPartRadio, kPartSettings, kPartModes, kPartChat, kPartVoice,
-        kPartScripted, kPartSaves, kPartCount
+        kPartScripted, kPartSaves, kPartRecorder, kPartCount
     };
     const char* const kPartNames[kPartCount] = {"menus", "network", "player", "players", "NPCs", "doors", "containers",
-        "items", "quests", "dialogue", "companions", "radio", "settings", "modes", "chat", "voice", "scripted", "saves"};
+        "items", "quests", "dialogue", "companions", "radio", "settings", "modes", "chat", "voice", "scripted", "saves",
+        "recorder"};
     coop::FrameParts g_frameParts;
 
     struct PartClock
@@ -2580,6 +3619,15 @@ namespace
         QueryPerformanceCounter(&at);
         double gap = s_last.QuadPart ? QpcMs(s_last, at) : 0;
         s_last = at;
+#ifdef NVCOOP_LAB
+        if (g_labFrames.on && gap > 0 && g_worldLoaded && !g_loadingSave && !game::InLoadingScreen() && !game::InMenuMode())
+        {
+            ++g_labFrames.frames;
+            g_labFrames.sumMs += gap;
+            g_labFrames.longestMs = (std::max)(g_labFrames.longestMs, gap);
+            ++g_labFrames.steps[(std::min)(1999, static_cast<int>(gap * 10))];
+        }
+#endif
         if (gap < 50 || !g_worldLoaded || g_loadingSave || game::InLoadingScreen())
             return;
         Hitches& h = g_hitches;
@@ -2625,8 +3673,13 @@ namespace
 #endif
         StartQueuedLoad();
         WatchHitches();
+        game::SwimTableOverruns();
         if (g_lab.Running())
             RunLabLines();
+#ifdef NVCOOP_LAB
+        LabWalkFrame();
+        game::LabWeaponFrame();
+#endif
         static bool s_escapeHooked = false;
         if (g_deferredInitDone && !s_escapeHooked)
         {
@@ -2637,16 +3690,57 @@ namespace
             game::FixRemoveAllItemsTakeOff();
             game::GuardReloadWithoutWeapon();
             game::GuardPatrolWithoutRef();
+            game::GuardSwimTable();
+            game::GuardWaterList();
+            game::GuardLateHelmets();
+            game::GuardAttachCellLock();
+            game::GuardLightQueue();
+            game::GuardWalks();
+            game::HoldPeopleUp();
+            game::KeepToTheirOwnGround();
+#ifdef NVCOOP_LAB
+            game::WatchCellLocks();
+#endif
+            game::GuardMoveWithoutController();
+            game::GuardFollowerLists();
+            game::GuardRegionsWithoutCell();
+            game::GuardCombatGroups();
+            game::GuardBodyCopies();
+            game::GuardBodySwaps();
+            game::GuardWeaponChanges();
+            game::GuardFreedIdles();
+            game::GuardLoadedScripts();
+            game::FixCellWait();
+            game::FixTaskCancel();
+            game::FixVertexBuffers();
+            game::FixTextureTable();
+            game::FixTalkEnd();
+            game::GuardTexturePurge();
+            game::FixPhysicsList();
+            game::FixChildFinished();
+            game::KeepLoadLevel();
+#ifdef NVCOOP_LAB
+            dev::WatchHalfLoaded();
+#endif
+            game::InstallEngineGuards();
         }
+        game::LogEngineGuards(GetTickCount());
         game::EscapeMenuLive(g_coop.InGame());
         if (g_coop.InGame() && g_worldLoaded && !g_loadingSave)
             game::KeepVatsFeel();
+#ifdef NVCOOP_LAB
+        if (!g_config.testWindow)   // enlarging it over the screen also brings it to the front
+#endif
         if (g_config.borderless)
             display::Update();
 #ifdef NVCOOP_LAB
         if (g_config.testWindow)
             dev::KeepTestWindowAside();
+        if (g_labScriptMs > 0 && g_worldLoaded && !g_loadingSave)
+            game::LabRunScripts(g_labScriptMs);
         dev::KeepTestMuted();   // TestMute=1
+        if (g_worldLoaded && !g_loadingSave)
+            dev::CheckHalfLoaded("frame");
 #endif
         dev::EveryFrame();
         LARGE_INTEGER start, end;
@@ -2655,6 +3749,9 @@ namespace
         for (double& part : g_partClock.m_lastFrame)
             part = 0;
         EveryFrameWork();
+        QueryPerformanceCounter(&g_partClock.m_last);
+        UpdateMarks();
+        g_partClock.Done(kPartRecorder);
         QueryPerformanceCounter(&end);
         double ms = QpcMs(start, end);
         g_lastOursMs = ms;
@@ -2868,6 +3965,10 @@ namespace
             s_maxHealth = game::MaxHealth(game::Player());
             if (g_downed)
                 s_health = 0;
+#ifdef NVCOOP_LAB
+            if (g_labZeroUntil && !coop::IsDue(now, g_labZeroUntil))
+                s_health = 0;
+#endif
             g_coop.SetMyHealth(s_health, s_maxHealth);
         }
 
@@ -2890,7 +3991,7 @@ namespace
         }
         me.runSpeed = s_runSpeed;
         g_coop.SetSplitZones(g_config.farCells && g_config.farAreas);
-        if (uint32_t to = game::TakeDoorTrip())
+        if (net::HeadingTo to = game::TakeDoorTrip(); to.space)
             g_coop.NoteDoorTrip(to, now);
         g_coop.SetMyPose(me);
         if (g_coop.InGame())
@@ -2957,9 +4058,22 @@ namespace
             g_cutscene = false;
             g_standIns.RemoveAll();
         }
+        {
+            static std::vector<coop::Pose> others;
+            others.clear();
+            if (g_coop.InGame())
+                for (const auto& [id, remote] : g_coop.Remotes())
+                    if (coop::Pose p; remote.motion.Sample(now, p))
+                        others.push_back(p);
+            game::SetOthersAt(others);
+        }
         g_partClock.Done(kPartPlayers);
+        game::StepSecondWorld();
         game::UpdateFarCells(now);
         {
+            static std::vector<coop::FriendAway> away;   // in an outdoor world we aren't in
+            static bool s_farShort = false;
+            away.clear();
             static std::vector<coop::FriendCell> farFriends;
             static std::vector<coop::FriendPlace> inside;
             static std::vector<uint32_t> anchors;
@@ -2978,30 +4092,77 @@ namespace
                                 static_cast<int>(std::floor(p.y / 4096.0f))});
                         else if (p.space != me.space && game::IsInteriorPlace(p.space))
                             inside.push_back({id, p.space});
+                        else if (game::IsOtherWorld(p.space, g_config.secondWorld))
+                            away.push_back({id, p.space, static_cast<int>(std::floor(p.x / 4096.0f)),
+                                static_cast<int>(std::floor(p.y / 4096.0f))});
                     }
                     if (TESObjectREFR* who = g_standIns.Character(id))
                         anchors.push_back(game::RefId(who));
                 }
-            static uint32_t s_usedMb = 0, s_nextMemoryLook = 0;
-            if (hosting && (!farFriends.empty() || !inside.empty()) && coop::IsDue(now, s_nextMemoryLook))
-            {
-                AddressSpace a = GetAddressSpace();
-                s_usedMb = a.totalMb > a.freeMb ? a.totalMb - a.freeMb : 0;
-                s_nextMemoryLook = now + 2000;
-            }
-            game::UpdateFarArea(hosting, farFriends, s_usedMb, now);
-            game::UpdateFarInteriors(hosting, inside, s_usedMb, now);
-            game::KeepFarActorsInPlace(hosting && (!farFriends.empty() || !inside.empty()));
+            static std::vector<std::pair<uint8_t, net::HeadingTo>> headings;
+            headings.clear();
+            if (hosting && g_loadAhead)
+                for (const auto& [id, remote] : g_coop.Remotes())
+                    if (net::HeadingTo to; g_coop.HeadingOf(id, now, to))
+                        headings.push_back({id, to});
+            coop::FarMemory memory;
+            if (hosting && (!farFriends.empty() || !inside.empty() || !headings.empty() || !away.empty() ||
+                game::SecondWorldRuns()))
+                memory = WatchMemory();
+            coop::Room room = coop::RoomForMore(memory);
+            if (room != coop::Room::None)   // ahead of a friend going through a door: only while there is room
+                for (const auto& [id, to] : headings)
+                {
+                    if (to.space == game::OutdoorWorldId())
+                        farFriends.push_back({id, static_cast<int>(std::floor(to.x / 4096.0f)),
+                            static_cast<int>(std::floor(to.y / 4096.0f))});
+                    else if (to.space != me.space && game::IsInteriorPlace(to.space))
+                        inside.push_back({id, to.space});
+                    else if (game::IsOtherWorld(to.space, g_config.secondWorld) &&
+                        std::none_of(away.begin(), away.end(), [id](const coop::FriendAway& a) { return a.id == id; }))
+                        away.push_back({id, to.space, static_cast<int>(std::floor(to.x / 4096.0f)),
+                            static_cast<int>(std::floor(to.y / 4096.0f))});
+                }
+            if (g_labOldRoom && memory.known)
+                room = memory.freeMb < 795 ? coop::Room::None : coop::Room::Some;   // over 3300 of 4095 MB used
+            const bool second = game::UpdateSecondWorld(hosting && g_config.secondWorld != 0, away, memory, s_farShort, now);
+            NoteOtherWorldMemory(hosting && memory.known && !second, memory, now);
+            game::CheckFreedHeap();   // lab only
+            if (!game::SecondWorldRuns())   // it has its own looks
+                game::CheckFreedPhysics("a frame of ours");   // lab only
+            bool cells = game::UpdateFarArea(hosting, farFriends, room, now);
+            bool interiors = game::UpdateFarInteriors(hosting, inside, room, now, !cells);
+            s_farShort = !(cells && interiors);
+            NoteFarMemory(hosting && memory.known && !(cells && interiors), memory, now);   // memory: looked at only while hosting friends far away
+            game::KeepFarActorsInPlace(hosting && (!farFriends.empty() || !inside.empty() || game::SecondWorldRuns()), anchors);
             game::SetDetectionAnchors(anchors);
         }
         if (g_coop.GetRole() == coop::Role::Host)
             KillFriendsKills(now);
         if (g_coop.GetRole() == coop::Role::Host)
+        {
             g_npcs.Share(g_coop, now, me, g_standIns);
+            g_npcs.UpdateBodies(g_coop, me, now);
+        }
         else if (g_coop.InGame())
         {
             g_npcs.Update(g_coop, now, me, g_standIns);
+            g_npcs.UpdateBodies(g_coop, me, now);
             g_npcs.CheckDesyncs(g_coop, now, me);
+            static coop::AwayNotice s_away;
+            s_away.Quiet(now);
+            if (std::optional<bool> run = g_coop.TakeMyPlaceRun())
+            {
+                coop::AwayNotice::Say say = s_away.Heard(*run, now, me.space);
+                if (say != coop::AwayNotice::Say::Nothing)
+                {
+                    const char* text = say == coop::AwayNotice::Say::NotRun ?
+                        "Co-op: the host's game isn't running this area. People and creatures here stand still until the host comes." :
+                        "Co-op: the host's game is running this area now.";
+                    LOG_INFO("Areas: told our player: %s", text);
+                    game::Notify(text, 8);
+                }
+            }
             for (const net::NpcAttack& attack : g_coop.TakeNpcAttacks())
                 g_npcs.Attack(attack.ref, attack.shots, attack.reload, attack.release);
         }
@@ -3017,6 +4178,9 @@ namespace
                 game::Notify(text.c_str(), 6);
             }
         }
+        g_partClock.Done(kPartNpcs);
+        RecordRows(now);
+        g_partClock.Done(kPartRecorder);
         g_doors.Update(g_coop, now, &g_progress, g_standIns);
         g_mines.Update(g_coop, g_standIns, now);
         g_partClock.Done(kPartDoors);
@@ -3030,8 +4194,13 @@ namespace
         g_partClock.Done(kPartContainers);
         g_items.Update(g_coop, now);
         g_partClock.Done(kPartItems);
+        game::UpdateAreas(g_coop, now);   // before what the same script tells the host about quests
         g_quests.Update(g_coop, now);
+        game::UpdatePartyItems(g_coop, now);
         g_objects.Update(g_coop, now);
+        game::UpdateTriggers(g_coop.InGame());
+        game::UpdateGates(g_coop, g_config.secondWorld != 0, g_downed, now);
+        game::UpdateScreen(g_coop, now);
         g_partClock.Done(kPartQuests);
         game::Dialogue::TalkLogSettings talkLog;
         talkLog.on = g_config.talkLog;
@@ -3099,26 +4268,55 @@ namespace
         game::ScreenFromHost(g_coop.GetRole() == coop::Role::Friend && g_coop.InGame());
         game::HostRunsNpc([](const TESObjectREFR* npc) { return g_npcs.CopiedFromHost(game::RefId(npc)); });
         for (const net::PlayerCommand& c : game::TakePlayerCommands())
+        {
+            if (c.kind == net::PlayerCommandKind::AddItem && g_coop.GetRole() == coop::Role::Host)
+                game::GaveEveryone();
             g_coop.SharePlayerCommand(c);
+        }
+        for (const game::PatientCommand& p : game::TakePatientCommands())
+            g_coop.SharePlayerCommandWith(p.player, p.command);
         for (uint8_t joiner : g_coop.TakeWelcomed())
         {
-            std::vector<net::PlayerCommand> catchUp = game::GearForJoiner();
+            std::vector<net::PlayerCommand> catchUp = game::GearForJoiner(joiner);
             for (const net::PlayerCommand& c : catchUp)
                 g_coop.SharePlayerCommandWith(joiner, c);
             LOG_INFO("Gear: %s caught up on the gear lockers (%zu commands)", g_coop.NameOf(joiner).c_str(),
                 catchUp.size());
+        }
+        if (g_worldLoaded && !g_loadingSave)
+        {
+            std::vector<game::PlayerCommandFor> commands;
+            std::vector<std::pair<uint8_t, net::ScriptVar>> vars;
+            std::vector<uint8_t> friends;
+            for (const auto& [id, remote] : g_coop.Remotes())
+                friends.push_back(id);
+            game::UpdateSearches(now, friends, commands, vars);
+            for (const game::PlayerCommandFor& c : commands)
+                g_coop.SharePlayerCommandWith(c.player, c.command);
+            for (const auto& [player, var] : vars)
+                g_coop.SendScriptVars({var}, player);
         }
         static uint32_t s_nextRewardLook = 0;
         if (g_coop.InGame() && g_worldLoaded && !g_loadingSave && coop::IsDue(now, s_nextRewardLook))
         {
             s_nextRewardLook = now + 2000;
             game::UpdateRewardBoxes(g_coop.GetRole() == coop::Role::Host);
+            game::UpdateRoomLocker();
         }
+        if (g_scriptedHolds.Any() && g_worldLoaded && !g_loadingSave && !g_coop.InGame())
+            for (const net::PlayerCommand& c : g_scriptedHolds.GiveBack())
+                LOG_INFO("Scripted: the session is over; ended what the host's scripts held here (command %u, %08X, "
+                    "switches %02X): %s", static_cast<unsigned>(c.kind), c.form, c.flags,
+                    game::ApplyPlayerCommand(c) ? "done" : "couldn't");
         if (g_worldLoaded && !g_loadingSave)
             for (const net::PlayerCommand& c : g_coop.TakePlayerCommands())
-                if (!game::ApplyPlayerCommand(c))
+                if (game::ApplyPlayerCommand(c))
+                    g_scriptedHolds.Done(c);
+                else
                     LOG_INFO("Scripted: couldn't do the host's command %u (%08X %08X) here",
                         static_cast<unsigned>(c.kind), c.form, c.ref);
+        if (g_worldLoaded && !g_loadingSave)
+            game::DoLineUses(now);
         g_partClock.Done(kPartScripted);
         if (g_coop.GetRole() == coop::Role::Friend)
             AskAboutCompanion(now);
@@ -3196,32 +4394,62 @@ namespace
             CheckRealTimeMenus();
             if (g_config.mode != Config::Mode::Off && !game::AddCoopToMainMenu(&HostClicked, &JoinClicked))
                 LOG_WARN("Main menu: couldn't add Host Co-op and Join Co-op (another plugin changed it?)");
-            g_dialogue.Install(g_coop, g_npcs, g_progress, g_standIns);
+            g_quests.SetNpcs(g_npcs);
+            g_dialogue.Install(g_coop, g_npcs, g_progress, g_standIns, g_quests);
             g_terminals.Install(g_coop, g_progress);
             game::InstallFarCellGuard();
+            game::InstallBuiltCells();
+            game::InstallFormIdGuard();
+            game::KeepFriendsPlacesFromWarp();
             game::InstallFarInteriorGuard();
+#ifndef NVCOOP_LAB
+            if (g_config.secondWorld)
+#endif
+                game::InstallSecondWorldGuard();
+            game::InstallScenePortalGraphGuard();
+            if (game::InstallShotsInTheirOwnWorld())
+                LOG_INFO("Shots: they look for what they hit in the area they are in (hooked the game's two searches)");
+            game::InstallDisguises();
             game::InstallNpcTakeGuard();
             game::InstallLoadedItemGuard();
             game::InstallFreedFormGuard();
+            if (!g_containers.InstallItemScreens(g_coop, g_npcs))
+                LOG_WARN("Containers: the game's item screens aren't as expected; a companion's may not show what the "
+                    "host's holds");
+            if (!game::InstallPickpockets(g_coop, g_npcs))
+                LOG_WARN("Pickpocket: the game's item screen isn't as expected; the host's people don't react to a friend");
             if (!game::InstallDetectionNearFriends())
                 LOG_WARN("Detection: the game's code isn't as expected; NPCs near a friend far away won't notice them");
             if (game::InstallAllyDetectionSkip())
                 LOG_INFO("Sneak: other players' characters don't count as seeing you (hooked the sneak meter's teammate check)");
             else
                 LOG_WARN("Sneak: the sneak meter's teammate check isn't as expected; other players may show you as detected");
+            if (game::InstallKeptTargets())
+                LOG_INFO("Threat: enemies leave a player who is down (hooked the game's pick of a target)");
+            else
+                LOG_WARN("Threat: the pick of a target isn't as expected; a hostile enemy may go on at a player who is down");
             g_activations.Install(g_coop, g_progress);
             g_sleepWait.Install(g_coop);
             LoadOwnSaves();
+            g_coop.SetSaveAge(&SaveAge);
             if (!game::InstallLoadCheck(&MayLoad))
                 LOG_WARN("Saves: couldn't hook loading (another plugin changed it?); friends' loads won't wait for the host");
             game::ListenForHits();
+            if (!game::InstallHostNpcGuards())
+                LOG_WARN("NPCs: the game's code isn't as expected; NPCs the host runs can be hurt or die here alone");
             if (!game::WatchExplosions())
                 LOG_WARN("Explosions: couldn't watch them; they won't line up on others' screens");
             if (!game::WatchPlayerCommands())
                 LOG_WARN("Scripted: couldn't watch script commands; friends won't follow scripted sequences");
             game::ListenForEnables();
+            game::BoatNeeds([](uint8_t player, coop::Pose& at) { return g_coop.PlayerPose(player, at); },
+                [](uint32_t companion) { return g_coop.LedBy(companion); });
             if (!game::WatchActivations())
                 LOG_WARN("Activations: couldn't watch them; friends' uses of activators stay in their own game");
+            if (!game::HookFriendProgress())
+                LOG_WARN("Quests: couldn't watch objects' scripts; what a friend finds alone won't count for quests");
+            if (!game::WatchTriggers(g_standIns))
+                LOG_WARN("Triggers: couldn't watch them; a scripted attack may go on for a player it should spare");
             if (!game::WatchObjectCommands())
                 LOG_WARN("Objects: couldn't watch PlayGroup and SetDestroyed; friends won't see objects scripts change");
             CheckCrashReporter();
@@ -3238,6 +4466,8 @@ namespace
                 std::string file = MessageText(msg);
                 LOG_INFO("Loading a save: %s", file.c_str());
                 g_coop.SetCurrentSave(coop::SaveNameOf(file));
+                g_loadingName = coop::SaveNameOf(file);
+                RestoreLinesOfSave(g_loadingName);
                 if (g_coop.GetRole() == coop::Role::Host && g_coop.InGame())
                     g_coop.ShareSave(file, true);
                 g_expectedLoad.clear();
@@ -3262,18 +4492,27 @@ namespace
             g_worldLoaded = false;
             game::ForgetHolds();
             game::ForgetParked();
+            game::LetGoOfSecondWorld("a save loads, or back to the main menu");
             game::LetGoOfFarCells();
             game::LetGoOfFarInteriors();
             g_gameOver = false;
+            ForgetDowned();
             game::ForgetInventoryGate();
             g_standIns.Forget();
+            game::ForgetTriggers();
+            game::ForgetGates();
             g_npcs.Forget();
+            g_containers.Forget();
+            game::ForgetPatients();
             g_doors.Forget();
             g_mines.Forget();
             g_progress.Forget();
             g_partyWatch.Rebaseline(GetTickCount());
             g_quests.Forget();
+            game::SearchesLoaded();
+            g_companions.Loaded();
             g_objects.Forget();
+            g_items.Forget();
             g_coop.ForgetMyPlace();
             g_hasTravel = false;
             g_inspector.Forget();
@@ -3283,6 +4522,7 @@ namespace
         {
             std::string file = MessageText(msg);
             LOG_INFO("Saved: %s", file.c_str());
+            KeepNotesWithSave(coop::SaveNameOf(file));
             g_coop.SetCurrentSave(coop::SaveNameOf(file));
             if (g_coop.GetRole() == coop::Role::Host && g_coop.InGame())
                 g_coop.ShareSave(file, false);
@@ -3301,7 +4541,10 @@ namespace
         case NVSEMessagingInterface::kMessage_PostLoadGame:
             g_loadingSave = false;
             if (msg->data)
+            {
                 LOG_INFO("Save loaded");
+                RestoreSearchesOfSave(g_loadingName);
+            }
             else
                 LOG_WARN("The save didn't load (the game says it failed)");
             OnWorldLoaded();
@@ -3313,6 +4556,8 @@ namespace
             break;
         case NVSEMessagingInterface::kMessage_ExitGame:
         case NVSEMessagingInterface::kMessage_ExitGame_Console:
+            StopFreezeWatch();
+            FinishMarks();
             g_coop.Stop();
             g_lab.Stop();
             game::StopVoice();
@@ -3339,6 +4584,17 @@ bool NVSEPlugin_Query(const NVSEInterface* nvse, PluginInfo* info)
     LOG_INFO(NVCOOP_MOD_NAME " " NVCOOP_MOD_VERSION " (NVCoop %s), " NVCOOP_CREDIT ", modified: not the official mod; starting (xNVSE %08X, game %08X)",
         NVCOOP_VERSION_STRING, nvse->nvseVersion, nvse->runtimeVersion);
 
+    {
+        // the lines hold only this PC's time of day; tools/timeline.py puts both PCs' logs on one clock with these
+        FILETIME utc, local;
+        GetSystemTimeAsFileTime(&utc);
+        FileTimeToLocalFileTime(&utc, &local);
+        auto ms = [](const FILETIME& f) {
+            return static_cast<long long>(((static_cast<uint64_t>(f.dwHighDateTime) << 32 | f.dwLowDateTime) -
+                116444736000000000ull) / 10000);
+        };
+        LOG_INFO("Clock: this log starts at %lld ms UTC, local time is %lld ms ahead", ms(utc), ms(local) - ms(utc));
+    }
     if (nvse->runtimeVersion != RUNTIME_VERSION_1_4_0_525)
     {
         LOG_ERROR("Unsupported game version %08X: needs the Steam version 1.4.0.525", nvse->runtimeVersion);
@@ -3367,6 +4623,8 @@ bool NVSEPlugin_Load(NVSEInterface* nvse)
     if (!dev::ApplyTestAppData(g_config.testAppData))
         dev::CloseTestCopy("TestAppData couldn't be applied");
     dev::SetTestMute(g_config.testMute);
+    if (g_config.testWindow)
+        dev::SetNoRealInput();
     dev::SetFocusInput(g_config.focusInput);
 #endif
     g_config.LoadPlayer(PlayerSettingsPath());
@@ -3379,12 +4637,24 @@ bool NVSEPlugin_Load(NVSEInterface* nvse)
             g_config.askMode ? 1 : 0, g_config.askHardcore ? 1 : 0);
     if (g_config.allowSecondCopy)
         AllowSecondCopy(g_config.secondCopyWaits);
+    const bool wantsBorderless = g_config.borderless;   // the lab's test window is always borderless
 #ifdef NVCOOP_LAB
     if (g_config.testWindow)
+    {
         dev::InstallTestWindow(g_config.testWindowPlace);
+        g_config.borderless = true;   // never real full screen; KeepTestWindowAside has the window's place
+    }
 #endif
     if (g_config.borderless)
         display::Install();
+#ifdef NVCOOP_LAB
+    video_textures::PretendCard(g_config.testVideoMemoryMb);
+    if (g_config.testVideoWatch)
+        dev::WatchVideoMemory();
+#endif
+    game::InstallDeviceBack();
+    if (g_config.videoTextures != coop::VideoTextures::Off)
+        video_textures::Install(g_config.videoTextures, wantsBorderless);
     if (g_config.blockDiscordOverlay)
         BlockCrashingDlls();
     if (!game::Init(nvse))
@@ -3409,6 +4679,7 @@ bool NVSEPlugin_Load(NVSEInterface* nvse)
             LOG_INFO("Lab channel open (%s): tools on this PC, for this Windows user only, can run console lines "
                 "in the game", pipe.c_str());
     }
+    StartMarkKey();
     LOG_INFO("Hello from NVCoop! Plugin loaded");
     return true;
 }

@@ -3,10 +3,13 @@
 #pragma once
 
 #include "coop/coop.h"
+#include "coop/item_screen.h"
 
 #include <cstdint>
 #include <set>
 #include <vector>
+
+class TESObjectREFR;
 
 namespace game
 {
@@ -15,10 +18,19 @@ namespace game
     class Containers
     {
     public:
-        void Update(coop::Coop& coop, uint32_t now, const Npcs& npcs);
+        void Update(coop::Coop& coop, uint32_t now, Npcs& npcs);
+        // living NPCs' items: a friend's screen waits for the host's contents
+        bool InstallItemScreens(coop::Coop& coop, Npcs& npcs);
+        // a save is loading: what was open or on its way belongs to the world before it
+        void Forget();
+        bool MayOpen(TESObjectREFR* ref, int mode);
 
     private:
-        void HostApply(coop::Coop& coop);
+        void HostApply(coop::Coop& coop, const Npcs& npcs);
+        void ItemScreens(coop::Coop& coop, Npcs& npcs, uint32_t now, uint32_t openRef);
+        coop::ItemScreen m_itemScreen;
+        coop::Coop* m_coop = nullptr;
+        Npcs* m_npcs = nullptr;
         void FriendLook(coop::Coop& coop, const Npcs& npcs, uint32_t now);
         void GiveBodies(coop::Coop& coop, const Npcs& npcs, uint32_t now);
         std::vector<uint32_t> m_bodyRefs;

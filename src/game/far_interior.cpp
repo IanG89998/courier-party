@@ -1,11 +1,16 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/far_interior.h"
+#include "game/second_world.h"
 
 #include "game/addresses.h"
+#include "game/cell_wait.h"
 #include "game/game.h"
 #include "game/internal.h"
+#include "game/scene_graph.h"
+#include "crash.h"
 #include "log.h"
+#include "dev/half_loaded.h"
 
 #include "nvse/GameObjects.h"
 #include "nvse/GameForms.h"
@@ -30,7 +35,30 @@ namespace game
 
         void* Tes() { return *reinterpret_cast<void**>(layout::kTesSingleton); }
         int StateOf(void* cell) { return reinterpret_cast<int(__thiscall*)(void*)>(layout::kCellState)(cell); }
-        void* NodeOf(void* cell) { return reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellNode)(cell); }
+        bool g_ownBuffer = true;   // off in tests: the buffer and the node as before 2026-12-23
+
+        void* NodeOf(void* cell)
+        {
+            return reinterpret_cast<void*(__thiscall*)(void*)>(g_ownBuffer ? layout::kCellNode : layout::kCellLoad3D)(cell);
+        }
+
+        // The game keeps the last 3 interiors it used in a buffer, and unloads the last one when a new one comes in or
+        // memory runs short. It never looks whether that one is attached: only the player's own is, without us. A friend's
+        // interior was unloaded that way with the friend in it, and stopped being run. So ours is out of the buffer while
+        // it is attached (the game puts it back as it is detached), and what is pushed out then is never attached.
+        void** InteriorBuffer(unsigned& size)
+        {
+            size = *reinterpret_cast<const unsigned*>(addr::kSettingInteriorCellBuffer + addr::kSettingValue);
+            return Tes() && size <= 1024 ? Field<void**>(Tes(), layout::kTesInteriorBuffer) : nullptr;
+        }
+
+        void OutOfInteriorBuffer(void* cell)
+        {
+            unsigned size;
+            void** buffer = InteriorBuffer(size);
+            if (g_ownBuffer && coop::TakeOutOfList(buffer, size, cell))
+                LOG_INFO("Far interior %08X: out of the game's buffer while it is ours", static_cast<TESForm*>(cell)->refID);
+        }
 
         std::set<void*> g_ours;
         uint32_t g_oursChanged = 0;
@@ -69,9 +97,15 @@ namespace game
         void* root = Field<void*>(Tes(), layout::kTesSceneRoot);
         if (!root)
             return why = "no scene root", false;
+        NoCellLoads alone;   // building it uses the save game's list, as building an outdoor cell does
+        if (!alone)
+            return why = "the game is reading a cell ahead", false;
 
         bool loaded = reinterpret_cast<bool(__thiscall*)(void*)>(layout::kCellLoadRefs)(cell);
-        reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kCellAttachStart)(cell, root);
+        {
+            KeepScenePortalGraph keep(cell, "Far interior");
+            reinterpret_cast<void(__thiscall*)(void*, void*)>(layout::kCellAttachStart)(cell, root);
+        }
         int afterStart = StateOf(cell);
         void* havok = reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellHavokWorld)(cell);
         void* outdoor = reinterpret_cast<void*(__cdecl*)()>(layout::kOutdoorHavokWorld)();
@@ -91,13 +125,20 @@ namespace game
                 reinterpret_cast<void(__thiscall*)(void*, void*)>(addr::kNiAVObjectUpdate)(node, update);
             }
         }
+        // its lights out of the scene: interiors share their coordinates, so they lit the player's interior. The
+        // game puts them back when the player goes in (we detach it first, and the game attaches it as its own)
+        AttachCellLights(cell, false);
         SetHidden(cell, true);
+#ifdef NVCOOP_LAB
+        dev::CheckHalfLoaded("a far interior attached");
+#endif
         state = StateOf(cell);
         LOG_INFO("Far interior %08X: attached (state %d, was %d; refs loaded %d, %d after the first half; its havok world "
             "%s, %s the outdoor one; scene node %s)", cellId, state, before, loaded, afterStart, havok ? "found" : "none",
             havok == outdoor ? "is" : "isn't", NodeOf(cell) ? "hidden" : "none");
         if (state != 6)
             return why = "its state is " + std::to_string(state) + " after attaching", false;
+        OutOfInteriorBuffer(cell);
         g_ours.insert(cell);
         ++g_oursChanged;
         return true;
@@ -108,12 +149,38 @@ namespace game
         void* cell = InteriorCell(cellId);
         if (!cell || !g_ours.count(cell))
             return why = "not one of ours", false;
-        SetHidden(cell, false);
-        reinterpret_cast<void(__thiscall*)(void*, bool)>(layout::kCellDetach)(cell, true);
         g_ours.erase(cell);
         ++g_oursChanged;
-        LOG_INFO("Far interior %08X: detached (state %d)", cellId, StateOf(cell));
+        SetHidden(cell, false);
+        const int state = StateOf(cell);
+        if (g_ownBuffer && state != 5 && state != 6)
+        {
+            LOG_WARN("Far interior %08X: not attached any more (state %d); only forgotten", cellId, state);
+            return true;
+        }
+        unsigned size;
+        if (void** buffer = InteriorBuffer(size); buffer && g_ownBuffer)
+            coop::FreeTheLastPlace(buffer, size, [](void* c) { return StateOf(c) == 5 || StateOf(c) == 6; });
+        reinterpret_cast<void(__thiscall*)(void*, bool)>(layout::kCellDetach)(cell, true);
+        LOG_INFO("Far interior %08X: detached (state %d, was %d)", cellId, StateOf(cell), state);
         return true;
+    }
+
+#ifdef NVCOOP_LAB
+    void LabInteriorBuffer(bool on) { g_ownBuffer = on; }
+#endif
+
+    // Called before anything of the cell is freed. Kept in our list, it was let go of later as if still attached.
+    void ForgetFarInterior(void* cell, const char* how)
+    {
+        if (!g_ownBuffer && g_ours.count(cell))
+            LOG_WARN("Far interior %08X: the game %s it while a friend may be in it (state %d); kept in our list (test)",
+                static_cast<TESForm*>(cell)->refID, how, StateOf(cell));
+        if (!g_ownBuffer || !g_ours.erase(cell))
+            return;
+        ++g_oursChanged;
+        LOG_WARN("Far interior %08X: the game %s it (state %d); not ours any more", static_cast<TESForm*>(cell)->refID, how,
+            StateOf(cell));
     }
 
     int FarInteriorState(uint32_t cellId, bool& hidden, std::vector<uint32_t>& actors)
@@ -173,13 +240,38 @@ namespace game
     {
         bool g_guarded = false;
         std::map<uint32_t, uint32_t> g_planned;
-        uint32_t g_nextPlanLook = 0, g_nextMemoryNote = 0;
+        uint32_t g_nextPlanLook = 0;
     }
 
-    void UpdateFarInteriors(bool hosting, const std::vector<coop::FriendPlace>& friends, uint32_t usedMb, uint32_t now)
+#ifdef NVCOOP_LAB
+    namespace
     {
+        uint32_t g_labWaitMs = 0;
+        std::map<uint32_t, uint32_t> g_labAsked;
+
+        bool LabHoldsAttach(uint32_t id, uint32_t now)
+        {
+            if (!g_labWaitMs)
+                return false;
+            uint32_t asked = g_labAsked.emplace(id, now).first->second;
+            return now - asked < g_labWaitMs;
+        }
+    }
+
+    void LabFarInteriorWait(uint32_t ms)
+    {
+        g_labWaitMs = ms;
+        g_labAsked.clear();
+    }
+#endif
+
+    bool UpdateFarInteriors(bool hosting, const std::vector<coop::FriendPlace>& friends, coop::Room room, uint32_t now,
+        bool cellsRefused)
+    {
+        static bool s_refused = false;
         if (static_cast<int32_t>(now - g_nextPlanLook) < 0)
-            return;
+            return !s_refused;
+        s_refused = false;
         g_nextPlanLook = now + 500;
         hosting = hosting && g_guarded;
         for (auto it = g_planned.begin(); it != g_planned.end();)
@@ -197,8 +289,11 @@ namespace game
                 DetachFarInterior(id, why);
             }
             g_planned.clear();
-            return;
+            return true;
         }
+        // their lights out again: a reference whose 3D loads after the attach adds its light then
+        for (void* cell : g_ours)
+            AttachCellLights(cell, false);
         TESObjectREFR* player = Player();
         TESObjectCELL* here = player ? player->parentCell : nullptr;
         uint32_t hostCell = here && !here->worldSpace ? here->refID : 0;
@@ -206,19 +301,29 @@ namespace game
         for (const coop::FriendPlace& f : friends)
             if (InteriorCell(f.cell))
                 inside.push_back(f);
-        coop::InteriorPlan plan = coop::PlanFarInteriors(g_planned, inside, hostCell, usedMb, now);
+        coop::InteriorPlan plan = coop::PlanFarInteriors(g_planned, inside, hostCell, room, now, cellsRefused);
         for (uint32_t id : plan.detach)
         {
             std::string why;
             if (InteriorCell(id) && g_ours.count(InteriorCell(id)))
                 DetachFarInterior(id, why);
             g_planned.erase(id);
-            LOG_INFO("Far interiors: let go of %08X (no friend in it for %u s, or we're in it)", id,
-                coop::kFarInteriorKeepMs / 1000);
+            LOG_INFO("Far interiors: let go of %08X (%s)", id, plan.memoryFull || cellsRefused ?
+                "no friend in it, and our game is short of memory" : "no friend in it for 10 s, or we're in it");
         }
         for (uint32_t id : plan.attach)
         {
             std::string why;
+#ifdef NVCOOP_LAB
+            if (LabHoldsAttach(id, now))
+                continue;
+#endif
+            NoCellLoads alone;
+            if (!alone)
+            {
+                g_nextPlanLook = now + 50;
+                break;
+            }
             if (AttachFarInterior(id, why))
             {
                 g_planned[id] = now;
@@ -230,12 +335,8 @@ namespace game
                 g_nextPlanLook = now + 5000;
             }
         }
-        if (plan.memoryFull && static_cast<int32_t>(now - g_nextMemoryNote) >= 0)
-        {
-            g_nextMemoryNote = now + 60000;
-            LOG_WARN("Far interiors: our game uses %u MB (over %u): no more interiors run for friends", usedMb,
-                coop::kFarMemoryLimitMb);
-        }
+        s_refused = plan.memoryFull;
+        return !s_refused;
     }
 
     namespace
@@ -272,11 +373,11 @@ namespace game
             TESObjectCELL* cell = actor ? actor->parentCell : nullptr;
             TESObjectREFR* player = Player();
             TESObjectCELL* ours = player ? player->parentCell : nullptr;
-            if (cell && (Field<uint8_t>(cell, layout::kCellFlags) & 1) && cell != ours)
+            if (cell && cell != ours && ((Field<uint8_t>(cell, layout::kCellFlags) & 1) || InSecondWorldCell(actor)))
             {
                 uint32_t n = ++g_footstepsSkipped;
                 if (n == 1 || n % 1000 == 0)
-                    LOG_DEBUG("Far interiors: footstep effects skipped for actors in an interior we run (%u so far)", n);
+                    LOG_DEBUG("Far interiors: footstep effects skipped for actors in an interior or outdoor world we run (%u so far)", n);
                 return;
             }
             reinterpret_cast<void(__cdecl*)(TESObjectREFR*, int)>(g_footstepNext)(actor, event);
@@ -293,7 +394,7 @@ namespace game
     {
         if (!g_footstepNext)
         {
-            g_footstepNext = HookCall(addr::kFootstepEffectCall, reinterpret_cast<const void*>(&FootstepHook));
+            HookCall(addr::kFootstepEffectCall, reinterpret_cast<const void*>(&FootstepHook), g_footstepNext);
             if (!g_footstepNext)
             {
                 LOG_ERROR("Far interiors: the game's footstep call isn't as expected; no interiors run for friends");

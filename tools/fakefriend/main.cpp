@@ -556,12 +556,14 @@ int main(int argc, char** argv)
         std::string address = argc > 2 ? argv[2] : "127.0.0.1";
         uint16_t port = static_cast<uint16_t>(argc > 3 ? std::atoi(argv[3]) : 27960);
         std::string name = argc > 4 ? argv[4] : "FakeFriend";
+        net::SetLoopbackOnly(address == "127.0.0.1");
         started = coop.Join(address, port, name);
     }
     else if (std::strcmp(argv[1], "host") == 0)
     {
         uint16_t port = static_cast<uint16_t>(argc > 2 ? std::atoi(argv[2]) : 27960);
         std::string name = argc > 3 ? argv[3] : "FakeHost";
+        net::SetLoopbackOnly(true);   // this PC only, so Windows Firewall doesn't ask
         started = coop.Host(port, name);
     }
     else

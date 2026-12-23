@@ -36,8 +36,22 @@ the original can be put back in its place. Don't install both at once.
 ## Credits
 Based on [New Vegas Co-op](https://github.com/Zyrcxies/NewVegasCoop) by Zyrcxies: most of this code is theirs.
 The two-game test hooks (`src/dev/focus_input`, `test_documents`, `test_mute`, `test_window`) are taken from
-[Sufficingpit29's fork](https://github.com/Sufficingpit29/NewVegasCoop) (branch `pr7-lab`), and the revive guards in
-`src/coop/copy_revive.h` from their pull request #12 to the original; thanks to them.
+[Sufficingpit29's fork](https://github.com/Sufficingpit29/NewVegasCoop) (branch `pr7-lab`), the revive guards in
+`src/coop/copy_revive.h` from their pull request #12 to the original, the shared body poses
+(`src/game/body_sync`, `ragdoll`, `havok`) from their pull request #10, and the hook that
+keeps an enemy on one target (`KeepTarget` in `src/game/game.cpp`); thanks to them.
+How a new line of a conversation is told from the last one (`src/game/dialogue.cpp`) is from
+[joschi127's fork](https://github.com/joschi127/FNVVR-Coop-Compat). Not moving an item that is already gone, and
+forgetting item moves on a load, come from [LoAlCo's fork](https://github.com/LoAlCo/NewVegasCoop).
+Fixes taken from other forks of the original, with thanks: doors to another area
+([LoAlCo](https://github.com/LoAlCo/NewVegasCoop), `9f06e2a`) and loot in another condition (`1d4f8f5`), objects animated all the time
+([joschi127](https://github.com/joschi127/FNVVR-Coop-Compat), `b719ec0`), and three crash guards in
+`src/game/engine_guards.cpp` ([Sufficingpit29](https://github.com/Sufficingpit29/NewVegasCoop), `bef2f0b`).
+Switching off an NPC that has an enable parent (`src/coop/kept_off.h`, `797b9ea`) and telling NPCs made while playing
+here from the host's (`WhoRuns` in `src/coop/holds.h`, `44b548c`) are by
+[LoAlCo](https://github.com/LoAlCo/NewVegasCoop).
+Keeping textures in video memory only (`src/video_textures.cpp`) is an idea from New Vegas Tick Fix by carxt; the code is
+our own.
 
 The original's credits:
 Built on [xNVSE](https://github.com/xNVSE/NVSE). Facts about the game's memory and functions were learned from the

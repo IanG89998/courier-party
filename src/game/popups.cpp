@@ -41,7 +41,7 @@ namespace game
 {
     namespace
     {
-        constexpr int kQuestions = 16;
+        constexpr int kQuestions = 17;
         struct Question
         {
             bool open = false;
@@ -216,6 +216,26 @@ namespace game
         SetTileText(tile, label);
         return true;
     }
+
+#ifdef NVCOOP_LAB
+    bool LabPressMessage(int index)
+    {
+        auto* menu = *reinterpret_cast<uint8_t* const*>(addr::kMessageMenu);
+        auto* node = menu ? menu + addr::kMessageMenuButtons + 4 : nullptr;
+        for (int i = 0; node && i < index; ++i)
+            node = *reinterpret_cast<uint8_t* const*>(node + 4);
+        auto* item = node ? *reinterpret_cast<uint8_t* const*>(node) : nullptr;
+        void* tile = item ? *reinterpret_cast<void* const*>(item) : nullptr;
+        if (!tile)
+            return false;
+        // the menu's own answer to a click, given the button's id
+        float id = reinterpret_cast<float(__thiscall*)(void*, uint32_t)>(addr::kTileGetValueFloat)(tile, 0xFAA);
+        LOG_INFO("Lab: pressing button %d of the open message (tile id %.0f)", index, id);
+        reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*)>((*reinterpret_cast<void***>(menu))[3])(menu,
+            static_cast<uint32_t>(id), tile);
+        return true;
+    }
+#endif
 
     int TakeChoice(int id)
     {

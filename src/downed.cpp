@@ -67,7 +67,11 @@
 
     constexpr float kReviveReach = 150;
     constexpr uint32_t kReviveHoldMs = 2000;
+    constexpr uint32_t kStandCheckMs = 6000;
+    constexpr uint8_t kDownedControls = 0x6D;   // what SetPlayerControls(false) turns off
     bool g_downed = false;
+    bool g_wasDownBeforeLoad = false;
+    uint32_t g_standCheckUntil = 0;
     uint32_t g_downedAt = 0, g_nextBleedNotice = 0;
     bool g_gameOver = false;
     int g_reviving = -1;
@@ -212,8 +216,66 @@
             game::PlayAnimFile(game::Player(), kDownedAnim);
         }
         else
+        {
             game::StopAnimFile(game::Player(), kDownedAnim);
+            g_standCheckUntil = now + kStandCheckMs;
+        }
         LOG_INFO("%s", down ? "We're down" : "We're back up");
+    }
+
+    // a save is loading: whoever was down stands in it. Left on, being down outlived the load: the others saw us lying
+    // there with no health, and the loaded game had us bleeding out
+    void ForgetDowned()
+    {
+        g_reviving = g_healing = g_draggedBy = -1;
+        g_labHoldUntil = 0;
+        g_healFix = 0;
+        g_standCheckUntil = 0;
+        if (!g_downed)
+            return;
+        g_downed = false;
+        g_wasDownBeforeLoad = true;
+        if (float max = game::MaxHealth(game::Player()); max > 0)
+            g_coop.SetMyHealth(max * coop::kReviveHealth, max);   // until the loaded game's own is read
+        LOG_INFO("We were down when the save loaded: no longer");
+    }
+
+    void StandAfterLoad()
+    {
+        TESObjectREFR* player = game::Player();
+        // a save made while we were down holds what being down does: these controls off and 1 health. Nothing gave the
+        // controls back, so the loaded game couldn't be played
+        if (game::PlayerDisabledControls() == kDownedControls && game::Health(player) <= 1.5f)
+        {
+            LOG_INFO("This save was made while we were down: standing up as if revived");
+            game::ChangeHealth(player, game::MaxHealth(player) * coop::kReviveHealth - game::Health(player));
+            g_wasDownBeforeLoad = true;
+        }
+        if (!g_wasDownBeforeLoad)
+            return;
+        g_wasDownBeforeLoad = false;
+        game::SetPlayerControls(true);
+        game::StopAnimFile(game::Player(), kDownedAnim);
+        g_standCheckUntil = GetTickCount() + kStandCheckMs;
+    }
+
+    // the stop only asks for the pose to blend out: look for a while, and stop it again if it still plays
+    void CheckStanding(uint32_t now)
+    {
+        static uint32_t s_nextLook = 0;
+        if (g_downed || !g_standCheckUntil || !coop::IsDue(now, s_nextLook))
+            return;
+        s_nextLook = now + 500;
+        if (coop::IsDue(now, g_standCheckUntil))
+        {
+            g_standCheckUntil = 0;
+            return;
+        }
+        if (now - (g_standCheckUntil - kStandCheckMs) >= 1000 && game::IsPlayingAnimFile(game::Player(), kDownedAnim, false))
+        {
+            LOG_INFO("We're up but still play the downed animation; stopping it again");
+            game::StopAnimFile(game::Player(), kDownedAnim);
+        }
     }
 
     std::string g_revivingName;
@@ -243,6 +305,7 @@
     void UpdateDowned(uint32_t now, const coop::Pose& me, float health, float maxHealth, bool healthFresh)
     {
         TESObjectREFR* player = game::Player();
+        CheckStanding(now);
         game::SetPlayerEssential(g_coop.InGame() && !g_gameOver);
         if (g_waitForHostLoad && !g_coop.InGame())
         {

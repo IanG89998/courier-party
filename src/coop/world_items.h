@@ -16,13 +16,27 @@ namespace coop
     constexpr float kItemTurnAngle = 0.35f;
     constexpr float kItemNudge = 2;
     constexpr float kItemNudgeAngle = 0.03f;
-    constexpr uint32_t kOwnItemMs = 2000;
+    // One game leads an item's place at a time, and the host's game decides which. A friend's game leads only what its
+    // player carries, has just let go of, dropped or pushed, until it lies still; all else goes to the host's place.
+    constexpr uint32_t kOwnItemMs = 2000;        // lying still this long, a friend stops leading an item
+    constexpr uint32_t kMaxLooseMs = 10000;      // or this long after its player let go of it, still or not
+    constexpr uint32_t kLedWordMs = 1000;        // what the host said up to this long after that may be older news
+    constexpr uint32_t kMaxFollowTries = 3;      // moves to one place of the host's that our game's physics undoes
     constexpr uint32_t kHeldResendMs = 2000;
     constexpr uint32_t kHostItemStaleMs = 7000;
     constexpr size_t kMaxKnownItems = 4000;
     // after our pick-up, the host's game has this long to say the item is gone; if it still says it is there after
     // that (it refused the pick-up, or gave the ID to a new item), the host's item is shown here again
     constexpr uint32_t kTakeSettleMs = 4000;
+
+    // The game counts every light as an item, but only one with "can be carried" set can be picked up: a lamp fixed
+    // to a wall or ceiling isn't an item to share
+    constexpr uint8_t kLightForm = 0x1E;
+    constexpr uint32_t kLightCarried = 2;
+    constexpr bool IsFixtureLight(uint8_t formType, uint32_t lightFlags)
+    {
+        return formType == kLightForm && !(lightFlags & kLightCarried);
+    }
 
     struct LocalItem
     {
@@ -41,6 +55,7 @@ namespace coop
         bool parentOn = false;
         uint8_t health = net::kNoCondition;
         uint8_t mods = 0;
+        bool byMe = false;   // our player may have moved it: walked into it, pushed it with what it carries, shot it
     };
 
     struct ItemPose
@@ -69,6 +84,8 @@ namespace coop
         std::vector<net::ItemTake> notTaken;   // went near us in our game alone: not sent, the host's comes back
         std::vector<net::ItemDrop> notDropped;   // made near us by our game alone: removed here, not sent
         std::vector<net::ItemMove> moved;
+        std::vector<net::ItemCount> refunds;   // drops the host's game couldn't place: our player gets them back
+        bool letGo = false;   // our player carries what the host's player carries: the host's keeps it
         std::vector<Disagreement> differ;
     };
 
@@ -82,6 +99,8 @@ namespace coop
         ItemActions Look(const std::vector<LocalItem>& local, bool sameArea = true, uint32_t now = 0);
         void SetMyPlace(uint32_t place) { m_myPlace = place; }
         void Made(uint32_t hostRef, uint32_t ourRef);
+        // the host's answer to our drop: our own item becomes the copy of its item
+        void Dropped(uint32_t seq, uint32_t hostRef, uint32_t now = 0);
         uint32_t OurRefOf(uint32_t hostRef) const;
         uint32_t HostRefOf(uint32_t ourRef) const;
         void Clear();
@@ -97,11 +116,21 @@ namespace coop
             uint8_t health = net::kNoCondition; uint8_t mods = 0;
         };
         std::map<uint32_t, Seen> m_seen;
-        struct Own { ItemPose sent; bool held = false; uint32_t movedAt = 0, sentAt = 0; };
+        struct Own { ItemPose sent; bool held = false; uint32_t movedAt = 0, sentAt = 0, looseAt = 0; };
         std::map<uint32_t, Own> m_own;
+        std::map<uint32_t, uint32_t> m_ledUntil;
         std::set<uint32_t> m_holding;
-        std::map<uint32_t, uint32_t> m_followed;
-        std::set<uint32_t> m_dropped;
+        std::set<uint32_t> m_landing;   // let go of on the host's side: followed closely until it lies still there
+        struct Follow { uint32_t word = 0; ItemPose to; uint32_t tries = 0; };
+        std::map<uint32_t, Follow> m_followed;
+        // our drops the host hasn't answered yet, by number; ref 0: it no longer lies here
+        struct Drop { uint32_t ref = 0; net::ItemDrop drop; bool taken = false, refused = false; net::ItemTake take; };
+        std::map<uint32_t, Drop> m_waiting;
+        uint32_t m_lastDrop = 0;
+        std::map<uint32_t, uint32_t> m_boundAt;   // items of ours made the host's, of which it has said nothing yet
+        std::vector<net::ItemTake> m_lateTakes;
+        Drop* WaitingDrop(uint32_t ourRef);
+        void Forget(uint32_t ourRef);
         std::set<uint32_t> m_removed;
         std::set<uint32_t> m_taken;
         std::set<uint32_t> m_switchedOn;

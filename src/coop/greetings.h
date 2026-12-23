@@ -38,9 +38,11 @@ namespace coop
     public:
         static constexpr uint32_t kHoldMs = 10000;
 
-        uint8_t HostGreeted(uint32_t npc, uint8_t me, uint8_t closest, uint32_t now)
+        // <talkingTo>: another player whom that NPC is talking to already, or kNobody. The greeting is nobody's then:
+        // passed on to them, it would start a second conversation as soon as the first is over.
+        uint8_t HostGreeted(uint32_t npc, uint8_t me, uint8_t closest, uint32_t now, uint8_t talkingTo = kNobody)
         {
-            if (Held(npc, now))
+            if ((talkingTo != kNobody && talkingTo != me) || Held(npc, now))
                 return kNobody;
             if (closest != me)
                 m_handed[npc] = now + kHoldMs;

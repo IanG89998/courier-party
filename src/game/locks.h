@@ -57,6 +57,8 @@ namespace game
     std::string LabOpenLock(TESObjectREFR* ref, net::LockHow how);
     // the actor turns its body to face to, as both stand in our game
     std::string LabFace(TESObjectREFR* ref, TESObjectREFR* to);
+    // our player hurts an actor, through the same steps as a shot of theirs: noted at the hit, then its loss read
+    void LabOwnHit(TESObjectREFR* target, float damage);
     bool LabScreenUp();
 #endif
 }

@@ -18,12 +18,8 @@ namespace dev
     {
         decltype(&CreateWindowExA) g_createWindow = nullptr;
         decltype(&ShowWindow) g_showWindow = nullptr;
-        decltype(&SetForegroundWindow) g_setForeground = nullptr;
-        decltype(&SetActiveWindow) g_setActive = nullptr;
-        decltype(&SetFocus) g_setFocus = nullptr;
         decltype(&SetWindowPos) g_setWindowPos = nullptr;
-        decltype(&ClipCursor) g_clipCursor = nullptr;
-        decltype(&SetCursorPos) g_setCursorPos = nullptr;
+        decltype(&MoveWindow) g_moveWindow = nullptr;
         HWND g_window = nullptr;
         int g_place = 0;   // 0 corner (background), 1 left half, 2 right half (in front, still no focus)
 
@@ -57,9 +53,38 @@ namespace dev
             return window && (window == g_window || GetAncestor(window, GA_ROOT) == g_window);
         }
 
+        // Windows asks this before it makes any window of the thread active or gives it the keyboard, whoever asked for
+        // it (the game, Direct3D, another plugin, a message box, a click): always no
+        LRESULT CALLBACK RefuseFocus(int code, WPARAM w, LPARAM l)
+        {
+            if (code == HCBT_ACTIVATE || (code == HCBT_SETFOCUS && w))
+            {
+                static int s_logged = 0;
+                if (s_logged++ < 5)
+                {
+                    char name[64] = {};
+                    GetClassNameA(reinterpret_cast<HWND>(w), name, sizeof(name));
+                    LOG_INFO("Test window: refused the focus to a window of ours (%s)", name);
+                }
+                return 1;
+            }
+            return CallNextHookEx(nullptr, code, w, l);
+        }
+
+        void GuardThisThread()
+        {
+            static thread_local HHOOK s_hook = nullptr;
+            if (s_hook)
+                return;
+            s_hook = SetWindowsHookExA(WH_CBT, RefuseFocus, nullptr, GetCurrentThreadId());
+            if (!s_hook)
+                LOG_WARN("Test window: couldn't guard the focus on this thread (error %lu)", GetLastError());
+        }
+
         HWND WINAPI CreateWindowHook(DWORD exStyle, LPCSTR className, LPCSTR title, DWORD style, int x, int y, int w,
             int h, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param)
         {
+            GuardThisThread();
             bool game = !parent && IsGameWindow(className, title);
             if (game)
             {
@@ -72,6 +97,7 @@ namespace dev
                 }
                 exStyle |= WS_EX_NOACTIVATE;
                 style &= ~WS_VISIBLE;
+                style |= WS_DISABLED;   // clicks and the mouse passing over it don't reach the game
             }
             HWND window = g_createWindow(exStyle, className, title, style, x, y, w, h, parent, menu, instance, param);
             if (game && window)
@@ -94,21 +120,6 @@ namespace dev
             return g_showWindow(window, cmd);
         }
 
-        BOOL WINAPI SetForegroundHook(HWND window)
-        {
-            return Ours(window) ? TRUE : g_setForeground(window);
-        }
-
-        HWND WINAPI SetActiveHook(HWND window)
-        {
-            return Ours(window) ? nullptr : g_setActive(window);
-        }
-
-        HWND WINAPI SetFocusHook(HWND window)
-        {
-            return Ours(window) ? nullptr : g_setFocus(window);
-        }
-
         BOOL WINAPI SetWindowPosHook(HWND window, HWND after, int x, int y, int w, int h, UINT flags)
         {
             if (Ours(window))
@@ -116,18 +127,50 @@ namespace dev
                 flags |= SWP_NOACTIVATE;
                 if (after == HWND_TOP || after == HWND_TOPMOST)
                     after = Layer();
+                if (window == g_window && !(flags & SWP_NOSIZE))   // the game makes it as big as its picture
+                {
+                    RECT want = Wanted(640, 360);
+                    x = want.left;
+                    y = want.top;
+                    w = want.right - want.left;
+                    h = want.bottom - want.top;
+                    flags &= ~SWP_NOMOVE;
+                }
             }
             return g_setWindowPos(window, after, x, y, w, h, flags);
         }
 
-        BOOL WINAPI ClipCursorHook(const RECT*)
+        BOOL WINAPI MoveWindowHook(HWND window, int x, int y, int w, int h, BOOL repaint)
         {
-            return TRUE;   // never trap the mouse
+            if (window != g_window)
+                return g_moveWindow(window, x, y, w, h, repaint);
+            return SetWindowPosHook(window, Layer(), x, y, w, h, repaint ? 0 : SWP_NOREDRAW);
         }
 
-        BOOL WINAPI SetCursorPosHook(int, int)
+        // calls a test copy never makes, whichever DLL asks (user32's own code is replaced, in this process only)
+        BOOL WINAPI NoWindow(HWND) { return TRUE; }                    // SetForegroundWindow, BringWindowToTop
+        HWND WINAPI NoFocus(HWND) { return nullptr; }                  // SetActiveWindow, SetFocus
+        void WINAPI NoSwitch(HWND, BOOL) {}                            // SwitchToThisWindow
+        BOOL WINAPI NoClip(const RECT*) { return TRUE; }               // ClipCursor: never trap the mouse
+        BOOL WINAPI NoMove(int, int) { return TRUE; }                  // SetCursorPos: never move the mouse
+        UINT WINAPI NoSend(UINT count, LPINPUT, int) { return count; } // SendInput: never type into the person's window
+        DWORD WINAPI NoPad(DWORD, void*) { return ERROR_DEVICE_NOT_CONNECTED; }   // XInputGetState
+
+        bool Replace(const char* function, void* replacement)
         {
-            return TRUE;   // never move the mouse
+            auto* code = reinterpret_cast<uint8_t*>(GetProcAddress(GetModuleHandleA("USER32.dll"), function));
+            DWORD old = 0;
+            if (!code || !VirtualProtect(code, 5, PAGE_EXECUTE_READWRITE, &old))
+            {
+                LOG_WARN("Test window: couldn't replace %s", function);
+                return false;
+            }
+            int32_t jump = static_cast<int32_t>(reinterpret_cast<uintptr_t>(replacement) - reinterpret_cast<uintptr_t>(code) - 5);
+            code[0] = 0xE9;
+            std::memcpy(code + 1, &jump, sizeof(jump));
+            VirtualProtect(code, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), code, 5);
+            return true;
         }
 
         void* PatchImport(const char* dll, const char* function, void* replacement)
@@ -194,6 +237,38 @@ namespace dev
         }
     }
 
+    namespace
+    {
+        // The game draws into a window of its own inside its main window, as large as its picture (iSize W and H), so a
+        // small main window showed only the picture's top left corner. Direct3D scales each frame to that inner window:
+        // it is made to fit, in the picture's own shape. What the game draws, and its screenshots, stay as they are.
+        void ShowWholePicture()
+        {
+            HWND inner = GetWindow(g_window, GW_CHILD);
+            RECT room, r;
+            if (!inner || !GetClientRect(g_window, &room) || !GetWindowRect(inner, &r) || room.right < 1 || room.bottom < 1)
+                return;
+            static SIZE s_picture{}, s_set{};
+            const SIZE now{r.right - r.left, r.bottom - r.top};
+            if (now.cx != s_set.cx || now.cy != s_set.cy)
+                s_picture = now;   // the game's own size for it
+            if (s_picture.cx < 1 || s_picture.cy < 1)
+                return;
+            SIZE fit{room.right, MulDiv(room.right, s_picture.cy, s_picture.cx)};
+            if (fit.cy > room.bottom)
+                fit = SIZE{MulDiv(room.bottom, s_picture.cx, s_picture.cy), room.bottom};
+            if (now.cx == fit.cx && now.cy == fit.cy)
+                return;
+            s_set = fit;
+            g_setWindowPos(inner, nullptr, (room.right - fit.cx) / 2, (room.bottom - fit.cy) / 2, fit.cx, fit.cy,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            static int s_logged = 0;
+            if (s_logged++ < 3)
+                LOG_INFO("Test window: the whole picture (%ld x %ld) is shown at %ld x %ld", s_picture.cx, s_picture.cy,
+                    fit.cx, fit.cy);
+        }
+    }
+
     void KeepTestWindowAside()
     {
         static uint32_t s_nextStray = 0;
@@ -236,6 +311,7 @@ namespace dev
             if (s_logged++ < 3)
                 LOG_INFO("Test window: put back in the corner (%d x %d) after something resized it", kW, kH);
         }
+        ShowWholePicture();
     }
 
     void InstallTestWindow(int place)
@@ -244,12 +320,19 @@ namespace dev
         int missing = 0;
         Hook("CreateWindowExA", g_createWindow, reinterpret_cast<void*>(CreateWindowHook), missing);
         Hook("ShowWindow", g_showWindow, reinterpret_cast<void*>(ShowWindowHook), missing);
-        Hook("SetForegroundWindow", g_setForeground, reinterpret_cast<void*>(SetForegroundHook), missing);
-        Hook("SetActiveWindow", g_setActive, reinterpret_cast<void*>(SetActiveHook), missing);
-        Hook("SetFocus", g_setFocus, reinterpret_cast<void*>(SetFocusHook), missing);
         Hook("SetWindowPos", g_setWindowPos, reinterpret_cast<void*>(SetWindowPosHook), missing);
-        Hook("ClipCursor", g_clipCursor, reinterpret_cast<void*>(ClipCursorHook), missing);
-        Hook("SetCursorPos", g_setCursorPos, reinterpret_cast<void*>(SetCursorPosHook), missing);
-        LOG_INFO("Test window: on (background window, no focus, mouse left alone; %d of 8 calls not imported)", missing);
+        Hook("MoveWindow", g_moveWindow, reinterpret_cast<void*>(MoveWindowHook), missing);
+        GuardThisThread();
+        int replaced = Replace("SetForegroundWindow", reinterpret_cast<void*>(NoWindow)) +
+            Replace("BringWindowToTop", reinterpret_cast<void*>(NoWindow)) +
+            Replace("SetActiveWindow", reinterpret_cast<void*>(NoFocus)) +
+            Replace("SetFocus", reinterpret_cast<void*>(NoFocus)) +
+            Replace("SwitchToThisWindow", reinterpret_cast<void*>(NoSwitch)) +
+            Replace("ClipCursor", reinterpret_cast<void*>(NoClip)) +
+            Replace("SetCursorPos", reinterpret_cast<void*>(NoMove)) +
+            Replace("SendInput", reinterpret_cast<void*>(NoSend));
+        bool pad = PatchImport("XINPUT1_3.dll", "XInputGetState", reinterpret_cast<void*>(NoPad)) != nullptr;
+        LOG_INFO("Test window: on (background window; %d of 4 window calls not imported, %d of 8 focus and mouse calls "
+            "replaced, controller %s)", missing, replaced, pad ? "unplugged" : "NOT found in the game's imports");
     }
 }

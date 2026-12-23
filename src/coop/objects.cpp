@@ -50,6 +50,18 @@ namespace coop
         return true;
     }
 
+    bool HostObjects::RepeatedPlay(uint32_t ref, bool destroyed, uint16_t group, bool init, uint32_t now)
+    {
+        auto it = m_lastPlay.find(ref);
+        if (it != m_lastPlay.end() && it->second.group == group && it->second.init == init &&
+            it->second.destroyed == destroyed && now - it->second.at < kRepeatedPlayMs)
+            return true;
+        if (it == m_lastPlay.end() && m_lastPlay.size() >= kMaxKnownObjects)
+            return false;
+        m_lastPlay[ref] = {now, group, init, destroyed};
+        return false;
+    }
+
     bool HostObjects::Health(uint32_t ref, float health, float full, bool destroyed)
     {
         if (health < 0)
@@ -97,6 +109,7 @@ namespace coop
     {
         m_known.clear();
         m_changed.clear();
+        m_lastPlay.clear();
         m_nextResend = 0;
     }
 
@@ -109,6 +122,8 @@ namespace coop
                 return;
             it = m_objects.emplace(host.ref, Object{}).first;
         }
+        if (it->second.host.destroyed != host.destroyed)
+            it->second.undone = 0;
         it->second.host = host;
     }
 
@@ -122,9 +137,17 @@ namespace coop
             here.health < o.host.health - kHealthStep;
         if (here.destroyed != o.host.destroyed && !ownAhead)
         {
-            a.setDestroyed = true;
+            if (here.model != o.undoneModel)
+                o.undone = 0;
+            o.undoneModel = here.model;
+            const uint32_t n = o.undone++;
+            a.setDestroyed = n < kDestroyedTries || (n - kDestroyedTries) % kDestroyedRetryLooks == kDestroyedRetryLooks - 1;
             a.destroyed = o.host.destroyed;
+            a.again = n > 0;
+            a.leftToUs = n == kDestroyedTries - 1;
         }
+        else
+            o.undone = 0;
         if (o.host.group != net::kNoAnimGroup && here.model &&
             (!o.playedAny || o.playedCount != o.host.plays || o.playedModel != here.model))
         {

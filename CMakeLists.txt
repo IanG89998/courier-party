@@ -1,6 +1,23 @@
 cmake_minimum_required(VERSION 3.25)
 project(NVCoop LANGUAGES C CXX)
 
+# The program that records the game's window is a 64-bit one, built apart (preset x64-video); all else is 32-bit.
+option(NVCOOP_VIDEO "Build only NVCoopVideo.exe" OFF)
+if(NVCOOP_VIDEO)
+    if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "NVCoopVideo.exe is a 64-bit program: configure with the x64-video preset.")
+    endif()
+    set(CMAKE_CXX_STANDARD 23)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_executable(NVCoopVideo WIN32 src/video/main.cpp src/coop/video.cpp)
+    target_include_directories(NVCoopVideo PRIVATE src)
+    target_compile_definitions(NVCoopVideo PRIVATE NOMINMAX)
+    target_compile_options(NVCoopVideo PRIVATE /W4 /utf-8 /EHsc)
+    target_link_libraries(NVCoopVideo PRIVATE d3d11 dxgi mfplat mfreadwrite mfuuid mf windowsapp)
+    return()
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "New Vegas is a 32-bit game: configure with the x86 preset (-A Win32).")
 endif()
@@ -43,11 +60,16 @@ add_library(nvcoop_core STATIC
     src/coop/world_items.cpp
     src/coop/desync.cpp
     src/coop/chat.cpp
+    src/coop/marks.cpp
+    src/coop/mark_files.cpp
+    src/coop/video.cpp
+    src/coop/recorder.cpp
     src/coop/voice.cpp
     src/coop/game_mode.cpp
     src/coop/steer.cpp
     src/dev/inspect_text.cpp
     src/dev/lab_channel.cpp
+    src/game/hook_code.cpp
 )
 target_include_directories(nvcoop_core PUBLIC src)
 target_compile_definitions(nvcoop_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -59,6 +81,10 @@ if(NVCOOP_LAB)
 endif()
 target_compile_options(nvcoop_core PUBLIC /W3 /utf-8)
 target_link_libraries(nvcoop_core PUBLIC enet)
+# Compile the standard and external headers once instead of in every file, and several files at a time. CMake adds the
+# precompiled header to each file's dependencies, so a change to it, to a header in it or to a compile option rebuilds.
+target_compile_options(nvcoop_core PRIVATE /MP)
+target_precompile_headers(nvcoop_core PRIVATE src/pch/core.h)
 
 # The plugin the game loads
 add_library(NVCoop SHARED
@@ -67,8 +93,12 @@ add_library(NVCoop SHARED
     src/teleporter.cpp
     src/downed.cpp
     src/chat_voice.cpp
+    src/mark_key.cpp
+    src/video.cpp
+    src/recorder_rows.cpp
     src/quick_start.cpp
     src/crash.cpp
+    src/memory_watch.cpp
     src/dll_blocker.cpp
     src/dev/second_copy.cpp
     src/dev/dump_game.cpp
@@ -77,11 +107,14 @@ add_library(NVCoop SHARED
     src/speech.cpp
     src/voice_out.cpp
     src/display.cpp
+    src/video_textures.cpp
     src/game/game.cpp
     src/game/scripts.cpp
     src/game/hooks.cpp
     src/game/popups.cpp
+    src/game/pickpocket.cpp
     src/game/say_hooks.cpp
+    src/game/host_npcs.cpp
     src/game/looks.cpp
     src/game/commands.cpp
     src/game/lockers.cpp
@@ -90,11 +123,53 @@ add_library(NVCoop SHARED
     src/game/perk_menu.cpp
     src/game/remove_all_items.cpp
     src/game/reload_guard.cpp
+    src/game/helmet_guard.cpp
+    src/game/cell_lock.cpp
+    src/game/light_queue_guard.cpp
+    src/game/navmesh_guard.cpp
+    src/game/ground_guard.cpp
+    src/game/attach_lock.cpp
+    src/game/follower_guard.cpp
+    src/game/move_guard.cpp
+    src/game/region_guard.cpp
+    src/game/combat_group_guard.cpp
+    src/game/copy_guard.cpp
+    src/game/body_swap_guard.cpp
+    src/game/weapon_guard.cpp
+    src/game/idle_guard.cpp
+    src/game/walk_guard.cpp
     src/game/patrol_guard.cpp
+    src/game/swim_table.cpp
+    src/game/script_guard.cpp
+    src/game/cell_wait.cpp
+    src/game/task_cancel.cpp
+    src/game/vertex_buffers.cpp
+    src/game/texture_table.cpp
+    src/game/talk_end.cpp
+    src/game/device_back.cpp
+    src/game/purge_guard.cpp
+    src/game/phys_watch.cpp
+    src/game/physics_check.cpp
+    src/game/heap_guard.cpp
+    src/game/load_level.cpp
+    src/game/physics_guard.cpp
+    src/game/sweep_check.cpp
+    src/game/task_watch.cpp
+    src/game/water_list.cpp
+    src/game/physics_list.cpp
+    src/game/child_finished.cpp
+    src/game/engine_guards.cpp
     src/game/standins.cpp
+    src/game/disguise.cpp
     src/game/npcs.cpp
     src/game/far_cells.cpp
+    src/game/area_warp.cpp
+    src/game/built_cells.cpp
+    src/game/form_ids.cpp
     src/game/far_interior.cpp
+    src/game/second_world.cpp
+    src/game/scene_graph.cpp
+    src/game/shot_world.cpp
     src/game/npc_takes.cpp
     src/game/load_items.cpp
     src/game/doors.cpp
@@ -109,7 +184,16 @@ add_library(NVCoop SHARED
     src/game/sleepwait.cpp
     src/game/containers.cpp
     src/game/items.cpp
+    src/game/havok.cpp
+    src/game/ragdoll.cpp
+    src/game/body_sync.cpp
     src/game/quests.cpp
+    src/game/script_vars.cpp
+    src/game/friend_progress.cpp
+    src/game/gates.cpp
+    src/game/party_items.cpp
+    src/game/screen.cpp
+    src/game/triggers.cpp
     src/game/progress.cpp
     src/game/mover.cpp
     src/game/inspector.cpp
@@ -124,10 +208,16 @@ if(NVCOOP_LAB)
         src/dev/test_window.cpp
         src/dev/test_documents.cpp
         src/dev/test_mute.cpp
-        src/dev/focus_input.cpp)
+        src/dev/focus_input.cpp
+        src/dev/mem_map.cpp
+        src/dev/heap_watch.cpp
+        src/dev/half_loaded.cpp
+        src/dev/video_watch.cpp
+        src/dev/talk_lab.cpp)
     target_link_libraries(NVCoop PRIVATE ole32 dxguid)   # test_mute (COM), focus_input (DirectInput)
 endif()
 target_compile_options(NVCoop PRIVATE /FInvse/prefix.h /MP)
+target_precompile_headers(NVCoop PRIVATE src/pch/plugin.h)
 target_link_libraries(NVCoop PRIVATE nvcoop_core dbghelp psapi)
 # A map file (build/<config>/NVCoop.map) turns addresses in crash dumps into our function names.
 target_link_options(NVCoop PRIVATE /MAP)
@@ -145,9 +235,12 @@ endif()
 # Fake friend: pretend second player for testing on one PC
 add_executable(fakefriend tools/fakefriend/main.cpp)
 target_link_libraries(fakefriend PRIVATE nvcoop_core)
+if(NVCOOP_LAB)
+    set_target_properties(fakefriend PROPERTIES EXCLUDE_FROM_ALL ON)   # a lab build makes the DLL and the unit tests; release makes this too
+endif()
 
 # Tests
 enable_testing()
 add_executable(nvcoop_tests tests/test_main.cpp)
-target_link_libraries(nvcoop_tests PRIVATE nvcoop_core)
+target_link_libraries(nvcoop_tests PRIVATE nvcoop_core iphlpapi)
 add_test(NAME nvcoop_tests COMMAND nvcoop_tests)

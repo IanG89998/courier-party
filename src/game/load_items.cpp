@@ -19,6 +19,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 namespace game
@@ -95,7 +96,23 @@ namespace game
                 }
         }
 
-        // a live form's first word is its class's table of functions, in the game's read-only data
+        // The class name the compiler left beside a table of functions (".?AVTESForm@@"), or "" where there is none
+        const char* ClassOf(uintptr_t table)
+        {
+            __try
+            {
+                const char* type = *reinterpret_cast<const char* const*>(*reinterpret_cast<const uintptr_t*>(table - 4) + 12);
+                return std::memcmp(type + 8, ".?A", 3) == 0 ? type + 8 : "";
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return "";
+            }
+        }
+
+        // A live form's first word is its class's table of functions, in the game's read-only data. The game's own heap
+        // overwrites that word when the form is freed. New Vegas Heap Replacer leaves freed memory as it was: there the
+        // word is what the last destructor set, the table of a base class, which no live form has
         bool LooksAlive(const TESForm* form)
         {
             uintptr_t table = 0;
@@ -107,7 +124,10 @@ namespace game
             {
                 return false;
             }
-            return table >= g_rdataFrom && table < g_rdataTo && (table & 3) == 0;
+            if (table < g_rdataFrom + 4 || table >= g_rdataTo || (table & 3) != 0)
+                return false;
+            const char* name = ClassOf(table);
+            return std::strcmp(name, ".?AVTESForm@@") != 0 && std::strcmp(name, ".?AVBaseFormComponent@@") != 0;
         }
 
         // unlink the map's entry for id while it still points at this form (the entry itself is left to the heap)
@@ -187,6 +207,31 @@ namespace game
                 "its main loop" : "both steps");
         return s_done;
     }
+
+#ifdef NVCOOP_LAB
+    std::string LabFreedForms()
+    {
+        InstallFreedFormGuard();
+        std::string out = "freedforms";
+        for (uint8_t type : {0x3A, 0x3B, 0x2A, 0x28})   // a reference, a character, an NPC's base, a weapon
+        {
+            auto* form = reinterpret_cast<TESForm*(__cdecl*)(uint8_t)>(addr::kCreateFormInstance)(type);
+            if (!form)
+                continue;
+            const auto* word = reinterpret_cast<const uintptr_t*>(form);
+            uintptr_t before = *word;
+            bool live = LooksAlive(form);
+            form->Destroy(true);
+            uintptr_t after = *word;   // freed on purpose: this is what the guard has to go by
+            char one[200];
+            std::snprintf(one, sizeof(one), " ; type %02X before=%08X%s alive=%d after=%08X%s alive=%d", type,
+                static_cast<uint32_t>(before), ClassOf(before), live, static_cast<uint32_t>(after),
+                after >= g_rdataFrom + 4 && after < g_rdataTo ? ClassOf(after) : "", LooksAlive(form));
+            out += one;
+        }
+        return out;
+    }
+#endif
 
     uint32_t FreedFormsSkipped()
     {

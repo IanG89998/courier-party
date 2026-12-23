@@ -6,6 +6,8 @@
 #include "game/addresses.h"
 #include "game/game.h"
 #include "game/far_interior.h"
+#include "game/second_world.h"
+#include "game/havok.h"
 #include "log.h"
 
 #include "nvse/GameObjects.h"
@@ -31,11 +33,19 @@ namespace game
         constexpr uint32_t kLookMs = 500;
         constexpr float kMyReach = 300;
         constexpr float kMyPushReach = 600;
+        // what our player can have moved since the last look: something this near while it walks (from the item's
+        // middle; movables are larger), this near what it carries, or in front of it when it attacked
+        constexpr float kWalkedInto = 130, kWalkedIntoMovable = 260, kPushedByCarried = 100;
+        constexpr float kWalked = 8, kShotReach = 2500, kShotAngle = 0.3f;
+        constexpr uint32_t kShotMs = 1500;
         constexpr uint32_t kGlideMs = 450;
         constexpr uint32_t kStayMs = 700;
         constexpr uint32_t kHeldStayMs = 10000;
         constexpr uint32_t kSettleMs = 1500;
-        constexpr size_t kMaxGlides = 16;
+        constexpr size_t kMaxGlides = 16, kMaxPlaced = 64;
+        constexpr uint32_t kFloorsLoadMs = 2000;   // after a loading screen or a door, before floors can be trusted
+        constexpr uint32_t kNo3DMs = 10000;
+        constexpr float kSank = 8;
         constexpr float kGlideRange = 3000;
 
         coop::ItemPose PoseOf(const WorldItem& w) { return {w.x, w.y, w.z, w.rx, w.ry, w.rz}; }
@@ -74,10 +84,23 @@ namespace game
             m_settling.clear();
             return;
         }
+        TESObjectREFR* us = Player();
+        if (const TESObjectCELL* cell = us ? us->parentCell : nullptr)
+        {
+            const void* place = cell->worldSpace ? static_cast<const void*>(cell->worldSpace) : cell;
+            if (place != m_floorArea || InLoadingScreen())
+                m_floorsUntil = now + kFloorsLoadMs;
+            m_floorArea = place;
+        }
         bool host = coop.GetRole() == coop::Role::Host;
         if (host)
             HostApply(coop, now);
         Glides(now);
+        if (!host && IsAttackPhase(AnimAction(Player())))
+        {
+            m_attackedAt = now;
+            m_attacked = true;
+        }
         if (!coop::IsDue(now, m_nextLook))
             return;
         m_nextLook = now + kLookMs;
@@ -141,6 +164,28 @@ namespace game
         {
             std::vector<coop::LocalItem> local;
             local.reserve(refs.size());
+            coop::Pose me{};
+            const bool posed = GetPose(player, me);
+            const float walked = std::sqrt((player->posX - m_lastX) * (player->posX - m_lastX) +
+                (player->posY - m_lastY) * (player->posY - m_lastY) + (player->posZ - m_lastZ) * (player->posZ - m_lastZ));
+            m_lastX = player->posX;
+            m_lastY = player->posY;
+            m_lastZ = player->posZ;
+            m_attacked = m_attacked && now - m_attackedAt <= kShotMs;
+            const WorldItem carried = ReadWorldItem(m_grabbed ? LookupRef(m_grabbed) : nullptr);
+            auto byMe = [&](const WorldItem& w, bool movable)
+            {
+                float x = w.x - player->posX, y = w.y - player->posY, z = w.z - player->posZ;
+                float d = std::sqrt(x * x + y * y + z * z);
+                if (walked >= kWalked && d < (movable ? kWalkedIntoMovable : kWalkedInto))
+                    return true;
+                if (m_attacked && posed && d < kShotReach &&
+                    std::fabs(std::remainder(std::atan2(x, y) - me.heading, 6.2831853f)) < kShotAngle)
+                    return true;
+                float cx = w.x - carried.x, cy = w.y - carried.y, cz = w.z - carried.z;
+                return m_grabbed && IsThere(carried) &&
+                    cx * cx + cy * cy + cz * cz < kPushedByCarried * kPushedByCarried;
+            };
             for (size_t i = 0; i < refs.size(); ++i)
             {
                 WorldItem w = ReadWorldItem(refs[i]);
@@ -156,6 +201,7 @@ namespace game
                 Condition c = ItemCondition(refs[i]);
                 local.back().health = c.health;
                 local.back().mods = c.mods;
+                local.back().byMe = byMe(w, movable);
                 if (TESObjectREFR* parent = TopEnableParent(refs[i]))
                 {
                     local.back().parent = RefId(parent);
@@ -175,10 +221,18 @@ namespace game
             const void* area = world ? world : player->parentCell;
             coop::ItemActions actions = coop.LookAtItems(local, area == m_area, PlaceOf(player));
             m_area = area;
+            if (actions.letGo)
+            {
+                LOG_INFO("Items: the host's player carries %08X too; ours let go of it", m_grabbed);
+                LetGoOfGrab();
+                m_grabbed = 0;
+            }
             for (const net::ItemState& h : actions.make)
             {
                 TESObjectREFR* made = PlaceItem(h.base, h.count, h.x, h.y, h.z, h.health, h.mods);
                 coop.ItemMade(h.ref, made ? RefId(made) : 0);
+                if (made)
+                    HoldInPlace(made, {h.x, h.y, h.z, h.rx, h.ry, h.rz}, now);
                 if (made && !net::IsMadeWhilePlaying(h.ref))
                     LOG_DEBUG("Items: %08X was picked up in our save but is there in the host's game: a copy (%08X) "
                         "in its place", h.ref, RefId(made));
@@ -216,6 +270,7 @@ namespace game
                     continue;
                 GlideTo(m.ref, {m.x, m.y, m.z, m.rx, m.ry, m.rz}, m.held, now, "the host");
                 ++m_moved;
+                ++m_allMoved;
             }
             for (const net::ItemTake& t : actions.notTaken)
                 LOG_INFO("Items: %08X (%d of %08X) went near us in our game alone, not to our player; not sent as a "
@@ -226,6 +281,7 @@ namespace game
             m_takes += static_cast<uint32_t>(actions.takes.size());
             m_drops += static_cast<uint32_t>(actions.drops.size());
             m_sent += static_cast<uint32_t>(actions.moved.size());
+            m_allSent += static_cast<uint32_t>(actions.moved.size());
         }
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&freq);
@@ -280,9 +336,9 @@ namespace game
             const net::ItemDrop& drop = d.drop;
             uint32_t ours = PlaceOf(Player());
             bool there = drop.space && drop.space != ours;
-            if (there && !IsFarInterior(drop.space))
+            if (there && !IsFarInterior(drop.space) && !InSecondWorld(drop.space, drop.x, drop.y))
             {
-                coop.RefundItems(d.playerId, {drop.base, drop.count, drop.health, drop.mods});
+                coop.AnswerDrop(d.playerId, drop.seq, 0);
                 ++m_refunds;
                 LOG_WARN("Items: %s dropped %d of %08X in place %08X, which our game isn't running; given back",
                     coop.NameOf(d.playerId).c_str(), drop.count, drop.base, drop.space);
@@ -292,11 +348,14 @@ namespace game
             if (placed && there)
             {
                 MoveIntoPlace(placed, {drop.space, drop.x, drop.y, drop.z, 0});
-                LOG_DEBUG("Items: %s's drop (%08X) put in the interior we run for them, %08X",
+                LOG_DEBUG("Items: %s's drop (%08X) put in the place we run for them, %08X",
                     coop.NameOf(d.playerId).c_str(), RefId(placed), drop.space);
             }
             if (placed)
             {
+                if (!there)
+                    HoldInPlace(placed, {drop.x, drop.y, drop.z, drop.rx, drop.ry, drop.rz}, now);
+                coop.AnswerDrop(d.playerId, drop.seq, RefId(placed));
                 ++m_drops;
                 if (drop.health != net::kNoCondition || drop.mods)
                 {
@@ -310,7 +369,7 @@ namespace game
             }
             else
             {
-                coop.RefundItems(d.playerId, {drop.base, drop.count, drop.health, drop.mods});
+                coop.AnswerDrop(d.playerId, drop.seq, 0);
                 ++m_refunds;
                 LOG_WARN("Items: couldn't place %s's drop (%d of %08X); given back", coop.NameOf(d.playerId).c_str(),
                     drop.count, drop.base);
@@ -323,21 +382,58 @@ namespace game
                 continue;
             GlideTo(m.ref, {m.x, m.y, m.z, m.rx, m.ry, m.rz}, m.held, now, coop.NameOf(f.playerId).c_str());
             ++m_moved;
+            ++m_allMoved;
         }
+    }
+
+    // A load: the same IDs may be other things after it (as LoAlCo's fork does)
+    void WorldItems::Forget()
+    {
+        m_glides.clear();
+        m_settling.clear();
+        m_grabbed = 0;
+        m_area = nullptr;
+    }
+
+    // An item just placed: turned as it lies in the other game, or a corner of it starts inside the floor and it drops
+    // through; and kept still until it has its 3D and the floor is there.
+    void WorldItems::HoldInPlace(TESObjectREFR* ref, const coop::ItemPose& at, uint32_t now)
+    {
+        MoveTo(ref, at);
+        RestBodies(ref);
+        if (m_glides.size() >= kMaxPlaced)
+        {
+            m_settling[RefId(ref)] = {now, at.z};
+            return;
+        }
+        Glide& g = m_glides[RefId(ref)];
+        g.from = g.to = at;
+        g.startedAt = now;
+        g.held = false;
+        g.notBefore = m_floorsUntil;
     }
 
     void WorldItems::GlideTo(uint32_t id, const coop::ItemPose& to, bool held, uint32_t now, const char* whose)
     {
         TESObjectREFR* ref = LookupRef(id);
-        if (!ref)
+        // From LoAlCo's fork (https://github.com/LoAlCo/NewVegasCoop, afe86df): an item already taken or switched off
+        // here isn't moved; its physics may be half gone, and moving it is thought to have crashed the game
+        WorldItem w = ReadWorldItem(ref);
+        if (!ref || !w.inCell || !IsThere(w))
+        {
+            m_glides.erase(id);
             return;
+        }
         bool fresh = m_glides.find(id) == m_glides.end();
         TESObjectREFR* player = Player();
         float dx = player ? to.x - player->posX : 0, dy = player ? to.y - player->posY : 0;
         if (fresh && (!Is3DLoaded(ref) || m_glides.size() >= kMaxGlides || dx * dx + dy * dy > kGlideRange * kGlideRange))
         {
+            LOG_DEBUG("Items: %08X put from %s at %s's place (%.0f, %.0f, %.0f) at once: %s", id, Where(ref).c_str(),
+                whose, to.x, to.y, to.z, Is3DLoaded(ref) ? "far off" : "not loaded");
             MoveTo(ref, to);
-            m_settling[id] = now;
+            RestBodies(ref);
+            m_settling[id] = {now, to.z};
             return;
         }
         if (fresh)
@@ -348,6 +444,7 @@ namespace game
         g.to = to;
         g.startedAt = now;
         g.held = held;
+        g.notBefore = m_floorsUntil;
     }
 
     void WorldItems::Glides(uint32_t now)
@@ -359,20 +456,36 @@ namespace game
             const Glide& g = it->second;
             uint32_t age = now - g.startedAt;
             if (!ref || !IsThere(ReadWorldItem(ref)) || it->first == grabbed ||
-                age > kGlideMs + (g.held ? kHeldStayMs : kStayMs))
+                (age > kGlideMs + (g.held ? kHeldStayMs : kStayMs) && coop::IsDue(now, g.notBefore) &&
+                    (Is3DLoaded(ref) || age > kNo3DMs)))
             {
                 if (ref)
                     LOG_DEBUG("Items: %08X left at %s%s", it->first, Where(ref).c_str(),
                         it->first == grabbed ? " (our player took it)" : "");
-                m_settling[it->first] = now;
+                m_settling[it->first] = {now, it->first == grabbed || !ref ? -1e9f : g.to.z};
                 it = m_glides.erase(it);
                 continue;
             }
             MoveTo(ref, Between(g.from, g.to, age >= kGlideMs ? 1.f : static_cast<float>(age) / kGlideMs));
+            RestBodies(ref);
             ++it;
         }
         for (auto it = m_settling.begin(); it != m_settling.end();)
-            it = now - it->second > kSettleMs ? m_settling.erase(it) : std::next(it);
+        {
+            if (now - it->second.since <= kSettleMs)
+            {
+                ++it;
+                continue;
+            }
+            WorldItem w = ReadWorldItem(LookupRef(it->first));
+            if (IsThere(w) && w.z < it->second.z - kSank && it->first != m_grabbed)
+            {
+                ++m_sank;
+                LOG_INFO("Items: %08X sank %.0f units below where it was put (now at %.0f, %.0f, %.0f)", it->first,
+                    it->second.z - w.z, w.x, w.y, w.z);
+            }
+            it = m_settling.erase(it);
+        }
     }
 
     bool WorldItems::Following(uint32_t ref, uint32_t now) const
@@ -380,6 +493,6 @@ namespace game
         if (m_glides.count(ref))
             return true;
         auto it = m_settling.find(ref);
-        return it != m_settling.end() && now - it->second <= kSettleMs;
+        return it != m_settling.end() && now - it->second.since <= kSettleMs;
     }
 }

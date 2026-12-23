@@ -59,6 +59,13 @@ namespace game
         }
         if (!ok)
         {
+            auto own = m_ownUses.find(use.ref);
+            if (uint32_t ago = own != m_ownUses.end() ? GetTickCount() - own->second : UINT32_MAX; ago < 10000)
+            {
+                LOG_INFO("Activations: %s used %08X, which we used %.1f s before and have left: nothing to run",
+                    who.c_str(), use.ref, ago / 1000.0);
+                return;
+            }
             ++m_refused;
             LOG_WARN("Activations: %s used %08X: not an activator %shere; not run", who.c_str(), use.ref,
                 host ? "near them " : "");
@@ -68,6 +75,8 @@ namespace game
         bool counted = Contents(Player(), before);
         int32_t xp = PlayerXp(), karma = PlayerKarma();
         HoldRewardsFrom(ref, kHoldRewardsMs);
+        OthersSearchUse(ref, use.player);
+        ReplayFor(use.player);
         HoldPlayerEffects(true);
         DialogueLineRunning(true);
         ActivateAsPlayer(ref);
@@ -122,6 +131,7 @@ namespace game
         {
             TESObjectREFR* source = LookupRef(c.source);
             k.sourceHere = source != nullptr;
+            k.hostNpcs = source && IsActor(source) && !c.onActivate;
             k.sourceRunsScript = source && ScriptOfRef(source) == c.script;
             coop::Pose them, it;
             k.nearby = source && m_coop->PlayerPose(q.playerId, them) && GetPose(source, it) &&
@@ -151,7 +161,10 @@ namespace game
             else if (!m_questGate.Take(q.playerId, now))
                 skipped = "too many this second";
             else if (!(skipped = coop::RefuseQuestCommand(Check(q))))
+            {
+                FinishFriendsSurgery(c);
                 done = RunQuestCommand(c, &skipped);
+            }
             if (done)
                 ++m_questRun;
             else
@@ -195,6 +208,8 @@ namespace game
                 continue;
             ++m_used;
             LOG_INFO("Activations: we used %08X", ref);
+            std::erase_if(m_ownUses, [&](const auto& u) { return now - u.second > 10000; });
+            m_ownUses[ref] = now;
             m_coop->SendActivatorUse({0, ref});
         }
         for (const net::ActivatorUse& use : m_coop->TakeActivatorUses())

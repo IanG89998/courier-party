@@ -3,15 +3,24 @@
 #include "game/dialogue.h"
 
 #include "coop/clock.h"
+#include "coop/doctors.h"
+#include "coop/searches.h"
 #include "game/addresses.h"
+#include "game/companions.h"
 #include "game/game.h"
+#include "game/gates.h"
+#include "game/internal.h"
 #include "game/npcs.h"
+#include "game/party_items.h"
 #include "game/progress.h"
+#include "game/quests.h"
+#include "game/script_vars.h"
 #include "game/standins.h"
 #include "log.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <string>
@@ -22,6 +31,7 @@ namespace game
     namespace
     {
         constexpr uint32_t kOurConversationMs = 2000;
+        constexpr uint32_t kHeldGreetMs = 20000;
         constexpr const char* kNotHereYet = "Not here yet: the host's game hasn't loaded them";
         constexpr uint32_t kSettleConversationMs = 500;
 
@@ -42,6 +52,42 @@ namespace game
                 g_dialogue->Line(info, onEnd, speaker);
             else
                 RunOriginal(info, onEnd, speaker);
+        }
+
+        using DoIdle = void(__thiscall*)(void*);
+        DoIdle g_doIdle = nullptr;
+
+        void __fastcall DoIdleHook(void* menu)
+        {
+            if (!g_dialogue || !g_dialogue->HoldOptions(menu))
+                return g_doIdle(menu);
+            // its turn as if it were showing options: the camera and all else go on, but it doesn't go to the next ones
+            auto& state = *reinterpret_cast<uint32_t*>(static_cast<char*>(menu) + layout::kDialogMenuState);
+            state = layout::kDialogIdle;
+            g_doIdle(menu);
+            if (state == layout::kDialogIdle)
+                state = layout::kDialogLoadSpeech;
+        }
+
+        // once, with a conversation open: the screen's vtable is found from the screen itself
+        void HookConversationScreen()
+        {
+            static bool s_tried = false;
+            void* menu = *reinterpret_cast<void* const*>(addr::kDialogMenu);
+            if (s_tried || !menu)
+                return;
+            s_tried = true;
+            constexpr int kSlots = 24;
+            auto* slots = *static_cast<uintptr_t**>(menu);
+            auto* slot = std::find(slots, slots + kSlots, addr::kDialogMenuDoIdle);
+            DWORD old;
+            if (slot == slots + kSlots || !VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old))
+                return LOG_WARN("Dialogue: the conversation screen isn't as expected (another plugin changed it?); its "
+                    "options won't wait for the host's answer");
+            g_doIdle = reinterpret_cast<DoIdle>(*slot);
+            *slot = reinterpret_cast<uintptr_t>(&DoIdleHook);
+            VirtualProtect(slot, sizeof(*slot), old, &old);
+            LOG_INFO("Dialogue: our conversations' options wait for the host's answer");
         }
 
         void JumpTo(uint8_t* from, const void* to)
@@ -96,7 +142,8 @@ namespace game
         }
     }
 
-    void Dialogue::Install(coop::Coop& coop, const Npcs& npcs, Progress& progress, const StandIns& standIns)
+    void Dialogue::Install(coop::Coop& coop, const Npcs& npcs, Progress& progress, const StandIns& standIns,
+        Quests& quests)
     {
         if (g_original)
             return;
@@ -104,6 +151,7 @@ namespace game
         m_npcs = &npcs;
         m_progress = &progress;
         m_standIns = &standIns;
+        m_quests = &quests;
         m_thread = GetCurrentThreadId();
         if (InstallHook())
         {
@@ -128,6 +176,18 @@ namespace game
     {
         if (speaker && speaker != DialoguePartner() && SaidForOthers(speaker, info))
             return;
+        // the last line they said to another player ends only now that they talk to us
+        if (speaker && onEnd && info != m_lineStarted && SaidForOthers(speaker, info))
+        {
+            LOG_DEBUG("Dialogue: line %08X, which %s said to another player, ends in our conversation: not ours",
+                TopicInfoId(info), Name(speaker));
+            return;
+        }
+        if (onEnd && m_endedEarly && info == m_endedEarly && GetCurrentThreadId() == m_thread)
+        {
+            m_endedEarly = nullptr;   // HoldOptions did this already
+            return;
+        }
         if (m_replaying || GetCurrentThreadId() != m_thread || !m_coop || !m_coop->InGame() || !speaker)
             return RunOriginal(info, onEnd, speaker);
         TESObjectREFR* partner = DialoguePartner();
@@ -137,6 +197,8 @@ namespace game
         bool host = m_coop->GetRole() == coop::Role::Host;
         if (speaker != partner)
             return RunOriginal(info, onEnd, speaker);
+        if (!onEnd)
+            m_lineStarted = info;
         if (!host && m_npcs->IsHeld(RefId(speaker)))
         {
             ++m_linesSkipped;
@@ -165,12 +227,102 @@ namespace game
             return;
         }
         if (host)
-            return RunOriginal(info, onEnd, speaker);
+            return RunHostsOwn(info, onEnd, speaker);
         RunOwn(info, onEnd, speaker);
+    }
+
+    // The host's game runs a line's script: the script variables it sets, which decide what may be said next, go to
+    // the friends (a quest's with the next look at the quests, a character's from here).
+    void Dialogue::RunAndShare(void* info, bool onEnd, TESObjectREFR* speaker, const std::function<void()>& run)
+    {
+        if (!HasResultScript(info, onEnd))
+            return run();
+        std::vector<net::ScriptVar> before, after, changed;
+        std::vector<uint32_t> refs;
+        for (TESObjectREFR* ref : RefsOfLine(info, onEnd, speaker))
+        {
+            refs.push_back(RefId(ref));
+            ReadScriptVars(ref, before);
+        }
+        run();
+        for (uint32_t ref : refs)
+            ReadScriptVars(LookupRef(ref), after);
+        for (const net::ScriptVar& v : after)
+            if (std::find(before.begin(), before.end(), v) == before.end())
+                changed.push_back(v);
+        m_quests->ShareVars(*m_coop, changed);
+        LookAtQuestsNow();
+    }
+
+    void Dialogue::ShareSaid(void* info)
+    {
+        if (!MattersToOthers(info))
+            return;
+        net::PlayerCommand c;
+        c.kind = net::PlayerCommandKind::LineSaid;
+        c.form = TopicInfoId(info);
+        if (!net::IsMadeWhilePlaying(c.form))
+            m_coop->SharePlayerCommand(c);
+    }
+
+    void Dialogue::RunHostsOwn(void* info, uint32_t onEnd, TESObjectREFR* speaker)
+    {
+        TalkedAtGate(speaker);
+        SpokeWith(speaker, coop::DoctorPatients::kHost);
+        if (!onEnd)
+            ShareSaid(info);
+        SearchTurn(speaker, coop::kHostPlayerId);
+        RunAndShare(info, onEnd != 0, speaker, [&] { RunOriginal(info, onEnd, speaker); });
+        if (onEnd)
+            BodyguardLineRan(TopicInfoId(info), coop::kHostPlayerId);
+        TakeFromParty();
+    }
+
+    // what a line's script took that another player has
+    void Dialogue::TakeFromParty()
+    {
+        for (const PartyTake& t : TakePartyTakes())
+            if (t.player == m_coop->MyPlayerId())
+                ApplyPlayerCommand(t.command);
+            else
+                m_coop->SharePlayerCommandWith(t.player, t.command);
+    }
+
+    bool Dialogue::HoldOptions(const void* menu)
+    {
+        if (!m_coop || !m_coop->InGame() || m_coop->GetRole() == coop::Role::Host || !m_openSince || !m_ours ||
+            m_closed || GetCurrentThreadId() != m_thread ||
+            At<uint32_t>(menu, layout::kDialogMenuState) != layout::kDialogLoadSpeech ||
+            At<uint8_t>(menu, layout::kDialogMenuService) ||
+            At<uint32_t>(menu, layout::kDialogMenuGoodbye) == layout::kDialogForceGoodbye)
+            return false;
+        TESObjectREFR* speaker = DialoguePartner();
+        void* info = *reinterpret_cast<void* const*>(addr::kDialogMenuInfo);
+        if (info != m_lineStarted)
+            return false;   // at first the screen can still name the last conversation's line, whose end was run then
+        if (!speaker || !At<uint8_t>(speaker, layout::kSpeakingDone) || !info ||
+            (At<uint8_t>(info, layout::kTopicInfoFlags) & layout::kTopicInfoGoodbye) || MoreToSay())
+            return false;
+        // The line is over: the screen would run its end script and look up the next options in one go. The end
+        // goes to the host first, and the screen's own call of it is skipped (Line).
+        if (m_endedEarly != info)
+        {
+            Line(info, 1, speaker);
+            m_endedEarly = info;
+            if (At<uint8_t>(menu, layout::kDialogMenuService))
+                return false;   // it opened a trade, repair or healing screen: the game's own steps for that
+        }
+        bool late = false;
+        bool wait = m_wait.Waiting(GetTickCount(), late);
+        if (late)
+            LOG_WARN("Dialogue: no answer from the host to our line %08X within %u ms; going on", TopicInfoId(info),
+                coop::LineAnswers::kMostMs);
+        return wait;
     }
 
     void Dialogue::RunOwn(void* info, uint32_t onEnd, TESObjectREFR* speaker)
     {
+        TalkedAtGate(speaker);
         uint32_t hostSpeaker = HostRef(speaker);
         if (!hostSpeaker)
         {
@@ -185,10 +337,15 @@ namespace game
         int kept = 0, dropped = 0;
         std::vector<uint8_t> part;
         const char* here = "nothing";
-        if (HasResultScript(info, onEnd != 0))
+        net::DialogueLine line{TopicInfoId(info), onEnd != 0, hostSpeaker, 0, HeldForLine(info, onEnd != 0),
+            m_wait.Heard(), HasResultScript(info, onEnd != 0) ? OurTalkerStats() : net::TalkerStats{}};
+        if (!HasResultScript(info, onEnd != 0))
+            RunOriginal(info, onEnd, speaker);   // marks it said
+        else
             switch (FriendPartOf(info, onEnd != 0, part, kept, dropped))
             {
             case FriendPart::Nothing:
+                RunWithoutScript(info, onEnd != 0, [&] { RunOriginal(info, onEnd, speaker); });
                 break;
             case FriendPart::Some:
                 RunWithScriptData(info, onEnd != 0, part, [&] { RunOriginal(info, onEnd, speaker); });
@@ -213,7 +370,11 @@ namespace game
             m_reportedTalking = true;
             m_reportedNpc = hostSpeaker;
         }
-        m_coop->SendDialogueLine({TopicInfoId(info), onEnd != 0, hostSpeaker});
+        if (HasResultScript(info, onEnd != 0))
+            line.seq = m_wait.Sent(GetTickCount());
+        m_coop->SendDialogueLine(line);
+        if (onEnd)
+            SaidAtGate(line.info);
         ++m_linesSent;
         LOG_INFO("Dialogue: our line %08X (\"%s\", %s) said to %s: sent to the host's game, which runs it; run here: "
             "%s (%d statements kept, %d left to the host)", TopicInfoId(info), TopicInfoPrompt(info).c_str(),
@@ -229,6 +390,11 @@ namespace game
         if (!info || !speaker || !IsActor(speaker))
             return LOG_WARN("Dialogue: %s's line %08X said by %08X: %s", m_coop->NameOf(player).c_str(), line.info,
                 line.speaker, !info ? "not a dialogue line" : "no such character here");
+        if (!line.onEnd && MattersToOthers(info))
+        {
+            HeardSaid(info);
+            ShareSaid(info);
+        }
         if (!HasResultScript(info, line.onEnd))
             return;
         uint64_t key = (static_cast<uint64_t>(line.info) << 1) | (line.onEnd ? 1 : 0);
@@ -247,11 +413,30 @@ namespace game
         uint16_t screen = ScreenCommandIn(info, line.onEnd);
         std::vector<Item> before, after;
         bool counted = Contents(Player(), before);
+        std::vector<Item> heldBefore, heldAfter;
+        bool heldCounted = standIn && Contents(standIn, heldBefore);
         int32_t xp = PlayerXp(), karma = PlayerKarma();
         m_replaying = true;
-        ReplayingOthersLine(true);
+        SearchTurn(speaker, player);
+        ReplayFor(player);
+        ReplayingOthersLine(true, player);
         LineSpeakerStandIn(standIn);
-        RunOriginal(info, line.onEnd ? 1 : 0, speaker);
+        SpokeWith(speaker, player);
+        m_takings.Said(player, line.seq, line.heard);
+        std::vector<net::HeldItem> held = line.held;
+        for (net::HeldItem& h : held)
+        {
+            int32_t left = m_takings.Left(player, h.form, h.count);
+            if (left != h.count)
+                LOG_INFO("Dialogue: %s counted %d of %08X; %d after what their last line took",
+                    m_coop->NameOf(player).c_str(), h.count, h.form, left);
+            h.count = left;
+        }
+        LineSpeakerHolds(player, held, line.stats);
+        RunAndShare(info, line.onEnd, speaker, [&] { RunOriginal(info, line.onEnd ? 1 : 0, speaker); });
+        if (line.onEnd)
+            BodyguardLineRan(line.info, player);
+        LineSpeakerDone();
         LineSpeakerStandIn(nullptr);
         ReplayingOthersLine(false);
         m_replaying = false;
@@ -259,9 +444,33 @@ namespace game
             SwapRefsInResultScript(info, line.onEnd, standIn, Player());
         ++m_linesRun;
         std::vector<net::PlayerCommand> theirs = TakeLineCommands();
+        // what it emptied into them (a locker, a companion's own armour) went to the stand-in: theirs too
+        if (heldCounted && Contents(standIn, heldAfter))
+        {
+            std::map<uint32_t, int32_t> got;
+            for (const Item& i : heldAfter)
+                got[i.id] += i.count;
+            for (const Item& i : heldBefore)
+                got[i.id] -= i.count;
+            for (auto& [id, delta] : got)
+                if (delta > 0 && delta <= net::kMaxPlayerCommandNumber && !net::IsMadeWhilePlaying(id))
+                {
+                    ChangeItem(standIn, id, -delta);
+                    net::PlayerCommand c;
+                    c.kind = net::PlayerCommandKind::AddItem;
+                    c.form = id;
+                    c.n[0] = delta;
+                    theirs.push_back(c);
+                    LOG_INFO("Dialogue: %s's line gave their stand-in %08X x%d: given to them in their game",
+                        m_coop->NameOf(player).c_str(), id, delta);
+                }
+        }
         for (const net::PlayerCommand& c : theirs)
+        {
             m_coop->SharePlayerCommandWith(player, c);
-        LookAtQuestsNow();
+            if (c.kind == net::PlayerCommandKind::RemoveItem)
+                m_takings.Took(player, line.seq, c.form, c.n[0]);
+        }
         int putBack = 0;
         if (counted && Contents(Player(), after))
         {
@@ -281,6 +490,7 @@ namespace game
         }
         else
             LOG_WARN("Dialogue: couldn't count our inventory around %s's line", m_coop->NameOf(player).c_str());
+        TakeFromParty();
         int32_t gainedXp = PlayerXp() - xp, gainedKarma = PlayerKarma() - karma;
         if (gainedXp || gainedKarma)
             m_progress->Expect(gainedXp, gainedKarma);   // friends get our totals (progress.cpp)
@@ -294,7 +504,7 @@ namespace game
     void Dialogue::LabRun(uint32_t info, bool onEnd, uint32_t speaker)
     {
         if (g_dialogue && g_dialogue->m_coop)
-            g_dialogue->RunForFriend(1, {info, onEnd, speaker});
+            g_dialogue->RunForFriend(1, {info, onEnd, speaker, 0, {}});
     }
 
     bool Dialogue::LabOwnLine(uint32_t info, bool onEnd, TESObjectREFR* speaker)
@@ -303,7 +513,7 @@ namespace game
         if (!g_dialogue || !g_dialogue->m_coop || !g_dialogue->m_coop->InGame() || !line || !speaker)
             return false;
         if (g_dialogue->m_coop->GetRole() == coop::Role::Host)
-            RunOriginal(line, onEnd ? 1 : 0, speaker);
+            g_dialogue->RunHostsOwn(line, onEnd ? 1 : 0, speaker);
         else
             g_dialogue->RunOwn(line, onEnd ? 1 : 0, speaker);
         return true;
@@ -325,6 +535,10 @@ namespace game
             m_reportedNpc = 0;
             m_talkLog.Clear();
             ShowTalk({});
+            m_answers.clear();
+            m_takings.Clear();
+            m_wait.Forget();
+            m_endedEarly = nullptr;
             return;
         }
         bool host = m_coop->GetRole() == coop::Role::Host;
@@ -332,8 +546,22 @@ namespace game
             m_lastActivate = now;
         bool open = InDialogue();
         TESObjectREFR* partner = open ? DialoguePartner() : nullptr;
+        if (!host)
+        {
+            for (uint16_t seq : m_coop->TakeLineAnswers())
+                m_wait.Answered(seq);
+            if (open)
+                HookConversationScreen();
+            else if (m_openSince)
+            {
+                m_wait.Forget();
+                m_endedEarly = nullptr;
+            }
+        }
         if (!open)
         {
+            if (m_openSince)
+                m_lineStarted = nullptr;
             if (m_openSince && m_ours && !m_closed)
                 m_afterOurs = true;
             if (m_afterOurs && InMenu())
@@ -348,7 +576,7 @@ namespace game
         else if (!m_openSince)
         {
             m_openSince = now ? now : 1;
-            bool sent = SentByOwnUse(partner, true);
+            bool sent = SentByOwnUse(partner, true) || (!host && TakeSceneTalk());
             m_ourPlayerStarted = now - m_lastActivate <= kOurConversationMs || OwnUseHoldsControls() || sent;
             if (!host && !m_ourPlayerStarted && HostSentGreeting(partner, now))
             {
@@ -369,10 +597,20 @@ namespace game
             {
                 m_closed = true;
                 ++m_closedCount;
+                uint32_t topic = DialogueTopic();   // gone with the menu
                 CloseMenu();
                 LOG_INFO("Dialogue: %s (%08X) is held here (not in the host's game here yet); conversation closed",
                     Name(partner), RefId(partner));
-                Notify(kNotHereYet);
+                if (coop::SearchPlaceOfGuard(RefId(partner)) >= 0)
+                {
+                    m_heldGreet = RefId(partner);
+                    m_heldGreetTopic = topic;
+                    m_heldGreetUntil = now + kHeldGreetMs;
+                    LOG_INFO("Dialogue: they stop whoever comes in; they ask again once they are here (topic %08X)",
+                        m_heldGreetTopic);
+                }
+                else
+                    Notify(kNotHereYet);
             }
             uint32_t greeter = !host && !m_closed && !m_ourPlayerStarted ? HostRef(partner) : 0;
             if (greeter && m_greetAsks.MayAsk(greeter, now))
@@ -432,8 +670,18 @@ namespace game
 
         UpdateGreetings(host, now);
         if (host)
+        {
+            // the lines run in the last frame: the quests they changed were looked at and sent just before this
+            for (const auto& [player, seq] : m_answers)
+                m_coop->AnswerLine(player, seq);
+            m_answers.clear();
             for (const coop::Coop::DialogueLineFrom& l : m_coop->TakeDialogueLines())
+            {
                 RunForFriend(l.playerId, l.line);
+                if (l.line.seq)
+                    m_answers.push_back({l.playerId, l.line.seq});
+            }
+        }
         Subtitles(open && talking && m_coop->MayTalk(), partner, now);
 
         if (coop::IsDue(now, m_nextLog))
@@ -477,12 +725,21 @@ namespace game
     {
         m_greetDecided = true;
         uint8_t me = m_coop->MyPlayerId();
-        m_greetTo = m_greetings.HostGreeted(RefId(npc), me, ClosestPlayerTo(npc), now);
+        const coop::TalkLock& talk = m_coop->Talk();
+        uint8_t talkingTo = talk.Npc() == RefId(npc) ? talk.Talker() : coop::Greetings::kNobody;
+        // we just came through the guard's door
+        if (talkingTo == coop::Greetings::kNobody && SearchGreets(npc, coop::Greetings::kNobody) == me)
+        {
+            m_greetTo = me;
+            return;
+        }
+        m_greetTo = m_greetings.HostGreeted(RefId(npc), me, SearchGreets(npc, ClosestPlayerTo(npc)), now,
+            talkingTo);
         if (m_greetTo == me)
             return;
         if (m_greetTo == coop::Greetings::kNobody)
-            return LOG_INFO("Dialogue: %s (%08X) greeted us just after its greeting went to another player; not ours",
-                Name(npc), RefId(npc));
+            return LOG_INFO("Dialogue: %s (%08X) greeted us while talking to another player, or just after greeting "
+                "them; not ours", Name(npc), RefId(npc));
         m_coop->SendGreet(m_greetTo, RefId(npc));
         LOG_INFO("Dialogue: %s (%08X) greeted us; %s is closer: their greeting (ours closes)", Name(npc), RefId(npc),
             m_coop->NameOf(m_greetTo).c_str());
@@ -503,7 +760,7 @@ namespace game
                 TESObjectREFR* npc = LookupRef(a.npc);
                 if (!npc || !IsActor(npc))
                     continue;
-                uint8_t closest = ClosestPlayerTo(npc);
+                uint8_t closest = SearchGreets(npc, ClosestPlayerTo(npc));
                 bool talking = m_coop->Talk().Busy();
                 std::string who = m_coop->NameOf(a.playerId);
                 if (m_greetings.FriendAsks(a.npc, a.playerId, closest, talking, now))
@@ -518,17 +775,38 @@ namespace game
                 LOG_INFO("Dialogue: %s (%08X) greeted %s in their game; not theirs (%s)", Name(npc), a.npc, who.c_str(),
                     why.c_str());
             }
+            for (const FriendsTalk& t : TakeFriendsTalks())
+            {
+                TESObjectREFR* npc = LookupRef(t.npc);
+                uint8_t me = m_coop->MyPlayerId();
+                uint8_t to = t.patient != coop::DoctorPatients::kHost ? t.patient : npc ? ClosestPlayerTo(npc) : me;
+                if (!npc || to == me)
+                {
+                    LOG_INFO("Dialogue: %08X's script starts a talk where only a friend is, but no friend can have it",
+                        t.npc);
+                    continue;
+                }
+                // not twice: their own game may have started it already, and asked
+                if (m_greetings.HostGreeted(t.npc, me, to, now) == coop::Greetings::kNobody)
+                    continue;
+                m_coop->SendGreet(to, t.npc, t.topic);
+                LOG_INFO("Dialogue: %s (%08X) starts a talk where only a friend is (topic %08X): %s's", Name(npc), t.npc,
+                    t.topic, m_coop->NameOf(to).c_str());
+            }
             return;
         }
         constexpr uint32_t kPendingGreetMs = 5000;
-        for (uint32_t ref : m_coop->TakeGreets())
+        for (const net::Greet& g : m_coop->TakeGreets())
         {
-            m_pendingGreet = ref;
+            m_pendingGreet = g.npc;
+            m_pendingGreetTopic = g.topic;
             m_pendingGreetUntil = now + kPendingGreetMs;
         }
-        if (TESObjectREFR* talker = TakeOwnUseTalk())
+        uint32_t topic = 0;
+        if (TESObjectREFR* talker = TakeOwnUseTalk(topic))
         {
             m_ownTalk = RefId(talker);
+            m_ownTalkTopic = topic;
             m_ownTalkUntil = now + kPendingGreetMs;
         }
         if (m_ownTalk && !InMenu())
@@ -537,13 +815,24 @@ namespace game
             if (talker && IsActor(talker) && !IsDead(talker) && Is3DLoaded(talker))
             {
                 m_lastActivate = now;
-                OpenConversation(talker);
-                LOG_INFO("Dialogue: %s talks to us where they stand (our own use sent them)", Name(talker));
+                OpenConversation(talker, m_ownTalkTopic);
+                LOG_INFO("Dialogue: %s talks to us where they stand (our own use sent them; topic %08X)", Name(talker),
+                    m_ownTalkTopic);
             }
             m_ownTalk = 0;
         }
         else if (m_ownTalk && static_cast<int32_t>(m_ownTalkUntil - now) <= 0)
             m_ownTalk = 0;
+        if (m_heldGreet && !m_npcs->IsHeld(m_heldGreet) && !InMenu())
+        {
+            // A guard who takes weapons greets us once: they say it now. Some ask under a topic of their own (Gomorrah's).
+            m_pendingGreet = m_heldGreet;
+            m_pendingGreetTopic = m_heldGreetTopic;
+            m_pendingGreetUntil = now + kPendingGreetMs;
+            m_heldGreet = 0;
+        }
+        else if (m_heldGreet && static_cast<int32_t>(m_heldGreetUntil - now) <= 0)
+            m_heldGreet = 0;
         if (!m_pendingGreet)
             return;
         TESObjectREFR* npc = m_npcs->OurRefOf(m_pendingGreet);
@@ -555,7 +844,12 @@ namespace game
         }
         if (InMenu())
         {
-            if (static_cast<int32_t>(m_pendingGreetUntil - now) <= 0)
+            if (m_pendingGreetTopic && m_openSince && DialoguePartner() == npc)
+            {
+                LOG_INFO("Dialogue: the host's game gave us %s's talk; we have it already", Name(npc));
+                m_pendingGreet = 0;
+            }
+            else if (static_cast<int32_t>(m_pendingGreetUntil - now) <= 0)
             {
                 LOG_INFO("Dialogue: the host's game gave us %s's greeting; we stayed in a menu, so not now",
                     Name(npc));
@@ -565,8 +859,9 @@ namespace game
         }
         m_hostGreet = RefId(npc);
         m_hostGreetUntil = now + kHostGreetMs;
-        OpenConversation(npc);
-        LOG_INFO("Dialogue: the host's game gave us %s's (%08X) greeting: it talks to us", Name(npc), m_pendingGreet);
+        OpenConversation(npc, m_pendingGreetTopic);
+        LOG_INFO("Dialogue: the host's game gave us %s's (%08X) greeting: it talks to us (topic %08X)", Name(npc),
+            m_pendingGreet, m_pendingGreetTopic);
         m_pendingGreet = 0;
     }
 
@@ -574,9 +869,14 @@ namespace game
     {
         constexpr uint32_t kStartTalkingMs = 1000;
         Spoken spoken = talking ? SpokenNow() : Spoken{};
-        if (talking && spoken.id && spoken.id != m_lastSpoken && *spoken.text)
+        // The game can put a new line where the last one was in memory (found by joschi127)
+        bool newLine = spoken.id != m_lastSpoken || spoken.info != m_lastSpokenInfo ||
+            spoken.response != m_lastSpokenResponse;
+        if (talking && spoken.id && newLine && *spoken.text)
         {
             m_lastSpoken = spoken.id;
+            m_lastSpokenInfo = spoken.info;
+            m_lastSpokenResponse = spoken.response;
             if (uint32_t speaker = HostRef(partner))
             {
                 if (m_replyInfo && (spoken.info != m_replyInfo || spoken.response <= m_replyResponse))
@@ -630,7 +930,7 @@ namespace game
                 m_spokenLive = false;
         }
         if (!talking)
-            m_lastSpoken = 0, m_replyInfo = 0, m_replyResponse = 0;
+            m_lastSpoken = 0, m_lastSpokenInfo = 0, m_lastSpokenResponse = 0, m_replyInfo = 0, m_replyResponse = 0;
 
         bool host = m_coop->GetRole() == coop::Role::Host;
         coop::Pose me, at;

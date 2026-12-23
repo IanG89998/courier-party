@@ -3,11 +3,14 @@
 #include "game/game.h"
 #include "game/locks.h"
 #include "game/far_interior.h"
+#include "game/second_world.h"
 #include "game/internal.h"
 #include "game/level_up.h"
 #include "game/perk_menu.h"
 #include "coop/gear_lockers.h"
 #include "coop/inventory_gate.h"
+#include "coop/world_items.h"
+#include "coop/kept_off.h"
 #include "coop/activator_uses.h"
 #include "coop/chat.h"
 #include "coop/chat_history.h"
@@ -36,6 +39,7 @@
 #include "coop/shot_counter.h"
 #include "game/addresses.h"
 #include "game/mover.h"
+#include "game/walk_guard.h"
 #include "log.h"
 
 #include "nvse/PluginAPI.h"
@@ -325,6 +329,10 @@ namespace game
         SetName(base->fullName.name, name);
         base->container.formCountList.m_listHead.data = nullptr;
         base->container.formCountList.m_listHead.next = nullptr;
+        // the NCR traveller we copy belongs to a faction the NCR, the Strip's military police and the Securitrons are
+        // allied with: they'd never fight a friend. A friend is in the player's faction only (MakeCompanion adds it)
+        base->baseData.factionList.m_listHead.data = nullptr;
+        base->baseData.factionList.m_listHead.next = nullptr;
         if (g_noTalk)
             base->scriptable.script = g_noTalk;
         else
@@ -775,6 +783,14 @@ namespace game
         return true;
     }
 
+#ifdef NVCOOP_LAB
+    bool LabTake(uint32_t formId)
+    {
+        TESForm* item = LookupForm(formId);
+        return g_compiled && Player() && item && g_scripts->CallFunctionAlt(g_addAndEquip, Player(), 1, item);
+    }
+#endif
+
     void RemoveItem(TESObjectREFR* ref, uint32_t formId)
     {
         TESForm* item = LookupForm(formId);
@@ -785,6 +801,13 @@ namespace game
         }
         if (g_compiled && ref && item && !RefusedByGate(ref, "RemoveItem"))
             g_scripts->CallFunctionAlt(g_removeItem, ref, 1, item);
+    }
+
+    void EquipOwn(TESObjectREFR* ref, uint32_t formId)
+    {
+        TESForm* item = LookupForm(formId);
+        if (g_compiled && g_equipOwn && ref && item && !RefusedByGate(ref, "EquipOwn"))
+            g_scripts->CallFunctionAlt(g_equipOwn, ref, 1, item);
     }
 
     MyAttack TakeMyAttacks()
@@ -952,7 +975,7 @@ namespace game
         if (!g_loadSave)
         {
             static const uint8_t kStart[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x2C, 0x02, 0x00, 0x00};
-            g_loadSave = HookStart(addr::kLoadSave, kStart, sizeof(kStart), reinterpret_cast<const void*>(&LoadSaveHook));
+            HookStart(addr::kLoadSave, kStart, sizeof(kStart), reinterpret_cast<const void*>(&LoadSaveHook), g_loadSave);
         }
         return g_loadSave != nullptr;
     }
@@ -1018,8 +1041,12 @@ namespace game
 
     void Resurrect(TESObjectREFR* ref)
     {
-        if (g_compiled && g_resurrect && ref && !RefusedByGate(ref, "Resurrect"))
-            g_scripts->CallFunctionAlt(g_resurrect, ref, 0);
+        ModsOwnHurt ours;
+        if (!g_compiled || !g_resurrect || !ref || RefusedByGate(ref, "Resurrect"))
+            return;
+        std::string walk = WalkText(ref);   // walk_guard.cpp: a walk was lost around this moment, how isn't known
+        g_scripts->CallFunctionAlt(g_resurrect, ref, 0);
+        LOG_DEBUG("%08X brought back; its walk before: %s; after: %s", RefId(ref), walk.c_str(), WalkText(ref).c_str());
     }
 
     uintptr_t ReloadFunction(TESObjectREFR* ref)
@@ -1316,6 +1343,23 @@ namespace game
             for (const TESObjectCELL* room : FarInteriorCells())
                 if (room != cell)
                     AddRefs(room, test, baseType, out, nullptr, 0, false);
+        if (alsoFarInteriors && SecondWorldRuns())
+        {
+            const void* theirs = nullptr;
+            for (const TESObjectCELL* c : SecondWorldCells())
+            {
+                AddRefs(c, test, baseType, out, nullptr, 0, true);
+                theirs = At<const void*>(c, layout::kCellWorldSpace);
+            }
+            std::vector<TESObjectREFR*> kept;   // load doors and the like: the world keeps them in a cell of its own
+            if (theirs)
+                AddRefs(At<const TESObjectCELL*>(theirs, layout::kWorldPersistentCell), test, baseType, kept, nullptr, 0,
+                    false);
+            const uint32_t space = theirs ? static_cast<const TESForm*>(theirs)->refID : 0;
+            for (TESObjectREFR* ref : kept)
+                if (InSecondWorld(space, ref->posX, ref->posY))
+                    out.push_back(ref);
+        }
         const void* world = At<const void*>(cell, layout::kCellWorldSpace);
         if (!world)
         {
@@ -1439,6 +1483,36 @@ namespace game
         return false;
     }
 
+    std::map<uint32_t, int> Factions(TESObjectREFR* ref)
+    {
+        if (!IsActor(ref) || !ref->baseForm)
+            return {};
+        std::map<uint32_t, int> ranks;
+        TESForm* form = ref->baseForm;
+        for (int depth = 0; depth < 8 && IsActorBaseForm(form); ++depth)
+        {
+            auto& data = static_cast<TESActorBase*>(form)->baseData;
+            if (!(data.templateFlags & TESActorBaseData::kTemplateFlag_UseFactions) || !data.templateActor)
+            {
+                for (auto it = data.factionList.Begin(); !it.End(); ++it)
+                    if (it.Get() && it.Get()->faction)
+                        ranks[it.Get()->faction->refID] = static_cast<int8_t>(it.Get()->rank);
+                break;
+            }
+            form = data.templateActor;
+            // factions from a levelled list's pick: the one this NPC rolled is in its extra data
+            if (!IsActorBaseForm(form))
+                if (uint32_t rolled = DescribeBase(ref).leveledActor)
+                    form = LookupForm(rolled);
+        }
+        if (auto* changes = static_cast<ExtraFactionChanges*>(ref->extraDataList.GetByType(kExtraData_FactionChanges));
+            changes && changes->data)
+            for (auto it = changes->data->Begin(); !it.End(); ++it)
+                if (it.Get() && it.Get()->faction)
+                    ranks[it.Get()->faction->refID] = static_cast<int8_t>(it.Get()->rank);
+        return ranks;
+    }
+
 #ifdef NVCOOP_LAB
 
     bool OnlyPauseMenuUp()
@@ -1463,34 +1537,9 @@ namespace game
 
     std::string LabFactions(TESObjectREFR* ref)
     {
-        if (!IsActor(ref) || !ref->baseForm)
-            return "";
-        std::map<uint32_t, int> ranks;
-        TESForm* form = ref->baseForm;
-        for (int depth = 0; depth < 8 && IsActorBaseForm(form); ++depth)
-        {
-            auto& data = static_cast<TESActorBase*>(form)->baseData;
-            if (!(data.templateFlags & TESActorBaseData::kTemplateFlag_UseFactions) || !data.templateActor)
-            {
-                for (auto it = data.factionList.Begin(); !it.End(); ++it)
-                    if (it.Get() && it.Get()->faction)
-                        ranks[it.Get()->faction->refID] = static_cast<int8_t>(it.Get()->rank);
-                break;
-            }
-            form = data.templateActor;
-            // factions from a levelled list's pick: the one this NPC rolled is in its extra data
-            if (!IsActorBaseForm(form))
-                if (uint32_t rolled = DescribeBase(ref).leveledActor)
-                    form = LookupForm(rolled);
-        }
-        if (auto* changes = static_cast<ExtraFactionChanges*>(ref->extraDataList.GetByType(kExtraData_FactionChanges));
-            changes && changes->data)
-            for (auto it = changes->data->Begin(); !it.End(); ++it)
-                if (it.Get() && it.Get()->faction)
-                    ranks[it.Get()->faction->refID] = static_cast<int8_t>(it.Get()->rank);
         std::string out;
         char one[24];
-        for (auto [id, rank] : ranks)
+        for (auto [id, rank] : Factions(ref))
         {
             std::snprintf(one, sizeof(one), "%s%08X:%d", out.empty() ? "" : ",", id, rank);
             out += one;
@@ -1741,6 +1790,18 @@ namespace game
     }
 #endif
 
+    bool IsQuestStageDone(uint32_t id, uint8_t stage)
+    {
+        bool done = false;
+        if (TESForm* quest = QuestById(id))
+            ForEachIn(reinterpret_cast<const char*>(quest) + layout::kQuestStages, [&](void* s)
+            {
+                if (At<uint8_t>(s, layout::kStageId) == stage)
+                    done = static_cast<uint8_t*>(s)[layout::kStageDone] != 0;
+            });
+        return done;
+    }
+
     void SetQuestStageDone(uint32_t id, uint8_t stage, bool done)
     {
         if (TESForm* quest = QuestById(id))
@@ -1885,6 +1946,22 @@ namespace game
             }
         });
         return detached;
+    }
+
+    std::set<const Script*> g_ownQuestScripts;
+
+    void NoteOwnQuests(bool (*isOwn)(uint32_t id, const void* context), const void* context)
+    {
+        g_ownQuestScripts.clear();
+        const void* data = *reinterpret_cast<const void* const*>(addr::kDataHandler);
+        if (!data)
+            return;
+        ForEachIn(static_cast<const char*>(data) + layout::kDataHandlerQuests, [&](void* quest)
+        {
+            const auto* script = At<const Script*>(quest, layout::kQuestScript);
+            if (script && isOwn(static_cast<TESForm*>(quest)->refID, context))
+                g_ownQuestScripts.insert(script);
+        });
     }
 
     size_t PutBackQuestScripts()
@@ -2056,6 +2133,28 @@ namespace game
         return out;
     }
 
+    uint32_t DialogueTopic()
+    {
+        const void* menu = *reinterpret_cast<const void* const*>(addr::kDialogMenu);
+        const void* const* const* topicAt = menu ? At<const void* const* const*>(menu, layout::kDialogMenuTopicNode) :
+            nullptr;
+        const void* const* topicNode = topicAt ? *topicAt : nullptr;
+        const void* topic = topicNode ? *topicNode : nullptr;
+        const TESForm* form = topic ? At<const TESForm*>(topic, layout::kMenuTopicTopic) : nullptr;
+        return form ? form->refID : 0;
+    }
+
+    bool MoreToSay()
+    {
+        const void* menu = *reinterpret_cast<const void* const*>(addr::kDialogMenu);
+        const void* const* const* topicAt = menu ? At<const void* const* const*>(menu, layout::kDialogMenuTopicNode) :
+            nullptr;
+        const void* const* topicNode = topicAt ? *topicAt : nullptr;
+        const void* topic = topicNode ? *topicNode : nullptr;
+        const void* const* next = topic ? At<const void* const*>(topic, layout::kMenuTopicResponseNode) : nullptr;
+        return next && *next;
+    }
+
     bool IsTalking(const TESObjectREFR* actor)
     {
         return actor && At<uint8_t>(actor, layout::kIsTalking) != 0;
@@ -2161,7 +2260,7 @@ namespace game
         hooked = 0;
         for (uintptr_t site : addr::kLevelUpCombatCalls)
         {
-            uintptr_t was = HookCall(site, reinterpret_cast<const void*>(&LevelUpCombatCount));
+            uintptr_t was = HookCall(site, reinterpret_cast<const void*>(&LevelUpCombatCount), g_combatCount);
             if (!was)
             {
                 LOG_WARN("Level up: %08X isn't a call; a friend's level-up screen may open mid-fight",
@@ -2171,7 +2270,6 @@ namespace game
             if (was != addr::kPlayerCombatCount)
                 LOG_INFO("Level up: another plugin hooks its combat check too (%08X); ours passes on to it",
                     static_cast<unsigned>(was));
-            g_combatCount = was;
         }
         hooked = 1;
         return true;
@@ -2188,14 +2286,13 @@ namespace game
         if (tried)
             return false;
         tried = true;
-        uintptr_t was = HookCall(addr::kMineReactsCall, reinterpret_cast<const void*>(&MineReactsHook));
+        uintptr_t was = HookCall(addr::kMineReactsCall, reinterpret_cast<const void*>(&MineReactsHook), g_mineReacts);
         if (!was)
         {
             LOG_WARN("Mines: couldn't hook their check (%08X isn't a call); friends' characters will set them off",
                 static_cast<unsigned>(addr::kMineReactsCall));
             return false;
         }
-        g_mineReacts = was;
         if (was != addr::kMineReactsToTarget)
             LOG_INFO("Mines: another plugin hooks their check too (%08X); ours passes on to it", static_cast<unsigned>(was));
         return true;
@@ -2269,7 +2366,7 @@ namespace game
             return true;
         g_onHost = onHost;
         g_onJoin = onJoin;
-        g_makeOptions = HookCall(addr::kMakeStartMenuOptionsCall, reinterpret_cast<const void*>(&MakeOptions));
+        HookCall(addr::kMakeStartMenuOptionsCall, reinterpret_cast<const void*>(&MakeOptions), g_makeOptions);
         if (g_makeOptions && g_makeOptions != addr::kMakeStartMenuOptions)
             LOG_INFO("Main menu: another plugin makes its options too (%08X); ours are added after",
                 static_cast<unsigned>(g_makeOptions));
@@ -2287,11 +2384,91 @@ namespace game
         return std::move(g_enables);
     }
 
+    // The game takes an NPC that is unloaded out of the follower lists of its leaders, but only of those that are
+    // switched on. A leader switched on again after its followers went kept pointers to them, and the game's next look
+    // at the list crashed (+481535). Dropped first; followers that are there add themselves again.
+    // A leader that is off can be in the game's lists again once its cell has loaded anew. The game then reads its
+    // followers whenever it switches any other NPC off (+57009C). So the list is dropped before a leader is switched
+    // off as well: it would go anyway before the leader comes back.
+#ifdef NVCOOP_LAB
+    static bool g_keepFollowersOff = false;   // tests: a leader switched off keeps its list, as before this fix
+#endif
+    static void ForgetFollowers(TESObjectREFR* ref, bool on)
+    {
+        const void* extra = IsActor(ref) && (!on || (ref->flags & layout::kRefDisabled))
+            ? ExtraOf(ref, layout::kExtraFollower) : nullptr;
+        if (!extra)
+            return;
+#ifdef NVCOOP_LAB
+        // How many of them are no longer there: each would have been read by the game. Their memory may be gone too.
+        struct Node { TESObjectREFR* actor; const Node* next; };
+        const auto read = [](const void* from, void* to, size_t size) {
+            return ReadProcessMemory(GetCurrentProcess(), from, to, size, nullptr) != 0; };
+        const Node* at = *reinterpret_cast<const Node* const*>(static_cast<const uint8_t*>(extra) + 0xC);
+        int all = 0, gone = 0;
+        for (Node node{}; at && all < 64 && read(at, &node, sizeof(node)) && node.actor; at = node.next, all++)
+        {
+            uint32_t id = 0;
+            gone += !read(&node.actor->refID, &id, sizeof(id)) || !id || LookupRef(id) != node.actor;
+        }
+        LOG_INFO("Lab: %08X led %d, %d of them no longer there (switching it %s)", ref->refID, all, gone, on ? "on" : "off");
+        if (!on && g_keepFollowersOff)
+            return;
+#endif
+        reinterpret_cast<void(__thiscall*)(void*)>(addr::kRemoveFollowerExtra)(&ref->extraDataList);
+        LOG_DEBUG("NPCs: %08X forgets the followers it had, before it is switched %s", ref->refID, on ? "on" : "off");
+    }
+
+#ifdef NVCOOP_LAB
+    void LabFollowerGuard(bool on) { g_keepFollowersOff = !on; }
+
+    std::string LabLostFollower(TESObjectREFR* leader, TESObjectREFR* next, const std::string& how)
+    {
+        for (TESObjectREFR* r : {leader, next})
+            if (!r || !IsActor(r) || !IsEnabled(r) || leader == next)
+                return "not two NPCs that are on";
+        // memory that was an NPC once: 0x16 where its functions were, as in the crash dump
+        static uint32_t s_gone[0x80] = {0x16};
+        reinterpret_cast<void(__thiscall*)(void*, void*)>(addr::kAddFollower)(&leader->extraDataList, s_gone);
+        if (!ExtraOf(leader, layout::kExtraFollower))
+            return "it got no follower list";
+        if (how == "ai")
+            return "left to the game's AI";
+        if (how == "off")
+            SetEnabled(leader, false);   // takes effect at the end of the frame: until then the game has it in its lists
+        // the game reads the followers only of a leader that has its AI, as one that was loaded again does
+        if (!*reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(leader) + layout::kActorProcess))
+            return "the leader has no AI, so the game would not read its followers";
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(addr::kDisableRef)(next);   // the game's own, at once
+        return "the next one is off too";
+    }
+#endif
+
     void SetEnabled(TESObjectREFR* ref, bool enabled)
     {
+        if (ref)
+            ForgetFollowers(ref, enabled);
         Script* s = enabled ? g_enable : g_disable;
         if (s && ref)
             g_scripts->CallFunctionAlt(s, ref, 0);
+    }
+
+    void ForceEnabled(TESObjectREFR* ref, bool enabled)
+    {
+        if (!ref)
+            return;
+        if (!enabled)
+        {
+            ForgetFollowers(ref, false);
+            reinterpret_cast<void(__cdecl*)(TESObjectREFR*, uint8_t)>(addr::kQueueDisable)(ref, 0);
+            return;
+        }
+        reinterpret_cast<void(__cdecl*)(TESObjectREFR*)>(addr::kUnqueueEnableState)(ref);
+        if (ref->flags & layout::kRefDisabled)
+        {
+            ForgetFollowers(ref, true);
+            reinterpret_cast<void(__cdecl*)(TESObjectREFR*)>(addr::kQueueEnable)(ref);
+        }
     }
 
     bool IsEnabled(const TESObjectREFR* ref)
@@ -2326,6 +2503,11 @@ namespace game
     void ItemsNear(std::vector<TESObjectREFR*>& out, float range, bool alsoFarInteriors)
     {
         RefsNear(ItemType, 0, out, range, alsoFarInteriors);
+        out.erase(std::remove_if(out.begin(), out.end(), [](const TESObjectREFR* ref) {
+            const TESForm* base = ref->baseForm;
+            return base->typeID == coop::kLightForm &&
+                coop::IsFixtureLight(base->typeID, static_cast<const TESObjectLIGH*>(base)->lightFlags);
+        }), out.end());
     }
 
     WorldItem ReadWorldItem(TESObjectREFR* ref)
@@ -2500,6 +2682,34 @@ namespace game
                 g_gate.Waiting());
     }
 
+#ifdef NVCOOP_LAB
+    static bool g_talkTravelOff = false;
+    void LabTalkTravel(bool on) { g_talkTravelOff = !on; }
+#endif
+
+    bool EndTalkToTravel(uint32_t now)
+    {
+        static uint32_t s_nextClose = 0;
+        static bool s_closing = false;
+#ifdef NVCOOP_LAB
+        if (g_talkTravelOff)
+            return true;
+#endif
+        if (!ConversationOpen())
+        {
+            s_closing = false;
+            return true;
+        }
+        if (s_closing && !coop::IsDue(now, s_nextClose))
+            return false;
+        s_closing = true;
+        s_nextClose = now + 250;   // a trade screen may lie over the talk, and each close takes one away
+        CloseMenu();
+        GiveBackOwnUseControls("a conversation was closed on us");
+        LOG_INFO("Dialogue: closed, as we are brought elsewhere%s", ConversationOpen() ? "; it's still up" : "");
+        return false;   // moved in a later frame, once the game has put the screen away
+    }
+
     void CloseScreenForChange(const char* note)
     {
         uint32_t now = GetTickCount();
@@ -2572,6 +2782,14 @@ namespace game
         return ref->baseForm->typeID == kFormType_TESObjectCONT || (IsActor(ref) && IsDead(ref));
     }
 
+    void OpenContainerScreen(TESObjectREFR* ref, int mode)
+    {
+        constexpr int kMenuContainer = 1;
+        using QueueFn = void(__cdecl*)(int menu, TESObjectREFR* ref, int, int, int mode, int);
+        if (ref)
+            reinterpret_cast<QueueFn>(addr::kQueueMenuCreate)(kMenuContainer, ref, 0, 0, mode, 0);
+    }
+
     TESObjectREFR* TopEnableParent(TESObjectREFR* ref)
     {
         TESObjectREFR* top = nullptr;
@@ -2584,6 +2802,14 @@ namespace game
             top = ref = parent;
         }
         return top;
+    }
+
+    bool EnableParentWantsOn(TESObjectREFR* ref)
+    {
+        const void* extra = ref ? ExtraOf(ref, layout::kExtraEnableStateParent) : nullptr;
+        const TESObjectREFR* parent = extra ? At<TESObjectREFR*>(extra, layout::kEnableParentRef) : nullptr;
+        return coop::RestoreOn(parent != nullptr, parent && IsEnabled(parent),
+            extra && (At<uint8_t>(extra, layout::kEnableParentFlags) & 1));
     }
 
     bool IsThere(const WorldItem& item)
@@ -2767,6 +2993,52 @@ namespace game
         return form ? form->refID : 0;
     }
 
+    namespace
+    {
+        // Decomp: PlayerCharacter::CreateMouseSpring, ForcePhysicsGrabDrop, and the flag HandlePhysicsGrab keeps the
+        // grab by while the key is down
+        [[maybe_unused]] constexpr uintptr_t kCreateMouseSpring = 0x0095F930;
+        constexpr uintptr_t kForceGrabDrop = 0x0095F6A0, kGrabKeyHeld = 0x011E0D5C;
+        [[maybe_unused]] constexpr uintptr_t kGetEyeVector = 0x008AFF80;   // Actor::GetEyeVector
+    }
+
+    void LetGoOfGrab()
+    {
+        *reinterpret_cast<uint8_t*>(kGrabKeyHeld) = 0;
+        if (Player())
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*)>(kForceGrabDrop)(Player());
+    }
+
+#ifdef NVCOOP_LAB
+    bool LabLook(TESObjectREFR* ref)
+    {
+        if (!Player() || !ref || !ref->GetNiNode())
+            return false;
+        float eye[3]{}, look[3]{};
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, float*, float*, bool)>(kGetEyeVector)(Player(), eye, look,
+            true);
+        const uint8_t* node = reinterpret_cast<const uint8_t*>(ref->GetNiNode());
+        const float* middle = *reinterpret_cast<const float* const*>(node + layout::kNodeWorldBound);
+        if (!middle)
+            return false;
+        float x = middle[0] - eye[0], y = middle[1] - eye[1], z = middle[2] - eye[2];
+        Turn(Player(), std::atan2(x, y));
+        SetPitch(Player(), -std::atan2(z, std::hypot(x, y)));
+        return true;
+    }
+
+    bool LabGrab(TESObjectREFR* ref)
+    {
+        // The game carries it at the point the player looks at, and lets go when that is far from it: look at it first
+        if (!LabLook(ref))
+            return false;
+        *reinterpret_cast<uint8_t*>(kGrabKeyHeld) = 1;
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, TESObjectREFR*, int, float)>(kCreateMouseSpring)(Player(),
+            ref, 1, 1000.0f);
+        return GrabbedItem() == ref->refID;
+    }
+#endif
+
     void RemoveWorldItem(TESObjectREFR* ref)
     {
         if (!ref)
@@ -2853,8 +3125,16 @@ namespace game
 
     void SetDoorOpen(TESObjectREFR* ref, bool open)
     {
-        if (g_setOpen && ref)
-            g_scripts->CallFunctionAlt(g_setOpen, ref, 1, static_cast<uint32_t>(open ? 1 : 0));
+        if (!g_setOpen || !ref)
+            return;
+        // A door flagged destroyed can't be used, so the game's SetOpenState does nothing to it. Its own scripts take
+        // the flag off for the moment they open it (REPCONHQSecurityDoors); so do we.
+        bool destroyed = IsDestroyed(ref);
+        if (destroyed)
+            ref->flags &= ~layout::kRefDestroyed;
+        g_scripts->CallFunctionAlt(g_setOpen, ref, 1, static_cast<uint32_t>(open ? 1 : 0));
+        if (destroyed)
+            ref->flags |= layout::kRefDestroyed;
     }
 
     uint8_t PileKind(TESObjectREFR* actor)
@@ -2966,6 +3246,7 @@ namespace game
 
     void ChangeHealth(TESObjectREFR* ref, float amount)
     {
+        ModsOwnHurt ours;
         if (g_compiled && ref && amount != 0)
             g_scripts->CallFunctionAlt(g_changeHealth, ref, 1, FloatArg(amount));
     }
@@ -3041,6 +3322,7 @@ namespace game
 
     void Kill(TESObjectREFR* ref, uint16_t limbs)
     {
+        ModsOwnHurt ours;
         if (!g_compiled || !ref)
             return;
         if (!limbs)
@@ -3052,18 +3334,21 @@ namespace game
 
     void Unprotect(TESObjectREFR* ref)
     {
+        ModsOwnHurt ours;
         if (g_compiled && g_unprotect && ref)
             g_scripts->CallFunctionAlt(g_unprotect, ref, 0);
     }
 
     void KillPlain(TESObjectREFR* ref)
     {
+        ModsOwnHurt ours;
         if (g_compiled && g_killPlain && ref)
             g_scripts->CallFunctionAlt(g_killPlain, ref, 0);
     }
 
     void KillByPlayer(TESObjectREFR* ref)
     {
+        ModsOwnHurt ours;
         if (g_compiled && g_killByPlayer && ref)
             g_scripts->CallFunctionAlt(g_killByPlayer, ref, 0);
         else
@@ -3071,6 +3356,23 @@ namespace game
     }
 
     bool AiThreadsRunning() { return *reinterpret_cast<const volatile uint8_t*>(addr::kAiThreadsRunning) != 0; }
+
+    // GoneLimbsMask (ExtraDismemberedLimbs, extra type 0x5F) and LimbNode are from Sufficingpit29's pull request #10
+    uint16_t GoneLimbsMask(TESObjectREFR* ref)
+    {
+        const uint8_t* extra = ref ? reinterpret_cast<const uint8_t*>(ref->extraDataList.GetByType(0x5F)) : nullptr;
+        return extra ? *reinterpret_cast<const uint16_t*>(extra + 0x0C) & 0x7FFF : 0;
+    }
+
+    const char* LimbNode(TESObjectREFR* actor, int limb)
+    {
+        if (!IsActor(actor) || limb < 0 || limb >= 15 || !actor->baseForm)
+            return nullptr;
+        void** vtbl = *reinterpret_cast<void***>(actor->baseForm);
+        auto* parts = vtbl ? reinterpret_cast<uint8_t*(__thiscall*)(TESForm*)>(vtbl[0x180 / 4])(actor->baseForm) : nullptr;
+        uint8_t* part = parts ? *reinterpret_cast<uint8_t**>(parts + 0x34 + 4 * limb) : nullptr;
+        return part ? *reinterpret_cast<const char* const*>(part + 0x04) : nullptr;
+    }
 
     uint16_t LimbsGone(TESObjectREFR* ref)
     {
@@ -3080,6 +3382,7 @@ namespace game
 
     void SetMaxHealth(TESObjectREFR* ref, float health)
     {
+        ModsOwnHurt ours;
         if (g_compiled && g_setMaxHealth && ref && health > 0)
             g_scripts->CallFunctionAlt(g_setMaxHealth, ref, 1, FloatArg(health));
     }
@@ -3117,6 +3420,90 @@ namespace game
     {
         if (g_compiled && g_forceTarget && actor)
             g_scripts->CallFunctionAlt(g_forceTarget, actor, 1, target);
+    }
+
+    // The hook on the game's pick of a combat target is taken from Sufficingpit29's fork of New Vegas Co-op
+    // (https://github.com/Sufficingpit29/NewVegasCoop), changed to hold a target only while told to.
+    namespace
+    {
+        struct Kept { uint32_t target; uint32_t addedAt; };
+        std::map<uint32_t, Kept> g_kept;
+        SRWLOCK g_keptLock = SRWLOCK_INIT;
+        std::atomic<size_t> g_keptCount{0};
+        uintptr_t g_pickTarget = 0;
+
+        TESObjectREFR* __fastcall PickTargetHook(void* group, void*, TESObjectREFR* actor)
+        {
+            using PickFn = TESObjectREFR*(__thiscall*)(void*, TESObjectREFR*);
+            using AddFn = bool(__thiscall*)(void*, TESObjectREFR*);
+            TESObjectREFR* pick = reinterpret_cast<PickFn>(g_pickTarget)(group, actor);
+            if (!actor || g_keptCount.load(std::memory_order_relaxed) == 0)
+                return pick;
+            uint32_t kept = 0, now = GetTickCount();
+            bool add = false;
+            AcquireSRWLockExclusive(&g_keptLock);
+            if (auto it = g_kept.find(actor->refID); it != g_kept.end())
+            {
+                kept = it->second.target;
+                add = (!pick || pick->refID != kept) && now - it->second.addedAt > 1000;
+                if (add)
+                    it->second.addedAt = now;
+            }
+            ReleaseSRWLockExclusive(&g_keptLock);
+            if (!kept || (pick && pick->refID == kept))
+                return pick;
+            TESObjectREFR* to = LookupRef(kept);
+            if (!to || !Is3DLoaded(to) || IsDead(to))
+                return pick;
+            if (add)
+                reinterpret_cast<AddFn>(addr::kCombatGroupAddTarget)(group, to);
+            return to;
+        }
+    }
+
+    void KeepTarget(uint32_t actor, TESObjectREFR* target)
+    {
+        AcquireSRWLockExclusive(&g_keptLock);
+        if (!target)
+            g_kept.erase(actor);
+        else if (auto it = g_kept.find(actor); it == g_kept.end() || it->second.target != target->refID)
+            g_kept[actor] = {target->refID, GetTickCount() - 2000};
+        g_keptCount = g_kept.size();
+        ReleaseSRWLockExclusive(&g_keptLock);
+    }
+
+    void KeepNoTargets()
+    {
+        AcquireSRWLockExclusive(&g_keptLock);
+        g_kept.clear();
+        g_keptCount = 0;
+        ReleaseSRWLockExclusive(&g_keptLock);
+    }
+
+    bool InstallKeptTargets()
+    {
+        if (g_pickTarget)
+            return true;
+        for (uintptr_t at : addr::kCombatPickTargetCalls)
+        {
+            int32_t rel;
+            std::memcpy(&rel, reinterpret_cast<const void*>(at + 1), 4);
+            if (*reinterpret_cast<const uint8_t*>(at) != 0xE8 || at + 5 + rel != addr::kCombatPickTarget)
+                return false;
+        }
+        g_pickTarget = addr::kCombatPickTarget;
+        for (uintptr_t at : addr::kCombatPickTargetCalls)
+            if (!HookCall(at, reinterpret_cast<const void*>(&PickTargetHook)))
+                return false;
+        return true;
+    }
+
+    int Senses(TESObjectREFR* actor, TESObjectREFR* who)
+    {
+        NVSEArrayVarInterface::Element result;
+        if (!g_compiled || !g_senses || !actor || !who || !g_scripts->CallFunction(g_senses, actor, nullptr, &result, 1, who))
+            return 0;
+        return static_cast<int>(result.GetNumber());
     }
 
     uint32_t CombatTarget(TESObjectREFR* ref)
@@ -3247,6 +3634,7 @@ namespace game
         bool g_chatChanged = false;
         bool g_chatTalking = false;
         std::vector<std::string> g_chatSent;
+        std::string g_chatPrompt = "Say: ";
         HWND g_gameWindow = nullptr;
         WNDPROC g_gameWndProc = nullptr;
         std::vector<int> g_chatKeysOff;
@@ -3368,6 +3756,12 @@ namespace game
                 "<font>2</font><justify>&center;</justify><wrapwidth>900</wrapwidth>"
                 "<systemcolor>1</systemcolor><string> </string></text>";
             Inject(kRevive);
+            static const char kRecording[] =
+                "<text name=\"NVCoopRec\"><visible>0</visible>"
+                "<x><copy src=\"screen()\" trait=\"width\"/><sub>30</sub></x><y>24</y>"
+                "<font>3</font><justify>&right;</justify><wrapwidth>100</wrapwidth>"
+                "<systemcolor>0</systemcolor><red>255</red><green>60</green><blue>40</blue><string>REC</string></text>";
+            Inject(kRecording);
             for (int slot = 0; slot < kTalkSlots; ++slot)
             {
                 std::string n = std::to_string(slot);
@@ -3402,6 +3796,21 @@ namespace game
                     "<font>2</font><justify>&center;</justify><wrapwidth>400</wrapwidth>"
                     "<systemcolor>1</systemcolor><string> </string></text>";
                 Inject(xml);
+                // under the name, above where chat lines float: a dark back 2 wider on each side, and the health on it
+                auto Bar = [&](const char* name, const char* file, int inset, int depth, const char* look)
+                {
+                    const int left = coop::kHealthBarWidth / 2 + 2 - inset;
+                    return "<image name=\"" + std::string(name) + std::to_string(slot) + "\"><visible>0</visible>"
+                        "<filename>interface\\" + file + ".dds</filename><user0>0.5</user0><user1>0.5</user1>"
+                        "<x><copy src=\"screen()\" trait=\"width\"/><mul src=\"me()\" trait=\"user0\"/><sub>" +
+                        std::to_string(left) + "</sub></x>"
+                        "<y><copy src=\"screen()\" trait=\"height\"/><mul src=\"me()\" trait=\"user1\"/><sub>" +
+                        std::to_string(48 - inset) + "</sub></y><depth>" + std::to_string(depth) + "</depth>"
+                        "<width>" + std::to_string(2 * left) + "</width><height>" + std::to_string(10 - 2 * inset) +
+                        "</height><zoom>-1</zoom>" + look + "</image>";
+                };
+                Inject(Bar("NVCoopHealthBack", "shared\\solid_black", 0, 1, "<alpha>160</alpha>"));
+                Inject(Bar("NVCoopHealth", "nvcoop\\bar", 2, 2, "<systemcolor>1</systemcolor>"));
             }
             for (int slot = 0; slot < coop::kPingSlots; ++slot)
             {
@@ -3563,11 +3972,12 @@ namespace game
         g_entryState = EntryState::Done;
     }
 
-    bool OpenChat()
+    bool OpenChat(const std::string& prompt)
     {
         if (!HookGameWindow())
             return false;
         std::lock_guard<std::mutex> lock(g_chatMutex);
+        g_chatPrompt = prompt;
         g_chatTyping = true;
         g_chatChanged = true;
         return true;
@@ -4057,7 +4467,7 @@ namespace game
 
     namespace
     {
-        struct Mark { uint32_t who = 0; std::string name; bool downed = false, shown = false; };
+        struct Mark { uint32_t who = 0; std::string name; bool downed = false, shown = false; coop::HealthBar bar; };
         Mark g_marks[kMarkSlots];
     }
 
@@ -4089,11 +4499,20 @@ namespace game
             }
             if (!show && !m.shown)
                 continue;
-            bool changed = !m.shown || m.who != (who ? who->refID : 0) || m.name != name || m.downed != downed;
+            const coop::HealthBar bar = show ? friends[slot].health : coop::HealthBar();
+            bool changed = !m.shown || m.who != (who ? who->refID : 0) || m.name != name || m.downed != downed ||
+                m.bar.show != bar.show;
             if (Player() && g_mark[slot])
-                g_scripts->CallFunction(g_mark[slot], Player(), nullptr, nullptr, 5, name.empty() ? " " : name.c_str(),
+                g_scripts->CallFunction(g_mark[slot], Player(), nullptr, nullptr, 6, name.empty() ? " " : name.c_str(),
                     *reinterpret_cast<uint32_t*>(&x), *reinterpret_cast<uint32_t*>(&y),
-                    static_cast<uint32_t>(!show ? 0 : changed ? 2 : 1), static_cast<uint32_t>(downed ? 1 : 0));
+                    static_cast<uint32_t>(!show ? 0 : changed ? 2 : 1), static_cast<uint32_t>(downed ? 1 : 0),
+                    static_cast<uint32_t>(bar.show ? 1 : 0));
+            if ((bar.show || m.bar.show) && Player() && g_healthBar[slot])
+                g_scripts->CallFunction(g_healthBar[slot], Player(), nullptr, nullptr, 5,
+                    *reinterpret_cast<uint32_t*>(&x), *reinterpret_cast<uint32_t*>(&y),
+                    static_cast<uint32_t>(!bar.show ? 0 : bar == m.bar ? 1 : 2), static_cast<uint32_t>(bar.fill),
+                    static_cast<uint32_t>(bar.low ? 1 : 0));
+            m.bar = bar;
             m.who = show ? who->refID : 0;
             m.name = show ? name : std::string();
             m.downed = show && downed;
@@ -4146,7 +4565,7 @@ namespace game
     std::vector<std::string> UpdateChat()
     {
         bool typing, changed, talking;
-        std::string text;
+        std::string text, prompt;
         std::vector<std::string> sent;
         {
             std::lock_guard<std::mutex> lock(g_chatMutex);
@@ -4155,6 +4574,7 @@ namespace game
             g_chatChanged = false;
             talking = g_chatTalking;
             text = g_chatDraft.Text();
+            prompt = g_chatPrompt;
             sent = std::move(g_chatSent);
             g_chatSent.clear();
         }
@@ -4169,7 +4589,7 @@ namespace game
         bool show = typing || talking;
         if (changed || show != g_chatShown)
         {
-            ShowChatLine(typing ? "Say: " + text + "_" : std::string("((( Talking )))"), show);
+            ShowChatLine(typing ? prompt + text + "_" : std::string("((( Talking )))"), show);
             g_chatShown = show;
         }
         return sent;
@@ -4523,6 +4943,16 @@ namespace game
         g_scripts->CallFunctionAlt(g_makeCompanion, ref, 1, faction);
     }
 
+    std::vector<Hit> TakeSeenHits()
+    {
+        std::vector<Hit> hits;
+        for (const PendingHit& p : g_seenHits)
+            if (TESObjectREFR* ref = LookupRef(p.refId))
+                hits.push_back({p.refId, p.attackerId, p.healthAtHit - Health(ref), IsDead(ref)});
+        g_seenHits.clear();
+        return hits;
+    }
+
     std::vector<Hit> TakeHits()
     {
         std::vector<Hit> hits;
@@ -4540,6 +4970,7 @@ namespace game
 
     void ApplyHit(TESObjectREFR* target, TESObjectREFR* by, float damage)
     {
+        ModsOwnHurt ours;
         if (g_compiled && target && by)
             g_scripts->CallFunctionAlt(g_hit, Player(), 3, target, by, FloatArg(damage));
     }
@@ -4702,6 +5133,16 @@ namespace game
         s_shown = text;
     }
 
+    void ShowRecordingSign(bool on)
+    {
+        static bool s_shown = false;
+        if (on == s_shown || !g_recordingSign || !Player())
+            return;
+        MakeChatHud();
+        g_scripts->CallFunction(g_recordingSign, Player(), nullptr, nullptr, 1, static_cast<uint32_t>(on ? 1 : 0));
+        s_shown = on;
+    }
+
     bool IsStandIn(const TESObjectREFR* ref)
     {
         const TESForm* base = ref ? ref->baseForm : nullptr;
@@ -4733,10 +5174,10 @@ namespace game
     {
         if (g_teammateCall)
             return true;
-        uintptr_t was = HookCall(addr::kDetectionTeammateCall, reinterpret_cast<const void*>(&SkipWatcherHook));
+        uintptr_t was = HookCall(addr::kDetectionTeammateCall, reinterpret_cast<const void*>(&SkipWatcherHook),
+            g_teammateCall);
         if (!was)
             return false;
-        g_teammateCall = was;
         if (was != addr::kActorIsTeammate)
             LOG_INFO("Sneak: another plugin hooks the sneak meter's teammate check too (%08X); ours passes on to it",
                 static_cast<unsigned>(was));
@@ -4822,7 +5263,7 @@ namespace game
                 uint8_t state = At<uint8_t>(cell, layout::kCellStateByte);
                 bool cellInside = (At<uint8_t>(cell, layout::kCellFlags) & 1) != 0;
                 bool weInside = (At<uint8_t>(here, layout::kCellFlags) & 1) != 0;
-                if ((state == 5 || state == 6) && (cellInside || weInside))
+                if ((state == 5 || state == 6) && (cellInside || weInside || IsSecondWorldCell(cell)))
                 {
                     ++g_ownCellPicks;
                     return reinterpret_cast<PickFn>(addr::kCellPick)(const_cast<TESObjectCELL*>(cell), pick);
@@ -4883,14 +5324,14 @@ namespace game
                 return false;
         for (int i = 0; i < 2; ++i)
         {
-            g_pickNext[i] = HookCall(pickSites[i], pickStubs[i]);
+            HookCall(pickSites[i], pickStubs[i], g_pickNext[i]);
             if (g_pickNext[i] != addr::kTesPickPlain)
                 LOG_INFO("Detection: another plugin hooks the game's pick call at %08X too (%08X); ours passes on to it",
                     static_cast<unsigned>(pickSites[i]), static_cast<unsigned>(g_pickNext[i]));
         }
         for (int i = 0; i < kGates; ++i)
         {
-            g_nearPlayerCall[i] = HookCall(sites[i], hooks[i]);
+            HookCall(sites[i], hooks[i], g_nearPlayerCall[i]);
             if (g_nearPlayerCall[i] != addr::kRefGetDistance)
                 LOG_INFO("Detection: another plugin hooks the game's call at %08X too (%08X); ours passes on to it",
                     static_cast<unsigned>(sites[i]), static_cast<unsigned>(g_nearPlayerCall[i]));

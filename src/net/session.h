@@ -22,6 +22,16 @@ namespace net
     bool ParseHostAddress(const std::string& text, std::string& host, uint16_t& port);
     std::vector<std::string> LocalAddresses();
 
+    // For the tests and fakefriend, never the mod: sockets opened from now on only take traffic from this PC, so
+    // Windows Firewall doesn't ask about each new build. Off unless called.
+    void SetLoopbackOnly(bool on);
+
+#ifdef NVCOOP_LAB
+    // Bytes waiting to be sent or acknowledged, now and at most since the game started: does the queue keep growing?
+    struct SendQueue { size_t now, most; };
+    SendQueue LabSendQueue();
+#endif
+
     class Session : public Transport
     {
     public:

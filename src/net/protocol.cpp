@@ -581,6 +581,25 @@ namespace net
         return true;
     }
 
+    Bytes Encode(const Pickpocket& m)
+    {
+        Writer w(MsgType::Pickpocket);
+        w.U32(m.ref);
+        w.Flag(m.caught);
+        w.U32(m.planted);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, Pickpocket& m)
+    {
+        uint8_t caught;
+        if (!r.U32(m.ref) || !m.ref || !r.U8(caught) || caught > 1 || !r.U32(m.planted) ||
+            (caught && m.planted) || !r.AtEnd())
+            return false;
+        m.caught = caught != 0;
+        return true;
+    }
+
     bool IsContainerRef(uint32_t ref)
     {
         return IsSharedRef(ref);
@@ -638,11 +657,13 @@ namespace net
     Bytes Encode(const NpcSpots& m)
     {
         Writer w(MsgType::NpcSpots);
+        w.Flag(m.friendsPlaceRun);
         size_t count = w.Count8(m.spots.size(), kMaxNpcSpotAsks);
         for (size_t i = 0; i < count; ++i)
         {
             const NpcSpot& s = m.spots[i];
             w.U32(s.ref);
+            w.U8(s.state);
             w.Flag(s.known);
             if (!s.known)
                 continue;
@@ -657,13 +678,15 @@ namespace net
     bool Decode(Reader& r, NpcSpots& m)
     {
         uint8_t count;
-        if (!r.U8(count) || count == 0 || count > kMaxNpcSpotAsks)
+        if (!r.Flag(m.friendsPlaceRun) || !r.U8(count) || count == 0 || count > kMaxNpcSpotAsks)
             return false;
         m.spots.resize(count);
         for (size_t i = 0; i < count; ++i)
         {
             NpcSpot& s = m.spots[i];
-            if (!r.U32(s.ref) || !IsSharedRef(s.ref) || IsMadeWhilePlaying(s.ref) || !r.Flag(s.known))
+            if (!r.U32(s.ref) || !IsSharedRef(s.ref) || IsMadeWhilePlaying(s.ref) || !r.U8(s.state) ||
+                (s.state & ~kKnownSpotState) != 0 || !r.Flag(s.known) ||
+                ((s.known || s.state) && !(s.state & kSpotExists)))
                 return false;
             if (s.known && (!r.U32(s.space) || !r.F32(s.x) || !r.F32(s.y) || !r.F32(s.z)))
                 return false;
@@ -724,6 +747,92 @@ namespace net
             for (size_t j = 0; j < i; ++j)
                 if (m.items[j].SameKind(m.items[i]))
                     return false;
+        }
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const NpcPose& m)
+    {
+        Writer w(MsgType::NpcPose);
+        w.U32(m.ref);
+        w.U32(m.bonesHash);
+        w.U8((m.held ? 1 : 0) | (m.last ? 2 : 0) | (m.hosts ? 4 : 0));
+        w.F32(m.x);
+        w.F32(m.y);
+        w.F32(m.z);
+        w.F32(m.nodeX);
+        w.F32(m.nodeY);
+        w.F32(m.nodeZ);
+        for (int16_t q : m.nodeQuat)
+            w.U16(static_cast<uint16_t>(q));
+        w.F32(m.rootX);
+        w.F32(m.rootY);
+        w.F32(m.rootZ);
+        size_t bones = std::min(m.quats.size() / 4, kMaxPoseBones);
+        w.U8(static_cast<uint8_t>(bones));
+        for (size_t i = 0; i < bones; ++i)
+            w.U32(i < m.names.size() ? m.names[i] : 0);
+        for (size_t i = 0; i < bones * 4; ++i)
+            w.U16(static_cast<uint16_t>(m.quats[i]));
+        bool world = m.world.size() == bones * NpcPose::kWorldPerBone;
+        w.U8(world ? 1 : 0);
+        if (world)
+            for (int16_t v : m.world)
+                w.U16(static_cast<uint16_t>(v));
+        return w.Take();
+    }
+
+    namespace
+    {
+        bool ReadQuat(Reader& r, int16_t (&q)[4])
+        {
+            for (int16_t& v : q)
+            {
+                uint16_t u = 0;
+                if (!r.U16(u))
+                    return false;
+                v = static_cast<int16_t>(u);
+            }
+            return true;
+        }
+    }
+
+    bool Decode(Reader& r, NpcPose& m)
+    {
+        uint8_t bones = 0, flags = 0;
+        if (!r.U32(m.ref) || !IsSharedRef(m.ref) || !r.U32(m.bonesHash) || !r.U8(flags) || flags > 7 ||
+            !r.F32(m.x) || !r.F32(m.y) || !r.F32(m.z) ||
+            !std::isfinite(m.x) || !std::isfinite(m.y) || !std::isfinite(m.z) || !r.F32(m.nodeX) || !r.F32(m.nodeY) ||
+            !r.F32(m.nodeZ) || !std::isfinite(m.nodeX) || !std::isfinite(m.nodeY) || !std::isfinite(m.nodeZ) ||
+            !ReadQuat(r, m.nodeQuat) || !r.F32(m.rootX) || !r.F32(m.rootY) || !r.F32(m.rootZ) ||
+            !std::isfinite(m.rootX) || !std::isfinite(m.rootY) || !std::isfinite(m.rootZ) || !r.U8(bones) ||
+            bones > kMaxPoseBones)
+            return false;
+        m.held = (flags & 1) != 0;
+        m.last = (flags & 2) != 0;
+        m.hosts = (flags & 4) != 0;
+        m.names.resize(bones);
+        for (uint32_t& n : m.names)
+            if (!r.U32(n))
+                return false;
+        m.quats.resize(static_cast<size_t>(bones) * 4);
+        for (int16_t& q : m.quats)
+        {
+            uint16_t v = 0;
+            if (!r.U16(v))
+                return false;
+            q = static_cast<int16_t>(v);
+        }
+        uint8_t world = 0;
+        if (!r.U8(world) || world > 1)
+            return false;
+        m.world.resize(world ? static_cast<size_t>(bones) * NpcPose::kWorldPerBone : 0);
+        for (int16_t& q : m.world)
+        {
+            uint16_t v = 0;
+            if (!r.U16(v))
+                return false;
+            q = static_cast<int16_t>(v);
         }
         return r.AtEnd();
     }
@@ -884,13 +993,31 @@ namespace net
         w.F32(m.z);
         WriteCondition(w, m.health, m.mods);
         w.U32(m.space);
+        w.F32(m.rx);
+        w.F32(m.ry);
+        w.F32(m.rz);
+        w.U32(m.seq);
         return w.Take();
     }
 
     bool Decode(Reader& r, ItemDrop& m)
     {
         return ReadStack(r, m.base, m.count) && r.F32(m.x) && r.F32(m.y) && r.F32(m.z) &&
-            ReadCondition(r, m.health, m.mods) && r.U32(m.space) && r.AtEnd();
+            ReadCondition(r, m.health, m.mods) && r.U32(m.space) && ReadAngles(r, m.rx, m.ry, m.rz) &&
+            r.U32(m.seq) && r.AtEnd();
+    }
+
+    Bytes Encode(const ItemDropped& m)
+    {
+        Writer w(MsgType::ItemDropped);
+        w.U32(m.seq);
+        w.U32(m.ref);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, ItemDropped& m)
+    {
+        return r.U32(m.seq) && r.U32(m.ref) && (!m.ref || IsSharedRef(m.ref)) && r.AtEnd();
     }
 
     Bytes Encode(const QuestStates& m)
@@ -942,6 +1069,89 @@ namespace net
                 if (m.quests[j].quest == q.quest)
                     return false;
         }
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const ScriptVars& m)
+    {
+        Writer w(MsgType::ScriptVars);
+        size_t count = w.Count8(m.vars.size(), kMaxVarsPerMessage);
+        for (size_t i = 0; i < count; ++i)
+        {
+            w.U32(m.vars[i].form);
+            w.U32(m.vars[i].var);
+            w.U32(static_cast<uint32_t>(m.vars[i].bits));
+            w.U32(static_cast<uint32_t>(m.vars[i].bits >> 32));
+        }
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, ScriptVars& m)
+    {
+        uint8_t count;
+        if (!r.U8(count) || count > kMaxVarsPerMessage)
+            return false;
+        m.vars.resize(count);
+        for (ScriptVar& v : m.vars)
+        {
+            uint32_t low, high;
+            if (!r.U32(v.form) || !v.form || !r.U32(v.var) || !r.U32(low) || !r.U32(high))
+                return false;
+            v.bits = low | (static_cast<uint64_t>(high) << 32);
+        }
+        return r.AtEnd();
+    }
+
+    namespace
+    {
+        void WriteVars(Writer& w, const std::vector<ScriptVar>& vars)
+        {
+            size_t count = w.Count8(vars.size(), kMaxProgressVars);
+            for (size_t i = 0; i < count; ++i)
+            {
+                w.U32(vars[i].form);
+                w.U32(vars[i].var);
+                w.U32(static_cast<uint32_t>(vars[i].bits));
+                w.U32(static_cast<uint32_t>(vars[i].bits >> 32));
+            }
+        }
+
+        bool ReadVars(Reader& r, std::vector<ScriptVar>& vars)
+        {
+            uint8_t count;
+            if (!r.U8(count) || count > kMaxProgressVars)
+                return false;
+            vars.resize(count);
+            for (ScriptVar& v : vars)
+            {
+                uint32_t low, high;
+                if (!r.U32(v.form) || !v.form || !r.U32(v.var) || !r.U32(low) || !r.U32(high))
+                    return false;
+                v.bits = low | (static_cast<uint64_t>(high) << 32);
+            }
+            return true;
+        }
+    }
+
+    Bytes Encode(const QuestProgress& m)
+    {
+        Writer w(MsgType::QuestProgress);
+        w.U32(m.script);
+        w.U32(m.ref);
+        w.U8(m.gone ? 1 : 0);
+        WriteVars(w, m.vars);
+        WriteVars(w, m.was);
+        WriteVars(w, m.own);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, QuestProgress& m)
+    {
+        uint8_t gone;
+        if (!r.U32(m.script) || !m.script || !r.U32(m.ref) || !r.U8(gone) || gone > 1 || !ReadVars(r, m.vars) ||
+            m.vars.empty() || !ReadVars(r, m.was) || !ReadVars(r, m.own))
+            return false;
+        m.gone = gone != 0;
         return r.AtEnd();
     }
 
@@ -1061,6 +1271,21 @@ namespace net
             !IsMadeWhilePlaying(m.ref) && r.AtEnd();
     }
 
+    Bytes Encode(const AreaStep& m)
+    {
+        Writer w(MsgType::AreaStep);
+        w.U32(m.ref);
+        w.U32(m.script);
+        w.Flag(m.in);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, AreaStep& m)
+    {
+        return r.U32(m.ref) && IsSharedRef(m.ref) && !IsMadeWhilePlaying(m.ref) && r.U32(m.script) && m.script != 0 &&
+            !IsMadeWhilePlaying(m.script) && r.Flag(m.in) && r.AtEnd();
+    }
+
     Bytes Encode(const QuestCommand& m)
     {
         Writer w(MsgType::QuestCommand);
@@ -1070,6 +1295,7 @@ namespace net
         w.U8(m.on);
         w.U32(m.script);
         w.U32(m.source);
+        w.U8(m.onActivate);
         return w.Take();
     }
 
@@ -1078,7 +1304,8 @@ namespace net
         uint8_t kind;
         if (!r.U8(kind) || kind > static_cast<uint8_t>(QuestCommandKind::CompleteQuest) || !r.U32(m.quest) ||
             m.quest == 0 || IsMadeWhilePlaying(m.quest) || !r.U32(m.number) || !r.U8(m.on) || m.on > 1 ||
-            !r.U32(m.script) || IsMadeWhilePlaying(m.script) || !r.U32(m.source) || !r.AtEnd())
+            !r.U32(m.script) || IsMadeWhilePlaying(m.script) || !r.U32(m.source) || !r.U8(m.onActivate) ||
+            m.onActivate > 1 || !r.AtEnd())
             return false;
         m.kind = static_cast<QuestCommandKind>(kind);
         switch (m.kind)
@@ -1390,19 +1617,170 @@ namespace net
         return (m.npc == 0 || (m.talking && IsSharedRef(m.npc))) && r.AtEnd();
     }
 
+    namespace
+    {
+        void WriteHeld(Writer& w, const std::vector<HeldItem>& held, size_t max)
+        {
+            size_t count = w.Count8(held.size(), max);
+            for (size_t i = 0; i < count; ++i)
+            {
+                w.U32(held[i].form);
+                w.U32(static_cast<uint32_t>(held[i].count));
+            }
+        }
+
+        bool ReadHeld(Reader& r, std::vector<HeldItem>& held, size_t max)
+        {
+            uint8_t count;
+            if (!r.U8(count) || count > max)
+                return false;
+            held.resize(count);
+            for (HeldItem& h : held)
+            {
+                uint32_t n;
+                if (!r.U32(h.form) || !h.form || IsMadeWhilePlaying(h.form) || !r.U32(n) ||
+                    n > static_cast<uint32_t>(kMaxHeldCount))
+                    return false;
+                h.count = static_cast<int32_t>(n);
+            }
+            return true;
+        }
+    }
+
+    Bytes Encode(const LineAnswer& m)
+    {
+        Writer w(MsgType::LineAnswer);
+        w.U16(m.seq);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, LineAnswer& m)
+    {
+        return r.U16(m.seq) && m.seq != 0 && r.AtEnd();
+    }
+
+    Bytes Encode(const PartyItems& m)
+    {
+        Writer w(MsgType::PartyItems);
+        w.U8(m.player);
+        WriteHeld(w, m.items, kMaxPartyItems);
+        size_t notes = w.Count16(m.notes.size(), kMaxPartyNotes);
+        for (size_t i = 0; i < notes; ++i)
+            w.U32(m.notes[i]);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, PartyItems& m)
+    {
+        uint16_t notes;
+        if (!r.U8(m.player) || !ReadHeld(r, m.items, kMaxPartyItems) || !r.U16(notes) || notes > kMaxPartyNotes)
+            return false;
+        m.notes.resize(notes);
+        for (uint32_t& note : m.notes)
+            if (!r.U32(note) || !note || IsMadeWhilePlaying(note))
+                return false;
+        return r.AtEnd();
+    }
+
+    namespace
+    {
+        void Put(Writer& w, const GateSpot& s)
+        {
+            w.U32(s.space);
+            w.F32(s.x);
+            w.F32(s.y);
+            w.F32(s.z);
+            w.F32(s.heading);
+        }
+        bool Get(Reader& r, GateSpot& s)
+        {
+            return r.U32(s.space) && r.F32(s.x) && r.F32(s.y) && r.F32(s.z) && r.F32(s.heading);
+        }
+        template <class E> bool Get(Reader& r, E& out, E last)
+        {
+            uint8_t v = 0;
+            if (!r.U8(v) || v > static_cast<uint8_t>(last))
+                return false;
+            out = static_cast<E>(v);
+            return true;
+        }
+    }
+
+    Bytes Encode(const GateSay& m)
+    {
+        Writer w(MsgType::GateSay);
+        w.U8(static_cast<uint8_t>(m.word));
+        w.U8(m.gate);
+        w.U8(static_cast<uint8_t>(m.ready));
+        w.U8(static_cast<uint8_t>(m.where));
+        Put(w, m.spot);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, GateSay& m)
+    {
+        return Get(r, m.word, GateWord::Status) && r.U8(m.gate) && Get(r, m.ready, GateReady::NoPlace) &&
+            Get(r, m.where, GateWhere::There) && Get(r, m.spot) && r.AtEnd() && (m.word != GateWord::Ask || m.spot.space);
+    }
+
+    Bytes Encode(const GateState& m)
+    {
+        Writer w(MsgType::GateState);
+        w.Flag(m.on);
+        w.U8(m.run);
+        w.U8(static_cast<uint8_t>(m.phase));
+        w.U8(static_cast<uint8_t>(m.why));
+        w.U8(m.gate);
+        w.U8(m.by);
+        w.U8(m.who);
+        Put(w, m.spot);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, GateState& m)
+    {
+        return r.Flag(m.on) && r.U8(m.run) && Get(r, m.phase, GatePhase::Stopped) && Get(r, m.why, GateWhy::NotThere) &&
+            r.U8(m.gate) && r.U8(m.by) && r.U8(m.who) && Get(r, m.spot) && r.AtEnd();
+    }
+
+    Bytes Encode(const HeadingTo& m)
+    {
+        Writer w(MsgType::HeadingTo);
+        w.U32(m.space);
+        w.F32(m.x);
+        w.F32(m.y);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, HeadingTo& m)
+    {
+        return r.U32(m.space) && r.F32(m.x) && r.F32(m.y) && r.AtEnd() && m.space != 0;
+    }
+
     Bytes Encode(const DialogueLine& m)
     {
         Writer w(MsgType::DialogueLine);
         w.U32(m.info);
         w.Flag(m.onEnd);
         w.U32(m.speaker);
+        w.U16(m.seq);
+        WriteHeld(w, m.held, kMaxLineHeld);
+        w.U16(m.heard);
+        w.U16(m.stats.tagged);
+        for (uint8_t v : m.stats.special)
+            w.U8(v);
         return w.Take();
     }
 
     bool Decode(Reader& r, DialogueLine& m)
     {
-        if (!r.U32(m.info) || !r.Flag(m.onEnd) || !r.U32(m.speaker))
+        if (!r.U32(m.info) || !r.Flag(m.onEnd) || !r.U32(m.speaker) || !r.U16(m.seq) ||
+            !ReadHeld(r, m.held, kMaxLineHeld) || !r.U16(m.heard) || !r.U16(m.stats.tagged) ||
+            (m.stats.tagged >> TalkerStats::kSkills))
             return false;
+        for (uint8_t& v : m.stats.special)
+            if (!r.U8(v))
+                return false;
         return IsSharedRef(m.info) && !IsMadeWhilePlaying(m.info) && IsSharedRef(m.speaker) && r.AtEnd();
     }
 
@@ -1410,12 +1788,14 @@ namespace net
     {
         Writer w(MsgType::Greet);
         w.U32(m.npc);
+        w.U32(m.topic);
         return w.Take();
     }
 
     bool Decode(Reader& r, Greet& m)
     {
-        return r.U32(m.npc) && IsSharedRef(m.npc) && !IsMadeWhilePlaying(m.npc) && r.AtEnd();
+        return r.U32(m.npc) && r.U32(m.topic) && IsSharedRef(m.npc) && !IsMadeWhilePlaying(m.npc) &&
+            !IsMadeWhilePlaying(m.topic) && r.AtEnd();
     }
 
     Bytes Encode(const Subtitle& m)
@@ -1538,12 +1918,13 @@ namespace net
         Writer w(MsgType::SaveOrder);
         w.Flag(m.load);
         w.String(m.name, kMaxSaveOrderName);
+        w.U32(m.age);
         return w.Take();
     }
 
     bool Decode(Reader& r, SaveOrder& m)
     {
-        return r.Flag(m.load) && r.String(m.name, kMaxSaveOrderName) && !m.name.empty() && r.AtEnd();
+        return r.Flag(m.load) && r.String(m.name, kMaxSaveOrderName) && !m.name.empty() && r.U32(m.age) && r.AtEnd();
     }
 
     Bytes Encode(const CompanionStates& m)
@@ -1777,6 +2158,89 @@ namespace net
         return m.style.Valid();
     }
 
+    Bytes Encode(const Mark& m)
+    {
+        Writer w(MsgType::Mark);
+        w.U8(static_cast<uint8_t>(m.kind));
+        w.U8(m.player);
+        w.U32(m.id);
+        w.U32(m.press);
+        w.U16(m.number < kMaxMarkNumber ? m.number : kMaxMarkNumber);
+        w.U32(m.agoMs < kMaxMarkAgoMs ? m.agoMs : kMaxMarkAgoMs);
+        w.Flag(m.ok);
+        w.String(m.text, coop::kMaxChatLength);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, Mark& m)
+    {
+        uint8_t kind = 0;
+        if (!r.U8(kind) || !r.U8(m.player) || !r.U32(m.id) || !r.U32(m.press) || !r.U16(m.number) || !r.U32(m.agoMs) ||
+            !r.Flag(m.ok) || !r.String(m.text, coop::kMaxChatLength) || !r.AtEnd())
+            return false;
+        if (kind < static_cast<uint8_t>(MarkKind::Press) || kind > static_cast<uint8_t>(MarkKind::Note) || !m.id ||
+            !m.press || m.number > kMaxMarkNumber || m.agoMs > kMaxMarkAgoMs)
+            return false;
+        m.kind = static_cast<MarkKind>(kind);
+        m.text = coop::CleanChat(m.text);
+        return m.kind != MarkKind::Note || !m.text.empty();
+    }
+
+    namespace
+    {
+        void Put64(Writer& w, uint64_t v)
+        {
+            w.U32(static_cast<uint32_t>(v));
+            w.U32(static_cast<uint32_t>(v >> 32));
+        }
+        bool Get64(Reader& r, uint64_t& v)
+        {
+            uint32_t low = 0, high = 0;
+            if (!r.U32(low) || !r.U32(high))
+                return false;
+            v = static_cast<uint64_t>(high) << 32 | low;
+            return true;
+        }
+    }
+
+    Bytes Encode(const HostScreen& m)
+    {
+        Writer w(MsgType::HostScreen);
+        w.U32(m.forced);
+        size_t count = w.Count8(m.effects.size(), kMaxScreenEffects);
+        for (size_t i = 0; i < count; ++i)
+            w.U32(m.effects[i]);
+        return w.Take();
+    }
+    bool Decode(Reader& r, HostScreen& m)
+    {
+        uint8_t count = 0;
+        if (!r.U32(m.forced) || !r.U8(count) || count > kMaxScreenEffects)
+            return false;
+        m.effects.resize(count);
+        for (uint32_t& effect : m.effects)
+            if (!r.U32(effect))
+                return false;
+        return r.AtEnd();
+    }
+
+    Bytes Encode(const ClockAsk& m)
+    {
+        Writer w(MsgType::ClockAsk);
+        Put64(w, m.sent);
+        return w.Take();
+    }
+    bool Decode(Reader& r, ClockAsk& m) { return Get64(r, m.sent) && r.AtEnd(); }
+
+    Bytes Encode(const ClockAnswer& m)
+    {
+        Writer w(MsgType::ClockAnswer);
+        Put64(w, m.sent);
+        Put64(w, m.host);
+        return w.Take();
+    }
+    bool Decode(Reader& r, ClockAnswer& m) { return Get64(r, m.sent) && Get64(r, m.host) && r.AtEnd(); }
+
     Bytes Encode(const Ping& m)
     {
         Writer w(MsgType::Ping);
@@ -1844,13 +2308,32 @@ namespace net
         w.U16(m.npcs);
         w.U16(m.items);
         w.U16(m.doors);
+        w.U16(m.quests);
+        w.U16(m.weather);
+        size_t count = w.Count8(m.started.size(), kMaxDesyncLines);
+        for (size_t i = 0; i < count; ++i)
+        {
+            std::string line = m.started[i];
+            for (char& c : line)   // a line with one of these is refused, whatever a name holds
+                if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)
+                    c = ' ';
+            w.String(line, kMaxDesyncLineLength);
+        }
         return w.Take();
     }
 
     bool Decode(Reader& r, DesyncReport& m)
     {
-        return r.U16(m.npcs) && m.npcs <= kMaxDesyncCount && r.U16(m.items) && m.items <= kMaxDesyncCount &&
-            r.U16(m.doors) && m.doors <= kMaxDesyncCount && r.AtEnd();
+        uint8_t count;
+        if (!r.U16(m.npcs) || m.npcs > kMaxDesyncCount || !r.U16(m.items) || m.items > kMaxDesyncCount ||
+            !r.U16(m.doors) || m.doors > kMaxDesyncCount || !r.U16(m.quests) || m.quests > kMaxDesyncCount ||
+            !r.U16(m.weather) || m.weather > kMaxDesyncCount || !r.U8(count) || count > kMaxDesyncLines)
+            return false;
+        m.started.resize(count);
+        for (std::string& line : m.started)
+            if (!r.String(line, kMaxDesyncLineLength))
+                return false;
+        return r.AtEnd();
     }
 
     Bytes Encode(const ExplosionAt& m)
@@ -1875,13 +2358,14 @@ namespace net
         Writer w(MsgType::ModsMatch);
         w.String(m.hostName, kMaxNameLength);
         w.String(m.save, kMaxSaveOrderName);
+        w.U32(m.age);
         return w.Take();
     }
 
     bool Decode(Reader& r, ModsMatch& m)
     {
         return r.String(m.hostName, kMaxNameLength) && !m.hostName.empty() && r.String(m.save, kMaxSaveOrderName) &&
-            r.AtEnd();
+            r.U32(m.age) && r.AtEnd();
     }
 
     Bytes Encode(const Freeze& m)

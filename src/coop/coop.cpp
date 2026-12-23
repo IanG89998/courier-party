@@ -2,6 +2,8 @@
 
 #include "coop/coop.h"
 
+#include "coop/mark_files.h"
+
 #include "coop/clock.h"
 
 #include "log.h"
@@ -84,6 +86,7 @@ namespace coop
         m_other.reset();
         m_modServer.Clear();
         static_cast<SessionState&>(*this) = SessionState{};
+        ++m_partyItemsChanges;
         m_gearToSend = !m_myGear.empty();
         ++m_looksChanges;
     }
@@ -160,6 +163,7 @@ namespace coop
         }
 
         uint32_t now = GetTickCount();
+        AskClock(now);
         if (m_role == Role::Host)
         {
             std::vector<PeerId> silent;
@@ -181,6 +185,7 @@ namespace coop
                 m_net->Send(piece.peer, Encode(piece.piece));
             CheckDowned(now);
             CheckWaitVote(now);
+            CheckGate(now);
             UpdateFreeze(now);
             if (m_hasGameTime && now - m_lastGameTimeSent >= kGameTimeEveryMs)
             {
@@ -213,6 +218,12 @@ namespace coop
         {
             m_myPartyPerksSent = true;
             SendToOthers(Encode(net::PartyPerks{m_myId, m_myPartyPerks}));
+        }
+        if (InGame() && !m_myPartyItemsSent)
+        {
+            m_myPartyItemsSent = true;
+            m_myPartyItems.player = m_myId;
+            SendToOthers(Encode(m_myPartyItems));
         }
         if (InGame() && !m_myAnimSent)
         {
@@ -403,7 +414,8 @@ namespace coop
                 else if (hello.checkOnly)
                 {
                     LOG_INFO("%s's mods are ours (compared from their main menu)", hello.name.c_str());
-                    m_net->Send(peer, Encode(ModsMatch{m_myName, m_currentSave}));
+                    m_net->Send(peer, Encode(ModsMatch{m_myName, m_currentSave,
+                        m_saveAge ? m_saveAge(m_currentSave) : kNoSaveAge}));
                     m_net->Disconnect(peer);
                     RemovePlayer(peer);
                     return;
@@ -411,6 +423,7 @@ namespace coop
             }
 
             player.name = hello.name;
+            SawName(kNoPlayerYet, hello.name);
             if (!m_autoApprove && !m_approved.count(hello.name + "@" + player.from))
             {
                 player.awaitingApproval = true;
@@ -551,6 +564,14 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::GateSay)
+        {
+            net::GateSay m;
+            if (Decode(r, m))
+                HeardAtGate(player.id, m, GetTickCount());
+            return;
+        }
+
         if (type == MsgType::WaitAnswer)
         {
             WaitAnswer m;
@@ -602,10 +623,15 @@ namespace coop
             DialogueLine m;
             if (!Decode(r, m))
                 return;
-            if (!m_talk.Busy() || m_talk.Talker() != player.id)
-                return LOG_WARN("Dialogue: a line from %s, who isn't the one talking; ignored", player.name.c_str());
-            if (m_dialogueLines.size() >= kMaxQueuedItemChanges)
-                return LOG_WARN("Dialogue: too many lines from %s at once; dropped one", player.name.c_str());
+            bool talks = m_talk.Busy() && m_talk.Talker() == player.id;
+            if (!talks || m_dialogueLines.size() >= kMaxQueuedItemChanges)
+            {
+                if (talks)
+                    LOG_WARN("Dialogue: too many lines from %s at once; dropped one", player.name.c_str());
+                else
+                    LOG_WARN("Dialogue: a line from %s, who isn't the one talking; ignored", player.name.c_str());
+                return AnswerLine(player.id, m.seq);   // nothing to wait for
+            }
             m_dialogueLines.push_back({player.id, m});
             return;
         }
@@ -665,6 +691,39 @@ namespace coop
             return;
         }
 
+        if (type == MsgType::PartyItems)
+        {
+            net::PartyItems m;
+            if (!player.joined || !Decode(r, m))
+                return;
+            m.player = player.id;
+            SendToJoined(Encode(m), true, peer);
+            m_partyItems[player.id] = std::move(m);
+            ++m_partyItemsChanges;
+            return;
+        }
+
+        if (type == MsgType::ScriptVars)
+        {
+            net::ScriptVars m;
+            if (!player.joined || !Decode(r, m) || !m.vars.empty())
+                return;
+            if (std::find(m_varAsks.begin(), m_varAsks.end(), player.id) == m_varAsks.end())
+                m_varAsks.push_back(player.id);
+            return;
+        }
+
+        if (type == MsgType::QuestProgress)
+        {
+            net::QuestProgress m;
+            if (!player.joined || !Decode(r, m))
+                return;
+            if (m_questProgress.size() >= kMaxQueuedItemChanges)
+                return LOG_WARN("Too much quest progress from %s waiting; dropped some", player.name.c_str());
+            m_questProgress.push_back({player.id, std::move(m)});
+            return;
+        }
+
         if (type == MsgType::PartyPerks)
         {
             net::PartyPerks m;
@@ -699,7 +758,7 @@ namespace coop
             m_looks[player.id] = m;
             ++m_looksChanges;
             if (!m.name.empty())
-                m_remotes[player.id].name = m.name;
+                SawName(player.id, m_remotes[player.id].name = m.name);
             LOG_INFO("Looks: %s's character, %s (%s)", player.name.c_str(), m.name.c_str(), m.female ? "female" : "male");
             SendToJoined(Encode(m), true, peer);
             return;
@@ -717,6 +776,27 @@ namespace coop
                 return LOG_WARN("Chat: %s says too much at once; a line dropped", player.name.c_str());
             SendToJoined(Encode(net::ChatLine{player.id, line, m.style}), true, peer);
             m_chat.push_back({player.id, NameOf(player.id), line, m.style});
+            return;
+        }
+
+        if (type == MsgType::Mark)
+        {
+            net::Mark m;
+            // the host says which mark a press starts: a friend never does
+            if (!Decode(r, m) || m.kind == net::MarkKind::Start || m_markMessages.size() >= 32)
+                return LOG_WARN("Marks: a message from %s dropped", player.name.c_str());
+            m.player = player.id;
+            if (m.kind != net::MarkKind::Press)
+                SendToJoined(Encode(m), true, peer);
+            m_markMessages.push_back(std::move(m));
+            return;
+        }
+
+        if (type == MsgType::ClockAsk)
+        {
+            net::ClockAsk m;
+            if (Decode(r, m))
+                m_net->Send(peer, Encode(net::ClockAnswer{m.sent, WallMs()}), true);
             return;
         }
 
@@ -761,22 +841,38 @@ namespace coop
         if (type == MsgType::DesyncReport)
         {
             net::DesyncReport d;
-            if (!Decode(r, d) || (d.npcs == player.desyncs.npcs && d.items == player.desyncs.items &&
-                d.doors == player.desyncs.doors))
+            if (!Decode(r, d))
                 return;
-            bool more = uint32_t(d.npcs) + d.items + d.doors >
-                uint32_t(player.desyncs.npcs) + player.desyncs.items + player.desyncs.doors;
+            for (const std::string& line : d.started)
+                LOG_WARN("Desync: in %s's game: %s", player.name.c_str(), line.c_str());
+            if (d.npcs == player.desyncs.npcs && d.items == player.desyncs.items && d.doors == player.desyncs.doors &&
+                d.quests == player.desyncs.quests && d.weather == player.desyncs.weather)
+                return;
+            auto total = [](const net::DesyncReport& r) { return uint32_t(r.npcs) + r.items + r.doors + r.quests + r.weather; };
+            const uint32_t n = total(d);
+            bool more = n > total(player.desyncs);
             player.desyncs = d;
-            if (d.npcs + d.items + d.doors == 0)
+            if (n == 0)
                 return LOG_INFO("Desync: %s's game agrees with ours again", player.name.c_str());
-            LOG_WARN("Desync: %s's game disagrees with ours on %u NPCs, %u items, %u doors (their log says what)",
-                player.name.c_str(), d.npcs, d.items, d.doors);
+            LOG_WARN("Desync: %s's game disagrees with ours on %u NPCs, %u items, %u doors, %u quests%s",
+                player.name.c_str(), d.npcs, d.items, d.doors, d.quests, d.weather ? " and the weather" : "");
             if (more && m_desyncNotices.size() < 8)
             {
-                uint32_t n = uint32_t(d.npcs) + d.items + d.doors;
                 m_desyncNotices.push_back("Co-op: " + player.name + "'s game disagrees with ours on " +
                     std::to_string(n) + (n == 1 ? " thing" : " things") + " (see the logs)");
             }
+            return;
+        }
+
+        if (type == MsgType::NpcPose)
+        {
+            NpcPose p;
+            if (!player.joined || !Decode(r, p) ||
+                !WithinLimit(player.npcPosesSince, player.npcPoses, kMaxNpcPosesPerSecond))
+                return;
+            p.hosts = false;
+            SendToJoined(Encode(p), p.last, peer);
+            HeardNpcPose(std::move(p));
             return;
         }
 
@@ -802,6 +898,14 @@ namespace coop
                 if (dx * dx + dy * dy + dz * dz > kMaxItemMoveReach * kMaxItemMoveReach ||
                     m_itemMoves.size() >= kMaxQueuedItemMoves)
                     continue;
+                uint32_t now = GetTickCount();
+                auto lead = m_itemLeads.find(move.ref);
+                if (lead != m_itemLeads.end() && lead->second.playerId != player.id &&
+                    now - lead->second.at < kItemLeadMs)
+                    continue;
+                if (m_itemLeads.size() > 256)
+                    m_itemLeads.clear();
+                m_itemLeads[move.ref] = {player.id, now};
                 auto same = std::find_if(m_itemMoves.begin(), m_itemMoves.end(),
                     [&](const ItemMoveFrom& f) { return f.move.ref == move.ref; });
                 if (same != m_itemMoves.end())
@@ -842,7 +946,7 @@ namespace coop
                 {
                     LOG_WARN("Too many pick-ups and drops from %s at once; their drop of %d of %08X given back",
                         player.name.c_str(), m.count, m.base);
-                    RefundItems(player.id, {m.base, m.count, m.health, m.mods});
+                    AnswerDrop(player.id, m.seq, 0);
                 }
             }
             return;
@@ -888,6 +992,17 @@ namespace coop
                 return;
             }
             m_itemChanges.push_back({player.id, m});
+            return;
+        }
+
+        if (type == MsgType::AreaStep)
+        {
+            AreaStep m;
+            if (!Decode(r, m))
+                return;
+            if (m_areaSteps.size() >= kMaxQueuedAreaSteps)
+                return LOG_WARN("Too many areas stepped into by %s at once; dropped one", player.name.c_str());
+            m_areaSteps.push_back({player.id, m});
             return;
         }
 
@@ -963,6 +1078,18 @@ namespace coop
             if (m_lockActions.size() >= kMaxQueuedLockActions)
                 return LOG_WARN("Too many lock actions from %s at once, dropped one", player.name.c_str());
             m_lockActions.push_back(m);
+            return;
+        }
+
+        if (type == MsgType::Pickpocket)
+        {
+            Pickpocket m;
+            if (!Decode(r, m))
+                return;
+            m.player = player.id;
+            if (m_pickpockets.size() >= kMaxQueuedPickpockets)
+                return LOG_WARN("Too many picked pockets from %s at once, dropped one", player.name.c_str());
+            m_pickpockets.push_back(m);
             return;
         }
 
@@ -1048,6 +1175,14 @@ namespace coop
                 LOG_INFO("%s loaded a save; bringing them to us", player.name.c_str());
                 SendTravel(player.id, kHostPlayerId, m_myPose);
             }
+            return;
+        }
+
+        if (type == MsgType::HeadingTo)
+        {
+            net::HeadingTo m;
+            if (Decode(r, m))
+                m_headings[player.id] = {m, GetTickCount()};
             return;
         }
 
@@ -1156,7 +1291,7 @@ namespace coop
                 return;
             if (!m_remotes.count(m.playerId) && m_remotes.size() >= kMaxFriends)
                 return LOG_WARN("The host announced more players than a game can have; ignoring %u", m.playerId);
-            m_remotes[m.playerId].name = m.name;
+            SawName(m.playerId, m_remotes[m.playerId].name = m.name);
             LOG_INFO("%s is in the game (player %u)", m.name.c_str(), m.playerId);
         }
         else if (type == MsgType::PlayerLeft)
@@ -1173,6 +1308,7 @@ namespace coop
             HeardAnim(it->first, "");
             HeardPartyPerks(it->first, 0);
             HeardModAnims(it->first, {});
+            m_partyItemsChanges += static_cast<uint32_t>(m_partyItems.erase(it->first));
             m_remotes.erase(it);
         }
         else if (type == MsgType::PlayerState)
@@ -1182,9 +1318,12 @@ namespace coop
                 return;
             auto it = m_remotes.find(m.playerId);
             if (it != m_remotes.end())
+            {
+                it->second.movedAt = GetTickCount();
                 it->second.motion.Add(m.timeMs, Pose{m.space, m.x, m.y, m.z, m.heading, m.flags, m.moves, m.pitch,
                     m.runSpeed},
-                    GetTickCount());
+                    it->second.movedAt);
+            }
         }
         else if (type == MsgType::NpcStates)
         {
@@ -1209,6 +1348,12 @@ namespace coop
             net::WaitVote m;
             if (Decode(r, m) && m.requester != m_myId && m_waitEvents.size() < kMaxQueuedItemChanges)
                 m_waitEvents.push_back(WaitEvent{WaitEvent::Kind::Asked, m.requester, m.hours, m.sleep, kNobody});
+        }
+        else if (type == MsgType::GateState)
+        {
+            net::GateState m;
+            if (Decode(r, m))
+                m_gateState = m;
         }
         else if (type == MsgType::WaitResult)
         {
@@ -1263,7 +1408,7 @@ namespace coop
         {
             net::Greet m;
             if (Decode(r, m) && m_greets.size() < 8)
-                m_greets.push_back(m.npc);
+                m_greets.push_back(m);
         }
         else if (type == MsgType::Teleport)
         {
@@ -1328,6 +1473,30 @@ namespace coop
                 return LOG_WARN("Too many object changes waiting; dropped some (the host sends them again)");
             m_objectStates.insert(m_objectStates.end(), m.begin(), m.end());
         }
+        else if (type == MsgType::ScriptVars)
+        {
+            net::ScriptVars m;
+            if (!Decode(r, m))
+                return;
+            if (m_scriptVars.size() + m.vars.size() > kMaxQueuedVars)
+                return LOG_WARN("Too many script variables waiting; dropped %zu", m.vars.size());
+            m_scriptVars.insert(m_scriptVars.end(), m.vars.begin(), m.vars.end());
+        }
+        else if (type == MsgType::LineAnswer)
+        {
+            net::LineAnswer m;
+            if (Decode(r, m) && m_lineAnswers.size() < kMaxQueuedItemChanges)
+                m_lineAnswers.push_back(m.seq);
+        }
+        else if (type == MsgType::PartyItems)
+        {
+            net::PartyItems m;
+            if (Decode(r, m) && m.player != m_myId && (m_partyItems.count(m.player) || m_partyItems.size() < 8))
+            {
+                m_partyItems[m.player] = std::move(m);
+                ++m_partyItemsChanges;
+            }
+        }
         else if (type == MsgType::QuestStates)
         {
             QuestStates m;
@@ -1345,13 +1514,28 @@ namespace coop
                 for (const ItemState& it : m.items)
                     m_friendItems.Heard(it, GetTickCount());
         }
+        else if (type == MsgType::NpcPose)
+        {
+            NpcPose p;
+            if (Decode(r, p))
+                HeardNpcPose(std::move(p));
+        }
+        else if (type == MsgType::ItemDropped)
+        {
+            ItemDropped m;
+            if (Decode(r, m))
+                m_friendItems.Dropped(m.seq, m.ref, GetTickCount());
+        }
         else if (type == MsgType::NpcSpots)
         {
             NpcSpots m;
-            if (Decode(r, m) && m_spotAnswers.size() < kMaxQueuedItemChanges)
+            if (Decode(r, m))
+            {
+                m_myPlaceRun = m.friendsPlaceRun;
                 for (const NpcSpot& s : m.spots)
                     if (m_spotAnswers.size() < kMaxQueuedItemChanges)
                         m_spotAnswers.push_back(s);
+            }
         }
         else if (type == MsgType::ContainerContents)
         {
@@ -1479,7 +1663,7 @@ namespace coop
                 LOG_INFO("Looks: %s's character, %s (%s)", NameOf(m.player).c_str(), m.name.c_str(),
                     m.female ? "female" : "male");
                 if (!m.name.empty() && m_remotes.count(m.player))
-                    m_remotes[m.player].name = m.name;
+                    SawName(m.player, m_remotes[m.player].name = m.name);
             }
         }
         else if (type == MsgType::ChatLine)
@@ -1491,6 +1675,32 @@ namespace coop
                 if (!line.empty())
                     m_chat.push_back({m.player, NameOf(m.player), line, m.style});
             }
+        }
+        else if (type == MsgType::Mark)
+        {
+            net::Mark m;
+            if (Decode(r, m) && m.kind != net::MarkKind::Press && m_markMessages.size() < 32)
+                m_markMessages.push_back(std::move(m));
+        }
+        else if (type == MsgType::HostScreen)
+        {
+            net::HostScreen m;
+            if (Decode(r, m))
+            {
+                m_hostScreen = std::move(m);
+                m_hostScreenAt = GetTickCount() | 1;
+            }
+        }
+        else if (type == MsgType::ClockAnswer)
+        {
+            net::ClockAnswer m;
+            if (!Decode(r, m))
+                return;
+            bool known = m_clock.Known();
+            int64_t before = m_clock.OffsetMs();
+            if (m_clock.Add(m.sent, m.host, WallMs()) && (!known || std::llabs(m_clock.OffsetMs() - before) > 20))
+                LOG_INFO("Clock: the host's is %+.3f s from ours (measured over a %u ms round trip)",
+                    m_clock.OffsetMs() / 1000.0, m_clock.TripMs());
         }
         else if (type == MsgType::Ping)
         {
@@ -1667,26 +1877,41 @@ namespace coop
         if (!InGame() || !IsDue(now, m_nextDesyncSweep))
             return;
         m_nextDesyncSweep = now + 1000;
+        std::vector<std::string> started;
         for (const DesyncEvent& e : m_desyncs.Sweep(now))
         {
+            if (!PlayersNotice(e.what.kind))
+            {
+                LOG_INFO("Desync%s: %s %08X%s: %s (%u s)", e.started ? "" : " over", DesyncKindName(e.what.kind), e.what.ref,
+                    e.what.about.c_str(), e.what.detail.c_str(), e.lastedMs / 1000);
+                continue;
+            }
             if (e.started)
             {
-                LOG_WARN("Desync: %s %08X: %s (for %u s now)", DesyncKindName(e.what.kind), e.what.ref,
-                    e.what.detail.c_str(), e.lastedMs / 1000);
+                m_desyncStarted = true;
+                LOG_WARN("Desync: %s %08X%s: %s (for %u s now)", DesyncKindName(e.what.kind), e.what.ref,
+                    e.what.about.c_str(), e.what.detail.c_str(), e.lastedMs / 1000);
+                char id[16];
+                snprintf(id, sizeof(id), " %08X", e.what.ref);
+                if (started.size() < net::kMaxDesyncLines)
+                    started.push_back((DesyncKindName(e.what.kind) + std::string(id) + e.what.about + ": " +
+                        e.what.detail).substr(0, net::kMaxDesyncLineLength));
                 if (m_desyncNotices.size() < 8)
                     m_desyncNotices.push_back(std::string("Co-op: out of step with the host: ") +
-                        (e.what.kind == DesyncKind::Door ? "a " : "an ") + DesyncKindName(e.what.kind) + " " + e.what.detail + " (see NVCoop.log)");
+                        (e.what.kind == DesyncKind::Door || e.what.kind == DesyncKind::Quest ? "a " :
+                            e.what.kind == DesyncKind::Weather ? "the " : "an ") + DesyncKindName(e.what.kind) + " " + e.what.detail + " (see NVCoop.log)");
             }
             else
                 LOG_INFO("Desync over: %s %08X: %s (lasted %u s)", DesyncKindName(e.what.kind), e.what.ref,
                     e.what.detail.c_str(), e.lastedMs / 1000);
         }
         DesyncCounts now_ = m_desyncs.Lasting();
-        if (now_ != m_desyncsSent)
+        if (now_ != m_desyncsSent || !started.empty())
         {
             m_desyncsSent = now_;
             auto cap = [](uint16_t n) { return n < net::kMaxDesyncCount ? n : net::kMaxDesyncCount; };
-            m_net->Send(1, Encode(net::DesyncReport{cap(now_.npcs), cap(now_.items), cap(now_.doors)}), true);
+            m_net->Send(1, Encode(net::DesyncReport{cap(now_.npcs), cap(now_.items), cap(now_.doors), cap(now_.quests), cap(now_.weather),
+                std::move(started)}), true);
         }
     }
 
@@ -1714,6 +1939,14 @@ namespace coop
             return false;
         leader = it->second;
         return true;
+    }
+
+    uint8_t Coop::LedBy(uint32_t companion) const
+    {
+        for (const net::CompanionState& c : m_myCompanions)
+            if (c.ref == companion && c.leader != net::kCompanionWaiting)
+                return c.leader;
+        return kHostPlayerId;
     }
 
     void Coop::OrderCompanion(uint32_t hostRef, net::CompanionOrderKind order)
@@ -1766,6 +1999,31 @@ namespace coop
         ping.player = m_myId;
         Bytes data = Encode(ping);
         SendToOthers(data);
+    }
+
+    void Coop::SendMark(const net::Mark& mark)
+    {
+        if (InGame())
+            SendToOthers(Encode(mark));
+    }
+
+    void Coop::SendScreen(const net::HostScreen& screen)
+    {
+        if (m_role == Role::Host && InGame())
+            SendToJoined(Encode(screen), true);
+    }
+
+    const net::HostScreen* Coop::HostScreenNow(uint32_t now) const
+    {
+        return m_role == Role::Friend && m_hostScreenAt && now - m_hostScreenAt < 15000 ? &m_hostScreen : nullptr;
+    }
+
+    void Coop::AskClock(uint32_t now)
+    {
+        if (m_role != Role::Friend || !InGame() || !IsDue(now, m_nextClockAsk))
+            return;
+        m_nextClockAsk = now + (++m_clockAsks < kClockFirstAsks ? kClockFirstAsksMs : kClockAskEveryMs);
+        m_net->Send(1, Encode(net::ClockAsk{WallMs()}), true);
     }
 
     void Coop::SendVoice(const net::Bytes& data)
@@ -1826,7 +2084,9 @@ namespace coop
 
     void Coop::SendMyHealth(uint32_t now)
     {
-        if (!m_healthToSend || !InGame() || now - m_lastHealthSent < kHealthIntervalMs)
+        // said again every few seconds even when unchanged: whatever the others had wrong about us is soon right
+        bool again = m_myMaxHealth > 0 && now - m_lastHealthSent >= kHealthAgainMs;
+        if ((!m_healthToSend && !again) || !InGame() || now - m_lastHealthSent < kHealthIntervalMs)
             return;
         m_healthToSend = false;
         m_lastHealthSent = now;
@@ -1903,6 +2163,16 @@ namespace coop
         m_gameOver = false;
         out = m_gameOverInfo;
         return true;
+    }
+
+    void Coop::SawName(uint8_t playerId, const std::string& name)
+    {
+        auto same = std::find_if(m_namesSeen.begin(), m_namesSeen.end(), [&](const auto& n) { return n.second == name; });
+        if (same != m_namesSeen.end())
+            m_namesSeen.erase(same);
+        else if (m_namesSeen.size() >= 64)
+            m_namesSeen.erase(m_namesSeen.begin());
+        m_namesSeen.emplace_back(playerId, name);
     }
 
     std::string Coop::NameOf(uint8_t playerId) const
@@ -2280,7 +2550,7 @@ namespace coop
             if (other.joined && otherPeer != peer)
                 m_net->Send(peer, Encode(PlayerJoined{other.id, other.name}));
         SendToJoined(Encode(PlayerJoined{player.id, player.name}), true, peer);
-        m_remotes[player.id].name = player.name;
+        SawName(player.id, m_remotes[player.id].name = player.name);
         if (m_hasMyLooks)
         {
             net::PlayerLooks mine = m_myLooks;
@@ -2295,6 +2565,10 @@ namespace coop
             m_net->Send(peer, Encode(net::PartyPerks{kHostPlayerId, m_myPartyPerks}));
         for (const auto& [id, perks] : m_partyPerks)
             m_net->Send(peer, Encode(net::PartyPerks{id, perks}));
+        m_myPartyItems.player = kHostPlayerId;
+        m_net->Send(peer, Encode(m_myPartyItems));
+        for (const auto& [id, items] : m_partyItems)
+            m_net->Send(peer, Encode(items));
         if (!m_myModAnims.empty())
             m_net->Send(peer, Encode(PlayerModAnims{kHostPlayerId, m_myModAnims}));
         for (const auto& [id, paths] : m_modAnims)
@@ -2304,6 +2578,7 @@ namespace coop
         m_lastPoseSent = 0;
         m_sentNpcs.clear();
         SendTalk(peer);
+        m_net->Send(peer, Encode(m_gateState));
         for (auto& [_, g] : m_npcGear)
             g.changed = true;
         m_net->Send(peer, Encode(PlayerGear{kHostPlayerId, m_myGear}));
@@ -2491,6 +2766,7 @@ namespace coop
             HeardAnim(id, "");
             HeardPartyPerks(id, 0);
             HeardModAnims(id, {});
+            m_partyItemsChanges += static_cast<uint32_t>(m_partyItems.erase(id));
             m_views.erase(id);
             m_hostBodies.Left(id);
             if (m_talk.Busy() && m_talk.Talker() == id)
@@ -2506,6 +2782,7 @@ namespace coop
             }
             else
                 m_wait.Left(id);
+            m_gate.Left(id);
             m_loads.Left(id);
         }
     }
@@ -2579,6 +2856,8 @@ namespace coop
             SendArrived();
         m_expecting = false;
         bool solo = m_soloTo && m_myPose.space == m_soloTo && now - m_soloAt < kSoloTripMs;
+        if (solo && m_gateTrip && now - m_gateTrip < kGateTripMs)   // all agreed to go
+            solo = false;
         m_soloTo = 0;
         if (solo)
         {
@@ -3017,6 +3296,27 @@ namespace coop
         }
     }
 
+    void Coop::HeardNpcPose(NpcPose&& pose)
+    {
+        auto same = std::find_if(m_npcPoses.begin(), m_npcPoses.end(),
+            [&](const NpcPose& p) { return p.ref == pose.ref; });
+        if (same != m_npcPoses.end())
+            *same = std::move(pose);
+        else if (m_npcPoses.size() < kMaxQueuedNpcPoses)
+            m_npcPoses.push_back(std::move(pose));
+    }
+
+    void Coop::SendNpcPose(NpcPose pose)
+    {
+        if (!InGame())
+            return;
+        pose.hosts = m_role == Role::Host;
+        if (m_role == Role::Host)
+            SendToJoined(Encode(pose), pose.last);
+        else
+            m_net->Send(1, Encode(pose), pose.last);
+    }
+
     void Coop::ContainerChangeDone(uint8_t playerId, uint32_t ref, uint32_t seq, const ItemCount& refund)
     {
         auto peer = std::find_if(m_players.begin(), m_players.end(),
@@ -3156,14 +3456,14 @@ namespace coop
             m_net->Send(1, Encode(m), true);
     }
 
-    void Coop::AnswerNpcSpots(uint8_t playerId, const std::vector<NpcSpot>& spots)
+    void Coop::AnswerNpcSpots(uint8_t playerId, const std::vector<NpcSpot>& spots, bool friendsPlaceRun)
     {
         if (m_role != Role::Host || spots.empty())
             return;
         auto peer = std::find_if(m_players.begin(), m_players.end(),
             [&](const auto& p) { return p.second.id == playerId && p.second.joined; });
         if (peer != m_players.end())
-            m_net->Send(peer->first, Encode(NpcSpots{spots}), true);
+            m_net->Send(peer->first, Encode(NpcSpots{spots, friendsPlaceRun}), true);
     }
 
     void Coop::RefundItems(uint8_t playerId, const ItemCount& refund)
@@ -3176,6 +3476,14 @@ namespace coop
             m_net->Send(peer->first, EncodeItemRefund(refund), true);
     }
 
+    void Coop::AnswerDrop(uint8_t playerId, uint32_t seq, uint32_t ourRef)
+    {
+        auto peer = std::find_if(m_players.begin(), m_players.end(),
+            [&](const auto& p) { return p.second.id == playerId && p.second.joined; });
+        if (peer != m_players.end())
+            m_net->Send(peer->first, Encode(ItemDropped{seq, ourRef}), true);
+    }
+
     ItemActions Coop::LookAtItems(const std::vector<LocalItem>& local, bool sameArea, uint32_t myPlace)
     {
         if (m_role != Role::Friend || !InGame())
@@ -3184,6 +3492,8 @@ namespace coop
         ItemActions actions = m_friendItems.Look(local, sameArea, GetTickCount());
         for (const Disagreement& d : actions.differ)
             m_desyncs.Saw(d, GetTickCount());
+        for (const ItemCount& back : actions.refunds)
+            m_refunds.push_back(back);
         uint32_t now = GetTickCount();
         for (const ItemMove& m : actions.moved)
         {
@@ -3277,10 +3587,22 @@ namespace coop
             SendToJoined(Encode(use), true, use.player ? PeerOfPlayer(use.player) : 0);
     }
 
+    void Coop::SendAreaStep(const AreaStep& step)
+    {
+        if (m_role == Role::Friend && m_friendState == FriendState::Joined)
+            m_net->Send(1, Encode(step), true);
+    }
+
     void Coop::SendLockAction(const LockAction& action)
     {
         if (m_role == Role::Friend && m_friendState == FriendState::Joined)
             m_net->Send(1, Encode(action), true);
+    }
+
+    void Coop::SendPickpocket(const Pickpocket& m)
+    {
+        if (m_role == Role::Friend && m_friendState == FriendState::Joined)
+            m_net->Send(1, Encode(m), true);
     }
 
     void Coop::SendQuestCommand(const QuestCommand& command)
@@ -3436,7 +3758,7 @@ namespace coop
             LOG_WARN("Saves: \"%s\" can't be linked (only letters, digits, spaces and - _ . , ( ) ' are)", file.c_str());
             return;
         }
-        SendToJoined(Encode(SaveOrder{load, name}), true);
+        SendToJoined(Encode(SaveOrder{load, name, load && m_saveAge ? m_saveAge(name) : kNoSaveAge}), true);
         if (load)
             ExpectLoads(kHostPlayerId, GetTickCount());
     }
@@ -3467,6 +3789,34 @@ namespace coop
         m_frozenFor = waitingFor;
         LOG_INFO("Loading: %s", frozen ? ("waiting for " + NameOf(waitingFor)).c_str() : "everyone is here");
         SendToJoined(Encode(Freeze{frozen, waitingFor}), true);
+    }
+
+    void Coop::NoteDoorTrip(const net::HeadingTo& to, uint32_t now, bool tell)
+    {
+        if (!m_splitZones)
+            return;
+        m_soloTo = to.space;
+        m_soloAt = now;
+        if (tell && m_role == Role::Friend && InGame() && to.space)
+            m_net->Send(1, Encode(to), true);
+    }
+
+    bool Coop::HeadingOf(uint8_t id, uint32_t now, net::HeadingTo& to)
+    {
+        constexpr uint32_t kHeadingMs = 30000;   // a door not gone through after all, or a very long loading screen
+        auto it = m_headings.find(id);
+        if (it == m_headings.end())
+            return false;
+        auto who = m_remotes.find(id);
+        Pose p;
+        if (now - it->second.at >= kHeadingMs || who == m_remotes.end() ||
+            (who->second.motion.Sample(now, p) && p.space == it->second.to.space))
+        {
+            m_headings.erase(it);
+            return false;
+        }
+        to = it->second.to;
+        return true;
     }
 
     void Coop::SendArrived()
@@ -3595,6 +3945,85 @@ namespace coop
         }
     }
 
+    void Coop::SayAtGate(const net::GateSay& m)
+    {
+        if (!InGame())
+            return;
+        if (m_role == Role::Host)
+            HeardAtGate(m_myId, m, GetTickCount());
+        else
+            m_net->Send(1, Encode(m), true);
+    }
+
+    void Coop::HeardAtGate(uint8_t player, const net::GateSay& m, uint32_t now)
+    {
+        switch (m.word)
+        {
+        case net::GateWord::Ask:
+        {
+            std::vector<uint8_t> players{m_myId};
+            for (auto& [peer, p] : m_players)
+                if (p.joined)
+                    players.push_back(p.id);
+            if (!m_gateState.on || players.size() < 2 || !m_gate.Start(m.gate, player, players, now))
+                return;
+            m_gateSpot = m.spot;
+            ++m_gateRun;
+            LOG_INFO("Gate: %s wants to start %s", NameOf(player).c_str(), kGates[m.gate].what);
+            break;
+        }
+        case net::GateWord::CallOff:
+            m_gate.CallOff(player);
+            break;
+        case net::GateWord::Yes:
+        case net::GateWord::No:
+            LOG_INFO("Gate: %s says %s", NameOf(player).c_str(), m.word == net::GateWord::Yes ? "yes" : "no");
+            m_gate.Answer(player, m.word == net::GateWord::Yes);
+            break;
+        case net::GateWord::Status:
+            m_gate.Status(player, m.ready, m.where, now);
+            break;
+        }
+    }
+
+    void Coop::CheckGate(uint32_t now)
+    {
+        bool open = m_gate.IsOpen();
+        m_gate.Check(now);
+        net::GateState s;
+        s.on = m_gatesOn;
+        s.run = m_gateRun;
+        s.phase = m_gate.Now();
+        s.why = m_gate.Reason();
+        s.gate = m_gate.Gate();
+        s.by = m_gate.By();
+        s.who = m_gate.Who();
+        s.spot = m_gateSpot;
+        if (s == m_gateState)
+            return;
+        bool bring = s.phase == net::GatePhase::Bringing && m_gateState.phase != s.phase;
+        if (s.phase == net::GatePhase::Started && m_gateState.phase != s.phase)
+            m_gateTrip = now ? now : 1;
+        m_gateState = s;
+        SendToJoined(Encode(s), true);
+        if (open || m_gate.IsOpen())
+            LOG_INFO("Gate: phase %d, reason %d, by %d, who %d", static_cast<int>(s.phase), static_cast<int>(s.why), s.by, s.who);
+        if (!bring)
+            return;
+        Pose to;
+        to.space = s.spot.space;
+        to.x = s.spot.x;
+        to.y = s.spot.y;
+        to.z = s.spot.z;
+        to.heading = s.spot.heading;
+        // those far off follow as after any trip of the group, companions too; those near step over themselves
+        for (auto& [peer, p] : m_players)
+            if (p.joined && p.id != s.by)
+                SendTravel(p.id, s.by, to);
+        if (s.by != m_myId)
+            PullMe(s.by, to);
+    }
+
     void Coop::SendWaitResult(const WaitResult& m)
     {
         SendToJoined(Encode(m), true);
@@ -3618,18 +4047,65 @@ namespace coop
             m_net->Send(1, Encode(net::Greet{npc}), true);
     }
 
-    void Coop::SendGreet(uint8_t playerId, uint32_t npc)
+    void Coop::SendGreet(uint8_t playerId, uint32_t npc, uint32_t topic)
     {
         if (m_role != Role::Host || !IsSharedRef(npc) || IsMadeWhilePlaying(npc))
             return;
         if (PeerId peer = PeerOfPlayer(playerId))
-            m_net->Send(peer, Encode(net::Greet{npc}), true);
+            m_net->Send(peer, Encode(net::Greet{npc, topic}), true);
     }
 
     void Coop::SendDialogueLine(const DialogueLine& line)
     {
         if (m_role == Role::Friend && InGame())
             m_net->Send(1, Encode(line), true);
+    }
+
+    void Coop::AnswerLine(uint8_t playerId, uint16_t seq)
+    {
+        if (m_role != Role::Host || !seq)
+            return;
+        if (PeerId peer = PeerOfPlayer(playerId))
+            m_net->Send(peer, Encode(net::LineAnswer{seq}), true);
+    }
+
+    void Coop::SendScriptVars(const std::vector<net::ScriptVar>& vars, uint8_t onlyTo)
+    {
+        if (m_role != Role::Host)
+            return;
+        PeerId peer = onlyTo == kHostPlayerId ? 0 : PeerOfPlayer(onlyTo);
+        if (onlyTo != kHostPlayerId && !peer)
+            return;
+        for (size_t i = 0; i < vars.size(); i += net::kMaxVarsPerMessage)
+        {
+            net::ScriptVars part;
+            part.vars.assign(vars.begin() + i, vars.begin() + (std::min)(i + net::kMaxVarsPerMessage, vars.size()));
+            if (peer)
+                m_net->Send(peer, Encode(part), true);
+            else
+                SendToJoined(Encode(part), true);
+        }
+    }
+
+    void Coop::AskScriptVars()
+    {
+        if (m_role == Role::Friend && InGame())
+            m_net->Send(1, Encode(net::ScriptVars{}), true);
+    }
+
+    void Coop::SendQuestProgress(const net::QuestProgress& p)
+    {
+        if (m_role == Role::Friend && InGame())
+            m_net->Send(1, Encode(p), true);
+    }
+
+    void Coop::SetMyItems(net::PartyItems mine)
+    {
+        mine.player = m_myPartyItems.player;
+        if (mine == m_myPartyItems)
+            return;
+        m_myPartyItems = std::move(mine);
+        m_myPartyItemsSent = false;
     }
 
     void Coop::ShareSubtitle(Subtitle m)

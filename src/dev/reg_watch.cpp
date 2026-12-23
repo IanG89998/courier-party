@@ -1,17 +1,13 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "dev/reg_watch.h"
+#include "game/hook_code.h"
 
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
-
-namespace game
-{
-    uintptr_t HookCall(uintptr_t site, const void* to);
-}
 
 namespace dev
 {

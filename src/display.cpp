@@ -62,33 +62,39 @@ namespace display
             return g_writeString(section, key, value, file);
         }
 
-        void* PatchImport(const char* dll, const char* function, void* replacement)
-        {
-            auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleA(nullptr));
-            auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-            auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-            auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-            void* target = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA(dll), function));
-            if (!dir.VirtualAddress || !target)
-                return nullptr;
-            for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp)
-            {
-                if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0)
-                    continue;
-                for (auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk); thunk->u1.Function; ++thunk)
-                {
-                    if (reinterpret_cast<void*>(thunk->u1.Function) != target)
-                        continue;
-                    DWORD old;
-                    VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
-                    thunk->u1.Function = reinterpret_cast<uintptr_t>(replacement);
-                    VirtualProtect(&thunk->u1.Function, sizeof(void*), old, &old);
-                    return target;
-                }
-            }
-            return nullptr;
-        }
+    }
 
+    void* PatchImport(const char* dll, const char* function, void* replacement, void** original)
+    {
+        auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleA(nullptr));
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        void* target = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA(dll), function));
+        if (!dir.VirtualAddress || !target)
+            return nullptr;
+        for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp)
+        {
+            if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0)
+                continue;
+            for (auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk); thunk->u1.Function; ++thunk)
+            {
+                if (reinterpret_cast<void*>(thunk->u1.Function) != target)
+                    continue;
+                DWORD old;
+                VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+                if (original)
+                    *original = target;   // first: another thread can call the replacement at once
+                thunk->u1.Function = reinterpret_cast<uintptr_t>(replacement);
+                VirtualProtect(&thunk->u1.Function, sizeof(void*), old, &old);
+                return target;
+            }
+        }
+        return nullptr;
+    }
+
+    namespace
+    {
         BOOL CALLBACK FindWindowOfOurs(HWND window, LPARAM found)
         {
             DWORD process = 0;
@@ -102,12 +108,12 @@ namespace display
 
     void Install()
     {
-        g_getString = reinterpret_cast<decltype(g_getString)>(
-            PatchImport("KERNEL32.dll", "GetPrivateProfileStringA", reinterpret_cast<void*>(GetString)));
-        g_getInt = reinterpret_cast<decltype(g_getInt)>(
-            PatchImport("KERNEL32.dll", "GetPrivateProfileIntA", reinterpret_cast<void*>(GetInt)));
-        g_writeString = reinterpret_cast<decltype(g_writeString)>(
-            PatchImport("KERNEL32.dll", "WritePrivateProfileStringA", reinterpret_cast<void*>(WriteString)));
+        PatchImport("KERNEL32.dll", "GetPrivateProfileStringA", reinterpret_cast<void*>(GetString),
+            reinterpret_cast<void**>(&g_getString));
+        PatchImport("KERNEL32.dll", "GetPrivateProfileIntA", reinterpret_cast<void*>(GetInt),
+            reinterpret_cast<void**>(&g_getInt));
+        PatchImport("KERNEL32.dll", "WritePrivateProfileStringA", reinterpret_cast<void*>(WriteString),
+            reinterpret_cast<void**>(&g_writeString));
         if (!g_getString || !g_getInt || !g_writeString)
         {
             if (g_getString)

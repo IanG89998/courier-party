@@ -3,12 +3,22 @@
 #include "game/quests.h"
 
 #include "coop/clock.h"
+#include "coop/desync.h"
+#include "coop/implants.h"
 #include "coop/quests.h"
+#include "coop/searches.h"
 #include "game/addresses.h"
 #include "game/game.h"
+#include "game/npcs.h"
+#include "game/internal.h"
+#include "game/friend_progress.h"
+#include "game/script_vars.h"
 #include "log.h"
 
 #include <windows.h>
+
+#include <algorithm>
+#include <cstring>
 
 namespace game
 {
@@ -44,10 +54,83 @@ namespace game
         if (size_t putBack = PutBackQuestScripts())
             LOG_INFO("Quests: put back %zu quest scripts", putBack);
         m_detachedAll = false;
+        m_notedOwn = false;
+        NoteFriendProgress(nullptr);
+        m_notingProgress = false;
         m_prints.clear();
         m_loadOrder.clear();
         m_joins = 0;
         m_switched.clear();
+        m_vars.clear();
+        m_varsKnown = false;
+        m_varRefs.clear();
+        m_askVars = true;
+        ForgetHosts();
+        m_ownVars.clear();
+    }
+
+    // Every condition of a dialogue line is checked in the talking player's game, many of them against a quest
+    // script's variables, which only the host's game sets. Sent when they change, and all of them to a friend whose
+    // game has just come in or loaded a save. Not again and again: a friend's own object scripts set some too, and
+    // an old value sent again would undo that.
+    void Quests::SendVars(coop::Coop& coop)
+    {
+        std::vector<net::ScriptVar> now, changed;
+        ReadQuestScriptVars([](uint32_t id, const void* c) {
+            auto* q = static_cast<const Quests*>(c);
+            return coop::SharesVariablesOf(id, q->m_loadOrder, *q->m_questMods); }, this, now);
+        for (const net::ScriptVar& v : now)
+        {
+            if (coop::IsOwnImplantVar(v.form, v.var))
+                continue;
+            if (coop::IsSearchVar(v.form, v.var))
+                continue;   // each player's own: UpdateSearches
+            auto [it, isNew] = m_vars.try_emplace({v.form, v.var}, v.bits);
+            if (!isNew && it->second == v.bits && m_varsKnown)
+                continue;
+            it->second = v.bits;
+            changed.push_back(v);
+        }
+        m_varsKnown = true;
+        if (!changed.empty() && !coop.Remotes().empty())
+        {
+            coop.SendScriptVars(changed);
+            m_varsSent += static_cast<uint32_t>(changed.size());
+        }
+    }
+
+    void Quests::AnswerVarAsks(coop::Coop& coop)
+    {
+        for (uint8_t player : coop.TakeScriptVarAsks())
+        {
+            std::vector<net::ScriptVar> all;
+            for (const auto& [at, bits] : m_vars)
+                all.push_back({at.first, at.second, bits});
+            size_t quests = all.size();
+            for (uint32_t ref : m_varRefs)
+                ReadScriptVars(LookupRef(ref), all);
+            all.erase(std::remove_if(all.begin(), all.end(), [](const net::ScriptVar& v) {
+                return coop::IsSearchVar(v.form, v.var); }), all.end());
+            SearchVarsAsked(player);
+            coop.SendScriptVars(all, player);
+            LOG_INFO("Quests: sent %s all script variables (%zu of quests, %zu of characters and objects)",
+                coop.NameOf(player).c_str(), quests, all.size() - quests);
+        }
+    }
+
+    void Quests::ShareVars(coop::Coop& coop, std::vector<net::ScriptVar> changed)
+    {
+        changed.erase(std::remove_if(changed.begin(), changed.end(), [](const net::ScriptVar& v) {
+            return coop::IsSearchVar(v.form, v.var); }), changed.end());
+        if (changed.empty())
+            return;
+        for (const net::ScriptVar& v : changed)
+        {
+            m_varRefs.insert(v.form);
+            LOG_DEBUG("Quests: a line set %08X's variable %u; sent to friends", v.form, v.var);
+        }
+        coop.SendScriptVars(changed);
+        m_varsSent += static_cast<uint32_t>(changed.size());
     }
 
     void Quests::Enables(coop::Coop& coop, uint32_t now, bool host)
@@ -84,6 +167,9 @@ namespace game
             TESObjectREFR* ref = ours(e.ref) ? LookupRef(e.ref) : nullptr;
             if (!ref || IsEnabled(ref) == e.enabled)
                 continue;
+            // off because a copy of the host's stands for it: on, there would be two for a moment, every resend
+            if (e.enabled && m_npcs && m_npcs->SwitchedOffForCopy(e.ref))
+                continue;
             SetEnabled(ref, e.enabled);
             ++m_enablesSet;
             LOG_DEBUG("Quests: %08X switched %s (as on the host)", e.ref, e.enabled ? "on" : "off");
@@ -101,11 +187,26 @@ namespace game
         }
         bool host = coop.GetRole() == coop::Role::Host;
         m_questMods = &coop.QuestMods();
+        if (!m_notedOwn)
+        {
+            m_notedOwn = true;
+            if (m_loadOrder.empty())
+                m_loadOrder = LoadOrder();
+            NoteOwnQuests([](uint32_t id, const void* c) {
+                return coop::IsPerPlayerQuest(id, static_cast<const Quests*>(c)->m_loadOrder); }, this);
+        }
+        Progress(coop, now, host);
         if (host)
             Host(coop, now);
         else
             Friend(coop, now);
         Enables(coop, now, host);
+        // often: the talking player's next options are checked against these, right after a line that adds one
+        if (coop::IsDue(now, m_nextImplantLook))
+        {
+            m_nextImplantLook = now + 250;
+            SetOwnImplants();
+        }
 
         if (coop::IsDue(now, m_nextLog))
         {
@@ -113,9 +214,60 @@ namespace game
                 LOG_INFO("Quests: %u looks, %.3f ms on average; %u quest updates sent, %u set here; %u things "
                     "switched on or off sent, %u set here", m_looks, m_looks ? m_lookMs / m_looks : 0.0, m_sent, m_set,
                     m_enablesSent, m_enablesSet);
+            if (m_nextLog && (m_varsSent || m_varsSet))
+                LOG_INFO("Quests: %u script variables sent, %u set here", m_varsSent, m_varsSet);
+            m_varsSent = m_varsSet = 0;
             m_nextLog = now + 60000;
             m_lookMs = 0;
             m_looks = m_sent = m_set = m_enablesSent = m_enablesSet = 0;
+        }
+    }
+
+    // What a friend does to the world's objects counts for the host's quests as if the host's player had done it
+    void Quests::Progress(coop::Coop& coop, uint32_t now, bool host)
+    {
+        auto takes = [this](uint32_t quest) {
+            return coop::TakesFriendProgress(quest, m_loadOrder, *m_questMods);
+        };
+        if (!host)
+        {
+            if (!m_notingProgress && m_detachedAll)
+            {
+                m_notingProgress = true;
+                NoteFriendProgress(takes);
+            }
+            for (const net::QuestProgress& p : TakeFriendProgress())
+            {
+                if (!p.ref && !coop::IsDue(now, m_quietUntil))
+                    continue;   // our things put back after joining, not found
+                if (coop::RunsForFriend(p.script, m_loadOrder))
+                    continue;   // the host's game runs that area itself (UpdateAreas)
+                if (coop::WaitsForHost(p.script, m_loadOrder))
+                {
+                    LOG_INFO("Quests: script %08X on %08X ran here; it counts once the host has been there", p.script,
+                        p.ref);
+                    continue;
+                }
+                coop.SendQuestProgress(p);
+                LOG_INFO("Quests: script %08X on %08X set %zu quest variables here; told the host", p.script, p.ref,
+                    p.vars.size());
+            }
+            return;
+        }
+        for (const auto& [player, p] : coop.TakeQuestProgress())
+        {
+            std::vector<net::ScriptVar> values;
+            ProgressResult result = coop::WaitsForHost(p.script, m_loadOrder) ||
+                coop::RunsForFriend(p.script, m_loadOrder) ? ProgressResult::Refused :
+                ApplyFriendProgress(p, takes, values);
+            LOG_INFO("Quests: %s did what script %08X on %08X looks for (%zu quest variables): %s",
+                coop.NameOf(player).c_str(), p.script, p.ref, p.vars.size(), result == ProgressResult::Done ? "counted" :
+                result == ProgressResult::Already ? "already counted here" : "REFUSED");
+            for (const net::ScriptVar& v : values)
+                LOG_DEBUG("Quests:   %08X's variable %u", v.form, v.var);
+            if (!values.empty())
+                coop.SendScriptVars(values, player);
+            g_lookNow = g_lookNow || result == ProgressResult::Done;
         }
     }
 
@@ -155,6 +307,8 @@ namespace game
             coop.SendQuestStates(send);
             m_sent += static_cast<uint32_t>(send.size());
         }
+        SendVars(coop);
+        AnswerVarAsks(coop);
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&freq);
         m_lookMs += 1000.0 * (end.QuadPart - start.QuadPart) / freq.QuadPart;
@@ -174,6 +328,29 @@ namespace game
             LOG_INFO("Quests: detached %zu quest scripts (the host's game runs the story)", detached);
         }
 
+        if (m_askVars)
+        {
+            m_askVars = false;
+            coop.TakeScriptVars();   // from before the save we have loaded since
+            coop.AskScriptVars();
+        }
+        for (const net::ScriptVar& v : coop.TakeScriptVars())
+        {
+            TESForm* form = LookupForm(v.form);
+            bool quest = form && (form->typeID == kFormType_TESQuest || form->typeID == kFormType_TESGlobal);
+            if (quest && (coop::IsOwnImplantVar(v.form, v.var) ||
+                !coop::SharesVariablesOf(v.form, m_loadOrder, coop.QuestMods())))
+                continue;
+            if (!quest)
+                form = m_npcs && m_npcs->OurRefOf(v.form) ? m_npcs->OurRefOf(v.form) :
+                    net::IsMadeWhilePlaying(v.form) ? nullptr : LookupRef(v.form);
+            if (form && (!quest || v.form != m_labKeep) && WriteScriptVar(form, v.var, v.bits))
+                ++m_varsSet;
+            OwnSearchTold(v.form, v.var, v.bits);
+            if (quest && !coop::IsSearchVar(v.form, v.var))   // each player's own: not compared
+                m_hostVars[{v.form, v.var}] = v.bits;
+        }
+
         bool quiet = !coop::IsDue(now, m_quietUntil);
         for (const net::QuestState& host : coop.TakeQuestStates())
         {
@@ -181,7 +358,8 @@ namespace game
             if (!coop::HostRunsQuestsOf(host.quest, m_loadOrder, coop.QuestMods()) || !ReadQuest(host.quest, mine))
                 continue;
             net::QuestState before = ToState(mine);
-            if (before == host)
+            m_hostQuests[host.quest] = host;
+            if (before == host || host.quest == m_labKeep)
                 continue;
             int commands = 0;
             for (const net::QuestObjective& o : host.objectives)
@@ -231,5 +409,79 @@ namespace game
                     Notify(("Quest failed: " + name).c_str());
             }
         }
+        if (!quiet)
+            CheckDesyncs(coop, now);
+    }
+
+    // Our quests and their scripts' variables against what the host's game last said of them. A variable our game
+    // moves by itself between two looks is a timer or a counter: not compared.
+    void Quests::CheckDesyncs(coop::Coop& coop, uint32_t now)
+    {
+        constexpr uint32_t kEveryMs = 5000;
+        if (!coop::IsDue(now, m_nextCheck))
+            return;
+        m_nextCheck = now + kEveryMs;
+        LARGE_INTEGER start, end, freq;
+        QueryPerformanceCounter(&start);
+        char text[200];
+        for (const auto& [id, host] : m_hostQuests)
+        {
+            QuestInfo mine;
+            if (coop::IsOwnValue(id, "", m_loadOrder) || !ReadQuest(id, mine))
+                continue;
+            net::QuestState ours = ToState(mine);
+            if (ours == host)
+                continue;
+            size_t objectives = 0;
+            for (const net::QuestObjective& o : host.objectives)
+                if (std::none_of(ours.objectives.begin(), ours.objectives.end(),
+                    [&](const net::QuestObjective& m) { return m.id == o.id && m.status == o.status; }))
+                    ++objectives;
+            snprintf(text, sizeof(text), "stage %u here, %u in the host's game (flags %02X, %02X; %zu objectives differ)",
+                ours.stage, host.stage, ours.flags, host.flags, objectives);
+            coop.SawDesync({coop::DesyncKind::Quest, id, coop::DesyncAspect::Stage, text, " (" + mine.name + ")"});
+        }
+
+        std::vector<net::ScriptVar> vars;
+        ReadQuestScriptVars([](uint32_t id, const void* c) {
+            auto* q = static_cast<const Quests*>(c);
+            return coop::SharesVariablesOf(id, q->m_loadOrder, *q->m_questMods); }, this, vars);
+        std::map<uint32_t, std::string> differ;   // by quest: one line each
+        for (const net::ScriptVar& v : vars)
+        {
+            const std::pair<uint32_t, uint32_t> at{v.form, v.var};
+            auto [last, isNew] = m_ourVars.try_emplace(at, v.bits);
+            bool moved = isNew || last->second != v.bits;
+            last->second = v.bits;
+            auto host = m_hostVars.find(at);
+            if (moved || host == m_hostVars.end() || host->second == v.bits)
+                continue;
+            double a, b;
+            memcpy(&a, &v.bits, 8);
+            memcpy(&b, &host->second, 8);
+            if (a == b)
+                continue;
+            auto own = m_ownVars.find(at);
+            std::string name;
+            if (own == m_ownVars.end() || !own->second)
+                name = ScriptVarName(LookupForm(v.form), v.var);
+            if (own == m_ownVars.end())
+                own = m_ownVars.emplace(at, coop::IsOwnValue(v.form, name, m_loadOrder)).first;
+            if (own->second)
+                continue;
+            std::string& line = differ[v.form];
+            if (line.size() > 120)
+                continue;
+            snprintf(text, sizeof(text), "%s%s %g here, %g in the host's game", line.empty() ? "" : "; ",
+                name.empty() ? std::to_string(v.var).c_str() : name.c_str(), a, b);
+            line += text;
+        }
+        for (const auto& [quest, line] : differ)
+            coop.SawDesync({coop::DesyncKind::Variable, quest, coop::DesyncAspect::Stage, line, " (" + QuestName(quest) + ")"});
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&freq);
+        if (double ms = 1000.0 * (end.QuadPart - start.QuadPart) / freq.QuadPart; ms > 8)
+            LOG_DEBUG("Quests: comparing %zu quests and %zu variables with the host's took %.1f ms", m_hostQuests.size(),
+                vars.size(), ms);
     }
 }

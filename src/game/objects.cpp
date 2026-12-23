@@ -84,15 +84,15 @@ namespace game
         {
             if (m_nextLog && (m_noted || m_sent || m_destroyedSet || m_played || m_damaged || m_hitsSent ||
                     m_hitsApplied || m_looks))
-                LOG_INFO("Objects: %u script changes noted, %u object states sent, %u friends' lows followed; %u looks "
+                LOG_INFO("Objects: %u script changes noted (%u repeated plays not), %u object states sent, %u friends' lows followed; %u looks "
                     "(%.3f ms on average), %u destroyed flags set, %u animations played, %u damaged as on the host, "
                     "%u lows sent; %u not kept (list full); %zu known, %zu destructible near us",
-                    m_noted, m_sent, m_hitsApplied, m_looks, m_looks ? m_lookMs / m_looks : 0.0, m_destroyedSet,
+                    m_noted, m_repeats, m_sent, m_hitsApplied, m_looks, m_looks ? m_lookMs / m_looks : 0.0, m_destroyedSet,
                     m_played, m_damaged, m_hitsSent, m_full, host ? m_host.Known() : m_friend.Known(),
                     m_destructibles.size());
             m_nextLog = now + 60000;
             m_lookMs = 0;
-            m_looks = m_noted = m_sent = m_destroyedSet = m_played = m_full = m_damaged = m_hitsSent = m_hitsApplied = 0;
+            m_looks = m_noted = m_repeats = m_sent = m_destroyedSet = m_played = m_full = m_damaged = m_hitsSent = m_hitsApplied = 0;
         }
     }
 
@@ -132,6 +132,11 @@ namespace game
         {
             if (!Ours(coop, c.ref))
                 continue;
+            if (c.played && m_host.RepeatedPlay(c.ref, c.destroyed, c.group, c.init, now))
+            {
+                ++m_repeats;
+                continue;
+            }
             bool kept = c.played ? m_host.Played(c.ref, c.destroyed, c.group, c.init) :
                 m_host.Destroyed(c.ref, c.destroyed);
             if (!kept)
@@ -191,8 +196,13 @@ namespace game
             {
                 SetDestroyedFlag(r, a.destroyed);
                 ++m_destroyedSet;
-                LOG_INFO("Objects: %08X set %s (as on the host)%s", a.ref, a.destroyed ? "destroyed" : "not destroyed",
-                    IsDestroyed(r) == a.destroyed ? "" : "; the flag didn't change");
+                if (!a.again)
+                    LOG_INFO("Objects: %08X set %s (as on the host)%s", a.ref,
+                        a.destroyed ? "destroyed" : "not destroyed",
+                        IsDestroyed(r) == a.destroyed ? "" : "; the flag didn't change");
+                if (a.leftToUs)
+                    LOG_INFO("Objects: %08X keeps being set %s by its own script here; left to it", a.ref,
+                        a.destroyed ? "not destroyed" : "destroyed");
             }
             if (a.damage > 0)
             {

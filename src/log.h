@@ -12,6 +12,9 @@ namespace Log
     void Flush();
     const char* FilePath();
     void Write(LogLevel level, const char* fmt, ...);
+    // what the level leaves out of the file still goes here, for the recorder
+    using QuietHook = void (*)(const char* message);
+    void SetQuietHook(QuietHook hook);
     using LineHook = void (*)(const char* message);
     void SetLineHook(LineHook hook);
 }

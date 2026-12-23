@@ -25,6 +25,7 @@ namespace
     char g_path[MAX_PATH] = "";
     std::atomic<int> g_minLevel{static_cast<int>(LogLevel::Debug)};
     std::atomic<Log::LineHook> g_lineHook{nullptr};
+    std::atomic<Log::QuietHook> g_quietHook{nullptr};
     constexpr size_t kMaxPending = 20000;
 
     const char* LevelName(LogLevel level)
@@ -114,6 +115,11 @@ void Log::SetLineHook(LineHook hook)
     g_lineHook = hook;
 }
 
+void Log::SetQuietHook(QuietHook hook)
+{
+    g_quietHook = hook;
+}
+
 void Log::Flush()
 {
     WriteWaiting();
@@ -126,13 +132,16 @@ const char* Log::FilePath()
 
 void Log::Write(LogLevel level, const char* fmt, ...)
 {
-    if (static_cast<int>(level) < g_minLevel)
+    QuietHook quiet = static_cast<int>(level) < g_minLevel ? g_quietHook.load() : nullptr;
+    if (static_cast<int>(level) < g_minLevel && !quiet)
         return;
     char message[1024];
     va_list args;
     va_start(args, fmt);
     vsnprintf(message, sizeof(message), fmt, args);
     va_end(args);
+    if (quiet)
+        return quiet(message);
 
     SYSTEMTIME t;
     GetLocalTime(&t);

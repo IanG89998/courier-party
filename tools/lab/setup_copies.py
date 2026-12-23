@@ -6,13 +6,13 @@ profile merged into its Data folder, the lab build of NVCoop.dll, its own NVCoop
 (saves) and its own AppData folder (plugins.txt). Nothing is written to the source game, Mod Organizer, or the real
 Documents / AppData.
 
-    python -I setup_copies.py --root D:\\nvcoop-test --game "<Steam game folder>" --mo2 C:\\Modding\\MO2 \\
+    python -I setup_copies.py --root <test folder> --game "<Steam game folder>" --mo2 "<Mod Organizer folder>" \\
         --dll build-lab\\Release\\NVCoop.dll --save "<a .fos to start from>"
 
 More pairs, so that several runners can test at once, are made from that first pair: each in root\pairN with its
 own port, lab pipes, Documents and AppData folders (game files hard-linked from the first pair's copy A).
 
-    python -I setup_copies.py --root D:\\nvcoop-test --pair 2
+    python -I setup_copies.py --root <test folder> --pair 2
 """
 
 import argparse

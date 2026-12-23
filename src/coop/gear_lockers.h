@@ -26,7 +26,7 @@ namespace coop
         {"FalloutNV.esm", 0x1715B3, true, "the Silver Rush"},
         {"FalloutNV.esm", 0x172434, true, "McCarran's interrogation room"},
         {"FalloutNV.esm", 0x139B6B, true, "the Fort"},
-        {"FalloutNV.esm", 0x0E3669, true, "Hidden Valley"},
+        {"FalloutNV.esm", 0x0E3669, false, "Hidden Valley"},
         {"FalloutNV.esm", 0x136A26, false, "the Fort's arena"},
         {"DeadMoney.esm", 0x00EFCC, true, "the Sierra Madre"},
     };

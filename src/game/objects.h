@@ -32,7 +32,7 @@ namespace game
         bool m_watching = false;
         uint32_t m_nextLook = 0, m_nextSend = 0, m_nextLog = 0;
         double m_lookMs = 0;
-        uint32_t m_looks = 0, m_noted = 0, m_sent = 0, m_destroyedSet = 0, m_played = 0, m_full = 0, m_damaged = 0,
+        uint32_t m_looks = 0, m_noted = 0, m_repeats = 0, m_sent = 0, m_destroyedSet = 0, m_played = 0, m_full = 0, m_damaged = 0,
             m_hitsSent = 0, m_hitsApplied = 0;
     };
 }

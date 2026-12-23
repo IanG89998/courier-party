@@ -4,6 +4,8 @@
 #include "game/level_up.h"
 #include "game/perk_menu.h"
 #include "coop/gear_lockers.h"
+#include "coop/searches.h"
+#include "coop/player_scenes.h"
 #include "coop/activator_uses.h"
 #include "coop/chat.h"
 #include "coop/quests.h"
@@ -125,12 +127,39 @@ namespace game
             "%zu kinds", g_rewardBox, add.size(), n, inBox.size());
     }
 
-    std::vector<net::PlayerCommand> GearForJoiner()
+    // McCarran's interrogation room gives back at its way out. Whoever left it another way (taken along, or sent back
+    // after going down) has their gear back too.
+    void UpdateRoomLocker()
     {
-        return g_gearLockers.ForJoiner([](uint32_t id) {
+        TESObjectREFR* player = Player();
+        TESObjectREFR* locker = LookupRef(coop::kMcCarranRoomLocker);
+        if (!player || !player->parentCell || !IsContainerRef(locker) || !locker->parentCell ||
+            player->parentCell == locker->parentCell || InventoryBusy(locker) || InventoryBusy(player))
+            return;
+        std::vector<Item> held;
+        if (!Contents(locker, held) || held.empty())
+            return;
+        net::PlayerCommand give;
+        give.kind = net::PlayerCommandKind::GiveAllItems;
+        give.ref = coop::kMcCarranRoomLocker;
+        give.flags = 1 << net::kCommandArgsShift;
+        LOG_INFO("Gear: we left McCarran's interrogation room without passing its way out: %s", ApplyPlayerCommand(give) ?
+            "our gear is back" : "our gear couldn't be given back");
+    }
+
+    std::vector<net::PlayerCommand> GearForJoiner(uint8_t joiner)
+    {
+        SearchJoined(joiner);
+        std::vector<net::PlayerCommand> out = g_gearLockers.ForJoiner([](uint32_t id) {
             std::vector<Item> items;
             TESObjectREFR* ref = LookupRef(id);
             return ref && Contents(ref, items) && !items.empty();
         });
+        // searched one by one: what their own copy of the locker still holds is theirs, whatever ours holds
+        out.erase(std::remove_if(out.begin(), out.end(), [](const net::PlayerCommand& c) {
+            return coop::SearchPlaceOfLocker(c.ref) >= 0 || c.ref == coop::kMcCarranRoomLocker; }), out.end());
+        for (const net::PlayerCommand& give : SearchGearBack())
+            out.push_back(give);
+        return out;
     }
 }

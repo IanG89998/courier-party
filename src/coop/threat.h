@@ -16,12 +16,14 @@ namespace coop
         static constexpr float kNearRange = 1500;
         static constexpr float kSwitchMargin = 1.25f;
         static constexpr uint32_t kForgetMs = 20000;
+        static constexpr float kFightRange = 3000;   // a player who never hurt it is part of its fight this near
 
         struct Player
         {
             uint8_t id;
             float distance;
             bool downed;
+            bool ally = false;   // the enemy takes them for one of its own (faction armour): only a fight they start is theirs
         };
 
         void Hurt(uint32_t enemy, uint8_t player, float damage, uint32_t now)
@@ -40,6 +42,9 @@ namespace coop
             e.hurts.push_back({player, damage, now});
         }
 
+        // an enemy no player has hurt, that must be weighed all the same: the one it fights is down
+        void Fights(uint32_t enemy, uint32_t now) { m_enemies[enemy].hurtAt = now; }
+
         int Pick(uint32_t enemy, const std::vector<Player>& players, uint32_t now)
         {
             auto it = m_enemies.find(enemy);
@@ -50,7 +55,7 @@ namespace coop
             float bestScore = 0, currentScore = -1;
             for (const Player& p : players)
             {
-                if (p.downed)
+                if (p.downed || (p.ally && !HasHurt(e, p.id)) || (p.distance > kFightRange && p.id != e.target && !HasHurt(e, p.id)))
                     continue;
                 float score = Score(e, p, now);
                 if (p.id == e.target)
@@ -103,6 +108,14 @@ namespace coop
         {
             float age = static_cast<float>(now - h.at);
             return age >= kFadeMs ? 0 : h.damage * (1 - age / kFadeMs);
+        }
+
+        static bool HasHurt(const Enemy& e, uint8_t player)
+        {
+            for (const Hurt_& h : e.hurts)
+                if (h.player == player)
+                    return true;
+            return false;
         }
 
         static float Score(const Enemy& e, const Player& p, uint32_t now)

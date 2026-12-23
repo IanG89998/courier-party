@@ -91,22 +91,29 @@ extern std::vector<uint32_t> g_extras;
 extern uint32_t g_nextReinforceLook;
 
 std::string PluginFolder();
+std::string PlayerSettingsPath();
 void AskSwitches();
 extern bool g_hardcoreAsked;
 extern bool g_openLoadMenu;
 
 std::string SavesFolder();
-std::string OurMatchOf(const std::string& host, const std::string& hostSave);
+std::string OurMatchOf(const std::string& host, const std::string& hostSave, uint32_t hostAge);
 bool HaveSaves();
 void LoadOurMatch();
 void LoadOwnSaves();
+uint32_t SaveAge(const std::string& save);
 void SaveOwnSaves();
+void KeepNotesWithSave(const std::string& save);
+void RestoreLinesOfSave(const std::string& save);
+void RestoreSearchesOfSave(const std::string& save);
 bool MayLoad(const std::string& save);
 void LoadAtNextFrame(const std::string& save);
 void StartQueuedLoad();
-extern std::string g_expectedLoad, g_savedForHost, g_pendingLinkedSave, g_checkingSave;
+extern std::string g_loadingName, g_expectedLoad, g_savedForHost, g_pendingLinkedSave, g_checkingSave;
 
 void SetDowned(bool down, uint32_t now);
+void ForgetDowned();
+void StandAfterLoad();
 void UpdateReviveBar(uint32_t now);
 bool UpdateHealAlly(uint32_t now, TESObjectREFR* player);
 void UpdateDowned(uint32_t now, const coop::Pose& me, float health, float maxHealth, bool healthFresh);

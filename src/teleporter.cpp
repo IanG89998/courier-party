@@ -69,6 +69,8 @@
     int g_teleportersHad = -1;
     bool g_teleportAsked = false;
     std::vector<std::pair<uint8_t, bool>> g_teleportChoices;
+    std::vector<uint8_t> g_goingTo;   // whom we are brought to, once no talk is open
+    uint32_t g_goUntil = 0;
 
     void GoToPlayer(uint8_t target, uint32_t now)
     {
@@ -81,7 +83,7 @@
             game::Notify(("Co-op: couldn't find " + name).c_str());
             return;
         }
-        g_coop.NoteDoorTrip(pose.space, now);
+        g_coop.NoteDoorTrip(net::HeadingTo{pose.space, pose.x, pose.y}, now);
         LOG_INFO("Teleporter: went to %s (%08X %.0f %.0f %.0f)", name.c_str(), pose.space, pose.x, pose.y, pose.z);
         game::Notify(("Co-op: teleported to " + name).c_str());
     }
@@ -96,10 +98,26 @@
                 game::ChangeItem(me, item->refID, -game::ItemCount(me, item));
             g_teleportersHad = -1;
             g_teleportAsked = false;
+            g_goingTo.clear();
             return;
         }
         for (uint8_t target : g_coop.TakeTeleports())
-            GoToPlayer(target, now);
+        {
+            g_goingTo.push_back(target);
+            g_goUntil = now + 5000;
+        }
+        if (!g_goingTo.empty())
+        {
+            if (game::EndTalkToTravel(now))
+                for (uint8_t target : std::exchange(g_goingTo, {}))
+                    GoToPlayer(target, now);
+            else if (coop::IsDue(now, g_goUntil))
+            {
+                LOG_WARN("Teleporter: not going, our conversation doesn't close");
+                game::Notify("Co-op: can't teleport during this conversation");
+                g_goingTo.clear();
+            }
+        }
         if (g_teleportAsked)
         {
             int choice = game::TakeChoice(kTeleportQuestion);

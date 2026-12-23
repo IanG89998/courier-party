@@ -14,11 +14,20 @@
       "inherits": "x86",
       "binaryDir": "${sourceDir}/build-lab",
       "cacheVariables": { "NVCOOP_LAB": "ON" }
+    },
+    {
+      "name": "x64-video",
+      "displayName": "Windows 64-bit, only the program that records the game's window",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build-video",
+      "cacheVariables": { "NVCOOP_VIDEO": "ON" }
     }
   ],
   "buildPresets": [
-    { "name": "debug", "configurePreset": "x86", "configuration": "Debug" },
+    { "name": "debug", "configurePreset": "x86", "configuration": "Debug", "targets": ["nvcoop_tests"] },
     { "name": "release", "configurePreset": "x86", "configuration": "Release" },
-    { "name": "lab", "configurePreset": "x86-lab", "configuration": "Release" }
+    { "name": "lab", "configurePreset": "x86-lab", "configuration": "Release" },
+    { "name": "video", "configurePreset": "x64-video", "configuration": "Release" }
   ]
 }

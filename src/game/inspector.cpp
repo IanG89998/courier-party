@@ -276,4 +276,49 @@ namespace game
         }
         m_last = s;
     }
+
+#ifdef NVCOOP_LAB
+    namespace
+    {
+        const void* FindNode(const void* node, const char* wanted, int depth)
+        {
+            const char* name = node ? Field<const char*>(node, 0x08) : nullptr;
+            if (name && _stricmp(name, wanted) == 0)
+                return node;
+            using AsNodeFn = const void*(__thiscall*)(const void*);
+            if (!node || depth > 40 || !(*reinterpret_cast<const AsNodeFn* const*>(node))[3](node))   // GetAsNiNode
+                return nullptr;
+            auto* const* children = Field<void* const*>(node, 0xA0);
+            uint16_t count = Field<uint16_t>(node, 0xA6);   // the first free slot: every child is below it
+            for (uint16_t i = 0; children && i < count; ++i)
+                if (const void* found = FindNode(children[i], wanted, depth + 1))
+                    return found;
+            return nullptr;
+        }
+    }
+
+    float LabHeadHeight(TESObjectREFR* ref)
+    {
+        const void* head = ref ? FindNode(ref->GetNiNode(), "Bip01 Head", 0) : nullptr;
+        return head ? Field<float>(head, layout::kNodeWorldTranslate + 8) - ref->posZ : -1;
+    }
+
+    std::string LabPlaying(TESObjectREFR* ref)
+    {
+        std::string out;
+        const void* anim = IsActor(ref) ? AnimDataOf(static_cast<Actor*>(ref)) : nullptr;
+        const void* manager = anim ? Field<const void*>(anim, process::kAnimController) : nullptr;
+        auto* const* sequences = manager ? Field<void* const*>(manager, process::kControllerSequences) : nullptr;
+        uint16_t slots = manager ? Field<uint16_t>(manager, process::kControllerSequenceSlots) : 0;
+        for (uint16_t i = 0; sequences && i < slots; ++i)
+        {
+            const void* sequence = sequences[i];
+            uint32_t state = sequence ? Field<uint32_t>(sequence, process::kSequenceState) : 0;
+            const char* name = state ? Field<const char*>(sequence, process::kSequenceName) : nullptr;
+            if (name)
+                out += (out.empty() ? "" : "|") + FileOf(name) + ":" + std::to_string(state);
+        }
+        return out;
+    }
+#endif
 }

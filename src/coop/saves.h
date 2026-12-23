@@ -2,6 +2,11 @@
 
 #pragma once
 
+#include "net/protocol.h"
+
+#include <cstdio>
+#include <cstdint>
+#include <cinttypes>
 #include <string>
 #include <string_view>
 
@@ -44,10 +49,56 @@ namespace coop
 
     inline std::string LinkedSavePrefix(std::string_view host) { return "Co-op - " + PlainName(host, "Host") + " - "; }
 
+    // whole seconds between two file times (100 ns units), 0 when the first is the later one
+    inline uint32_t SecondsSince(uint64_t written, uint64_t now)
+    {
+        uint64_t s = now > written ? (now - written) / 10000000ull : 0;
+        return s < net::kNoSaveAge ? static_cast<uint32_t>(s) : net::kNoSaveAge - 1;
+    }
+
+    // A friend's save is written just after the host's it goes with: one that's older is from an earlier time the host
+    // saved under that name. Ages not known say nothing.
+    constexpr uint32_t kSaveAgeSlack = 5;
+    inline bool OlderSave(uint32_t ours, uint32_t hosts)
+    {
+        return ours != net::kNoSaveAge && hosts != net::kNoSaveAge && ours > hosts && ours - hosts > kSaveAgeSlack;
+    }
+
     inline std::string LinkedSaveName(std::string_view host, std::string_view hostSave)
     {
         std::string save = SaveNameOf(hostSave);
         return save.empty() ? "" : LinkedSavePrefix(host) + save;
+    }
+
+    // Something the mod keeps about a save, as a line of its own file. <written> is when the save was made. The game puts
+    // the file in place only a moment after it says so, so the file's own time is near that, not the same.
+    struct SaveNote
+    {
+        std::string save;
+        uint64_t written = 0;   // as file times: 100 ns each
+        std::string text;
+
+        // A file of that name written at another time isn't the save meant.
+        bool IsOf(uint64_t fileTime) const
+        {
+            constexpr uint64_t kSecond = 10000000;
+            return fileTime && fileTime + 5 * kSecond >= written && fileTime <= written + 60 * kSecond;
+        }
+    };
+    inline std::string ToLine(const SaveNote& n)
+    {
+        char written[20];
+        std::snprintf(written, sizeof(written), "%" PRIX64, n.written);
+        return written + ("\t" + n.save) + "\t" + n.text;
+    }
+    inline bool FromLine(const std::string& line, SaveNote& out)
+    {
+        size_t name = line.find('\t'), text = name == std::string::npos ? name : line.find('\t', name + 1);
+        if (text == std::string::npos || std::sscanf(line.c_str(), "%" SCNx64, &out.written) != 1)
+            return false;
+        out.save = line.substr(name + 1, text - name - 1);
+        out.text = line.substr(text + 1);
+        return !out.save.empty() && SaveNameOf(out.save) == out.save && !out.text.empty();
     }
 
     inline std::string SaveForFriend(std::string_view friendName, std::string_view when)

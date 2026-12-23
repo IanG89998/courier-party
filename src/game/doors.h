@@ -25,11 +25,12 @@ namespace game
     private:
         void DecideLock(coop::Coop& coop, const net::LockAction& action, const StandIns& standIns);
         void OwnedLock(coop::Coop& coop, const net::LockAction& action, TESObjectREFR* ref, const StandIns& standIns);
+        void Pickpocketed(coop::Coop& coop, const net::Pickpocket& m, const StandIns& standIns);
         void DecideUse(coop::Coop& coop, const coop::Coop::DoorUseFrom& use);
         void WatchLocks(coop::Coop& coop, Progress* progress, uint32_t now, bool host);
         coop::LockWatch m_watch;
         int m_watchTier = 0;
-        std::map<uint8_t, int> m_caughtDay;   // the game day each friend was last caught at an owned lock
+        std::map<uint8_t, int> m_caughtDay;   // the game day each friend was last caught stealing (locks, pockets)
         uint32_t m_usesRefused = 0, m_locksOpened = 0, m_locksRefused = 0, m_locksSent = 0;
         std::vector<uint32_t> m_refs;
         const void* m_cell = nullptr;

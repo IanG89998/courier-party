@@ -59,6 +59,14 @@ namespace
     }
 }
 
+void Config::SaveVideo(const std::string& path, bool on)
+{
+    video = on;
+    videoAsked = true;
+    Write(path, "bVideo", video);
+    Write(path, "bVideoAsked", videoAsked);
+}
+
 void Config::LoadPlayer(const std::string& path)
 {
     if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
@@ -80,12 +88,16 @@ void Config::LoadPlayer(const std::string& path)
         Write(path, "iPingKey", pingKey);
         Write(path, "iPingSound", pingSound);
         Write(path, "iPingIcons", pingIcons);
+        Write(path, "bMarks", marks);
+        Write(path, "iMarkKey", markKey);
+        Write(path, "bVideo", video);
         Write(path, "bMouths", mouths);
         Write(path, "bSkipDlcPopups", skipDlcPopups);
         Write(path, "bSyncRadio", syncRadio);
         Write(path, "bDesyncNotices", desyncNotices);
         Write(path, "iFieldOfView", fieldOfView);
         Write(path, "bFriendMarkers", friendMarkers);
+        Write(path, "bFriendHealth", friendHealth);
         Write(path, "bTalkLog", talkLog);
         Write(path, "iTalkLogSize", talkLogSize);
         Write(path, "iTalkLogPlace", talkLogPlace);
@@ -153,12 +165,17 @@ void Config::LoadPlayer(const std::string& path)
     pingKey = number("iPingKey", pingKey, 1, 255);
     pingSound = number("iPingSound", pingSound, 0, 5);
     pingIcons = number("iPingIcons", pingIcons, 0, 2);
+    marks = flag("bMarks", marks);
+    markKey = number("iMarkKey", markKey, 1, 255);
+    video = flag("bVideo", video);
+    videoAsked = flag("bVideoAsked", videoAsked);
     mouths = flag("bMouths", mouths);
     skipDlcPopups = flag("bSkipDlcPopups", skipDlcPopups);
     syncRadio = flag("bSyncRadio", syncRadio);
     desyncNotices = flag("bDesyncNotices", desyncNotices);
     fieldOfView = number("iFieldOfView", fieldOfView, 0, 120);
     friendMarkers = flag("bFriendMarkers", friendMarkers);
+    friendHealth = flag("bFriendHealth", friendHealth);
     talkLog = flag("bTalkLog", talkLog);
     talkLogSize = number("iTalkLogSize", talkLogSize, 40, 150);
     talkLogPlace = number("iTalkLogPlace", talkLogPlace, 0, 1);
@@ -273,6 +290,10 @@ Config Config::Load(const std::string& iniPath)
     c.secondCopyWaits = Read(iniPath, "SecondCopyWaits", "0") == "1";
     c.blockDiscordOverlay = Read(iniPath, "BlockDiscordOverlay", "1") != "0";
     c.borderless = Read(iniPath, "Borderless", "1") != "0";
+    {
+        std::string v = Read(iniPath, "VideoTextures", "auto");
+        c.videoTextures = v == "1" ? coop::VideoTextures::On : v == "0" ? coop::VideoTextures::Off : coop::VideoTextures::Auto;
+    }
     c.desyncNotices = Read(iniPath, "DesyncNotices", "1") != "0";
     c.syncRadio = Read(iniPath, "SyncRadio", "1") != "0";
     c.chat = Read(iniPath, "Chat", "1") != "0";
@@ -283,6 +304,8 @@ Config Config::Load(const std::string& iniPath)
 #ifdef NVCOOP_LAB
     c.labPipe = Read(iniPath, "LabPipe", "NVCoopLab");
     c.testWindow = Read(iniPath, "TestWindow", "0") == "1";
+    c.testVideoWatch = Read(iniPath, "TestVideoWatch", "0") == "1";
+    c.testVideoMemoryMb = Number(Read(iniPath, "TestVideoMemoryMb", "0"), 0, 65536, 0);
     c.testDocuments = Read(iniPath, "TestDocuments", "");
     c.testAppData = Read(iniPath, "TestAppData", "");
     c.testMute = Read(iniPath, "TestMute", "0") == "1";
@@ -297,6 +320,7 @@ Config Config::Load(const std::string& iniPath)
         Log::SetLevel(level == "info" ? LogLevel::Info : level == "warn" ? LogLevel::Warn : LogLevel::Debug);
     }
     c.farCells = Read(iniPath, "FarCells", "1") == "1";
+    c.secondWorld = std::clamp(std::atoi(Read(iniPath, "SecondOutdoorArea", "3").c_str()), 0, 3);
     net::ParseFakeLag(Read(iniPath, "FakeLag", "").c_str(), c.fakeLag);
     auto patchable = [&](const std::string& path) {
         c.askMode = Read(path, "AskMode", c.askMode ? "1" : "0") != "0";

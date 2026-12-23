@@ -3,6 +3,7 @@
 #include "game/progress.h"
 
 #include "coop/clock.h"
+#include "game/disguise.h"
 #include "game/game.h"
 #include "log.h"
 
@@ -313,7 +314,7 @@ namespace game
                 LOG_INFO("Progress: %s's game changed reputation %08X (fame %+.0f, infamy %+.0f); not taken (ours "
                     "decides)", coop.NameOf(playerId).c_str(), g.form, g.fame, g.infamy);
             std::vector<net::Reputation> send;
-            for (const ReputationInfo& r : ReadReputations())
+            for (const ReputationInfo& r : ReadTrueReputations())
             {
                 auto sent = m_sentReputations.find(r.form);
                 bool changed = sent == m_sentReputations.end() || sent->second != std::make_pair(r.fame, r.infamy);
@@ -342,6 +343,12 @@ namespace game
             auto it = m_hostReputations.find(r.form);
             if (it == m_hostReputations.end())
                 continue;
+            // our own faction armour clears it for as long as we wear it; the host's comes back when it's off
+            if (ReputationHidden(r.form))
+            {
+                m_reputationDiffers.erase(r.form);
+                continue;
+            }
             auto [fame, infamy] = it->second;
             if (r.fame == fame && r.infamy == infamy)
             {

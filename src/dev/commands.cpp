@@ -7,6 +7,7 @@
 #include "game/dialogue.h"
 #include "game/far_cells.h"
 #include "game/far_interior.h"
+#include "game/hook_code.h"
 #include "game/sleepwait.h"
 #include "game/game.h"
 #include "game/inspector.h"
@@ -86,6 +87,7 @@ namespace dev
             HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, g_gameThread);
             if (!t)
                 return 1;
+            std::lock_guard<std::mutex> one(game::HoldingThreads());
             SuspendThread(t);
             CONTEXT c = {};
             c.ContextFlags = CONTEXT_DEBUG_REGISTERS;

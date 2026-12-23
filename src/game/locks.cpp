@@ -203,6 +203,8 @@ namespace game
                 out.push_back(a);
                 continue;
             }
+            if (!looked)
+                continue;
             // why one of theirs didn't count: how far, and how far it was turned from the thief (0 = facing it)
             float dx = thief->posX - a->posX, dy = thief->posY - a->posY, dz = thief->posZ - a->posZ;
             float turned = std::remainder(std::atan2(dx, dy) - a->rotZ, 6.2831853f) * 57.29578f;
@@ -295,6 +297,12 @@ namespace game
         RunConsoleLine(cmd, ref);
         std::snprintf(out, sizeof(out), "turned to %.0f (%.0f units off)", degrees, std::sqrt(dx * dx + dy * dy));
         return out;
+    }
+
+    void LabOwnHit(TESObjectREFR* target, float damage)
+    {
+        g_myHits.push_back({RefId(target), RefId(Player()), Health(target)});
+        ApplyHit(target, Player(), damage);
     }
 
     bool LabScreenUp()

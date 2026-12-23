@@ -2,6 +2,7 @@
 
 #include "game/standins.h"
 
+#include "game/disguise.h"
 #include "game/far_cells.h"
 #include "game/far_interior.h"
 #include "game/game.h"
@@ -20,6 +21,7 @@ namespace game
         constexpr float kPersonalSpace = 64;
         constexpr uint32_t kHoldSeatedMs = 100;
         constexpr uint32_t kAnimCheckMs = 500;
+        constexpr uint32_t kStopCheckMs = 1000;
         constexpr uint32_t kStatsEveryMs = 10000;
         constexpr uint32_t kCalmEveryMs = 1000;
         constexpr uint32_t kMaxLoadingMs = 5000;
@@ -52,7 +54,39 @@ namespace game
                 e = Entry{};
             }
 
-        std::vector<std::pair<float, float>> placed{{myPose.x, myPose.y}};
+        std::vector<Disguised> disguised;
+        for (auto& [id, e] : m_entries)
+        {
+            auto remote = remotes.find(id);
+            if (!e.ref || remote == remotes.end())
+                continue;
+            uint32_t disguise = DisguiseOf(remote->second.gear);
+            if (disguise != e.disguise)
+            {
+                LOG_INFO("Disguises: %s's is now %02X (was %02X)", remote->second.name.c_str(), disguise, e.disguise);
+                e.seenThrough.clear();
+                e.alarmed = 0;
+            }
+            e.disguise = disguise;
+            if (disguise && !e.away && !e.hidden && coop::IsDue(now, e.nextSeenThroughAt))
+            {
+                e.nextSeenThroughAt = now + 1000;
+                for (uint32_t npc : NewlySeenThrough(e.ref, e.seenThrough))
+                {
+                    LOG_INFO("Disguises: %08X sees through %s's", npc, remote->second.name.c_str());
+                    e.seenThrough.push_back(npc);
+                }
+                for (uint32_t npc : Alarmed(e.ref, disguise, e.seenThrough, e.alarmed))
+                {
+                    LOG_INFO("Disguises: %08X is alarmed about %s's", npc, remote->second.name.c_str());
+                    e.seenThrough.push_back(npc);
+                }
+            }
+            disguised.push_back({e.ref, disguise, &e.seenThrough});
+        }
+        SetDisguises(disguised.data(), disguised.size());
+
+        std::vector<coop::Pose> placed{myPose};
         for (auto& [id, remote] : remotes)
         {
             coop::Pose pose;
@@ -71,7 +105,11 @@ namespace game
             if (!known || (elsewhere && !runHere) || tooFar)
             {
                 if (auto it = m_entries.find(id); it != m_entries.end())
+                {
                     ShowOnMap(it->second, false);
+                    if (elsewhere && !runHere)
+                        SendAway(remote.name, it->second);
+                }
                 continue;
             }
 
@@ -84,6 +122,22 @@ namespace game
                     continue;
                 if (with)
                     e.looksSeen = coop.LooksChanges();
+            }
+            if (e.away)
+            {
+                // moved while still switched off, so it isn't seen where it was left
+                if (runHere)
+                    MoveIntoPlace(e.ref, pose);
+                else
+                {
+                    BringToPlayer(e.ref);
+                    Move(e.ref, pose);
+                }
+                SetEnabled(e.ref, true);
+                e.away = e.ghost = e.hidden = false;   // its 3D is made again: collision and alpha are set again
+                e.loading = true;
+                e.spawnedAt = now;
+                LOG_INFO("%s's character is switched back on: they are where we can see them", remote.name.c_str());
             }
             if (e.loading)
             {
@@ -201,9 +255,12 @@ namespace game
             if (Furniture(coop, id, e, pose, now))
                 continue;
             coop::Pose target = pose;
-            for (size_t k = 0; k < placed.size(); ++k)
+            // on stairs a step aside can be off their edge
+            for (size_t k = 0; k < placed.size() && !e.puppet.OnStairs(); ++k)
             {
-                float dx = target.x - placed[k].first, dy = target.y - placed[k].second;
+                if (!coop::SameFloor(target.z, placed[k].z))
+                    continue;   // right above or below: not in the way, and a step aside could be off a balcony
+                float dx = target.x - placed[k].x, dy = target.y - placed[k].y;
                 float apart = std::hypot(dx, dy);
                 if (apart >= kPersonalSpace)
                     continue;
@@ -214,12 +271,12 @@ namespace game
                     dy = std::cos(angle);
                     apart = 1;
                 }
-                target.x = placed[k].first + dx / apart * kPersonalSpace;
-                target.y = placed[k].second + dy / apart * kPersonalSpace;
+                target.x = placed[k].x + dx / apart * kPersonalSpace;
+                target.y = placed[k].y + dy / apart * kPersonalSpace;
             }
-            placed.push_back({target.x, target.y});
+            placed.push_back(target);
             coop::Pose latest;
-            e.puppet.Update(e.ref, target, now, remote.motion.Newest(latest) ? &latest : nullptr);
+            e.puppet.Update(e.ref, target, now, remote.motion.Newest(latest) ? &latest : nullptr, &pose);
             SetPitch(e.ref, pose.pitch);
         }
     }
@@ -237,7 +294,7 @@ namespace game
         }
         e.refId = RefId(e.ref);
         LOG_INFO("Created %s's character (ref %08X)", remote.name.c_str(), e.refId);
-        e.puppet.Start(remote.name + "'s character", kStatsEveryMs);
+        e.puppet.Start(remote.name + "'s character", kStatsEveryMs, true);
         e.hasGear = false;
         e.downed = false;
         e.loading = true;
@@ -255,11 +312,13 @@ namespace game
             Park(Live(e), 0);
         }
         m_entries.clear();
+        SetDisguises(nullptr, 0);
     }
 
     void StandIns::Forget()
     {
         m_entries.clear();
+        SetDisguises(nullptr, 0);
     }
 
     std::vector<uint32_t> StandIns::RefIds() const
@@ -289,6 +348,8 @@ namespace game
             }
             LOG_INFO("%s's character %s %s", coop.NameOf(id).c_str(), want.empty() ? "stops" : "plays",
                 want.empty() ? e.anim.c_str() : want.c_str());
+            e.stopped = !e.anim.empty();
+            e.stoppedAt = now;
             e.anim = want;
             e.nextHoldAt = now;
             e.nextAnimCheckAt = now + kAnimCheckMs;
@@ -302,12 +363,38 @@ namespace game
                 PlayAnimFile(e.ref, e.anim);
             }
         }
+        // one that stands never plays the downed animation: a stop asked for before the game had started it does nothing,
+        // and it then played on until the next time they went down and were revived
+        if (e.anim != kDownedAnim && coop::IsDue(now, e.nextStandCheckAt))
+        {
+            e.nextStandCheckAt = now + kAnimCheckMs;
+            if (e.stopped && now - e.stoppedAt < kStopCheckMs)
+                ;   // still blending out
+            else if (IsPlayingAnimFile(e.ref, kDownedAnim, false))
+            {
+                LOG_INFO("%s's character is up but plays the downed animation; stopping it", coop.NameOf(id).c_str());
+                StopAnimFile(e.ref, kDownedAnim);
+                e.stopped = true;
+                e.stoppedAt = now;
+            }
+        }
         if (!e.anim.empty() && coop::IsDue(now, e.nextHoldAt))
         {
             e.nextHoldAt = now + kHoldSeatedMs;
             Move(e.ref, pose);
         }
         return !e.anim.empty();
+    }
+
+    void StandIns::SendAway(const std::string& name, Entry& e)
+    {
+        TESObjectREFR* ref = Live(e);
+        if (e.away || !ref)
+            return;
+        e.puppet.Release(ref);
+        SetEnabled(ref, false);
+        e.away = true;
+        LOG_INFO("%s's character is switched off here: they went to another place", name.c_str());
     }
 
     void StandIns::ShowOnMap(Entry& e, bool on)
@@ -336,7 +423,7 @@ namespace game
     TESObjectREFR* StandIns::Character(uint8_t playerId) const
     {
         auto it = m_entries.find(playerId);
-        return it == m_entries.end() ? nullptr : Live(it->second);
+        return it == m_entries.end() || it->second.away ? nullptr : Live(it->second);
     }
 
     int StandIns::PlayerIdOf(const TESObjectREFR* ref) const

@@ -3,9 +3,12 @@
 #include "game/containers.h"
 
 #include "coop/clock.h"
+#include "coop/call_scan.h"
 #include "game/addresses.h"
 #include "game/far_interior.h"
+#include "game/second_world.h"
 #include "game/game.h"
+#include "game/internal.h"
 #include "game/npcs.h"
 #include "log.h"
 
@@ -46,16 +49,119 @@ namespace game
             return ok;
         }
 
-        int32_t CountOf(const std::vector<net::ItemCount>& items, const net::ItemCount& kind)
+        Containers* g_containers = nullptr;
+        using CreateScreenFn = int(__cdecl*)(TESObjectREFR* ref, int mode);
+        CreateScreenFn g_createScreen = nullptr;
+
+        int __cdecl CreateScreenHook(TESObjectREFR* ref, int mode)
         {
-            for (const net::ItemCount& i : items)
-                if (i.SameKind(kind))
-                    return i.count;
-            return 0;
+            // 1, as if it had opened: the game stops asking, and we open it once the host has answered
+            return g_containers && !g_containers->MayOpen(ref, mode) ? 1 : g_createScreen(ref, mode);
+        }
+
+        // the host's things a friend may put items in or take them from: boxes, bodies, and living NPCs it copies
+        bool HostHolds(TESObjectREFR* ref, const Npcs& npcs)
+        {
+            return IsLootable(ref) || (ref && npcs.SharesLiving(RefId(ref)));
+        }
+
+        bool IsLivingActor(TESObjectREFR* ref) { return ref && IsActor(ref) && !IsDead(ref); }
+    }
+
+    bool Containers::InstallItemScreens(coop::Coop& coop, Npcs& npcs)
+    {
+        constexpr size_t kLook = 0x400;
+        m_coop = &coop;
+        m_npcs = &npcs;
+        g_containers = this;
+        if (g_createScreen)
+            return true;
+        long at = coop::FindOnlyCall(reinterpret_cast<const uint8_t*>(addr::kHandleQueuedMenuOpen), kLook,
+            addr::kHandleQueuedMenuOpen, addr::kCreateContainerMenu);
+        if (at < 0)
+            return false;
+        g_createScreen = reinterpret_cast<CreateScreenFn>(addr::kCreateContainerMenu);
+        return HookCall(addr::kHandleQueuedMenuOpen + at, reinterpret_cast<const void*>(&CreateScreenHook)) != 0;
+    }
+
+    void Containers::Forget()
+    {
+        m_itemScreen.Reset();
+        m_openRef = m_closedHeld = m_closedToMatch = 0;
+        m_hostChanges.clear();
+        if (m_npcs)
+            m_npcs->StopTrading();
+    }
+
+    bool Containers::MayOpen(TESObjectREFR* ref, int mode)
+    {
+        if (!m_coop || !m_npcs || !m_coop->InGame() || m_coop->GetRole() != coop::Role::Friend ||
+            (mode != kScreenSteal && mode != kScreenCompanion) || !IsLivingActor(ref))
+            return true;
+        if (!m_npcs->CopiedFromHost(RefId(ref)))
+        {
+            // the host's game doesn't share it: what we put in would never get there
+            LOG_INFO("Containers: %s (%08X) isn't in the host's game here; its screen stays closed", Name(ref),
+                RefId(ref));
+            Notify("Not here yet: the host's game hasn't loaded them");
+            return false;
+        }
+        return m_itemScreen.MayOpen(RefId(ref), mode, GetTickCount());
+    }
+
+    void Containers::ItemScreens(coop::Coop& coop, Npcs& npcs, uint32_t now, uint32_t openRef)
+    {
+        if (!m_itemScreen.Busy())
+            return;
+        TESObjectREFR* ref = LookupRef(m_itemScreen.Ref());
+        uint32_t hostRef = ref ? npcs.HostRefOf(m_itemScreen.Ref()) : 0;
+        if (!hostRef || !IsLivingActor(ref))
+        {
+            m_itemScreen.Reset();
+            npcs.StopTrading();
+            return;
+        }
+        switch (m_itemScreen.Step(now, coop.ContainerAnswered(), openRef))
+        {
+        case coop::ItemScreen::Do::AskHost:
+            coop.ViewContainer(0);   // so that the host tells us afresh
+            coop.ViewContainer(hostRef, false);
+            break;
+        case coop::ItemScreen::Do::Match:
+        {
+            npcs.StartTrading(RefId(ref));
+            std::vector<net::ItemCount> local, fixes;
+            if (Read(ref, local, m_readMs))
+                fixes = coop.LookAtContainer(local, true);
+            for (const net::ItemCount& f : fixes)
+                if (IsItem(f.item))
+                    ChangeItemNow(ref, f);
+            if (Read(ref, local, m_readMs))
+                coop.ContainerSettled(local);
+            m_reads += 2;
+            LOG_INFO("Containers: %s (%08X) holds what the host's does (%zu kinds of items changed); its screen may "
+                "open", Name(ref), RefId(ref), fixes.size());
+            break;
+        }
+        case coop::ItemScreen::Do::Open:
+            OpenContainerScreen(ref, m_itemScreen.Mode());
+            break;
+        case coop::ItemScreen::Do::GiveUp:
+            LOG_WARN("Containers: the host's game didn't say what %s (%08X) holds; the screen stays closed",
+                Name(ref), RefId(ref));
+            Notify("The host's game didn't answer: try again");
+            coop.ViewContainer(0);
+            break;
+        case coop::ItemScreen::Do::Drop:
+            LOG_WARN("Containers: %s's (%08X) screen didn't open", Name(ref), RefId(ref));
+            npcs.StopTrading();
+            break;
+        case coop::ItemScreen::Do::Nothing:
+            break;
         }
     }
 
-    void Containers::Update(coop::Coop& coop, uint32_t now, const Npcs& npcs)
+    void Containers::Update(coop::Coop& coop, uint32_t now, Npcs& npcs)
     {
         if (!coop.InGame())
             return;
@@ -69,7 +175,7 @@ namespace game
         m_waitedForPrompt = false;
         bool host = coop.GetRole() == coop::Role::Host;
         if (host)
-            HostApply(coop);
+            HostApply(coop, npcs);
         else
         {
             for (const net::ItemCount& r : coop.TakeItemRefunds())
@@ -89,6 +195,7 @@ namespace game
 
             TESObjectREFR* open = OpenContainer();
             uint32_t openRef = open ? RefId(open) : 0;
+            ItemScreens(coop, npcs, now, openRef);
             if (openRef && openRef != m_openRef && npcs.IsHeld(openRef))
             {
                 if (m_closedHeld != openRef)
@@ -105,7 +212,8 @@ namespace game
                 m_closedHeld = 0;
             if (openRef != m_openRef)
             {
-                if (TESObjectREFR* was = m_openRef ? LookupRef(m_openRef) : nullptr; was && IsLootable(was))
+                if (TESObjectREFR* was = m_openRef ? LookupRef(m_openRef) : nullptr;
+                    was && (IsLootable(was) || IsActor(was)))
                 {
                     std::vector<net::ItemCount> items;
                     if (Read(was, items, m_readMs))
@@ -113,6 +221,8 @@ namespace game
                         ++m_reads;
                         coop.ClosedContainer(items);
                     }
+                    if (!m_itemScreen.Busy())
+                        npcs.StopTrading();
                 }
                 m_openRef = openRef;
                 m_nextLook = now;
@@ -128,7 +238,7 @@ namespace game
             {
                 TESObjectREFR* ref = LookupRef(refId);
                 std::vector<net::ItemCount> items;
-                if (IsLootable(ref) && Read(ref, items, m_readMs))
+                if (HostHolds(ref, npcs) && Read(ref, items, m_readMs))
                 {
                     ++m_reads;
                     coop.SetContainerContents(refId, items);
@@ -176,7 +286,7 @@ namespace game
         }
     }
 
-    void Containers::HostApply(coop::Coop& coop)
+    void Containers::HostApply(coop::Coop& coop, const Npcs& npcs)
     {
         for (coop::Coop::ItemChangeFrom& c : coop.TakeContainerChanges())
             m_hostChanges.push_back(std::move(c));
@@ -206,10 +316,14 @@ namespace game
                     continue;
                 std::vector<net::ItemCount> items;
                 TESObjectREFR* ref = LookupRef(key.second);
-                if (!IsLootable(ref) || !Read(ref, items, m_readMs))
+                if (!HostHolds(ref, npcs) || !Read(ref, items, m_readMs))
                     continue;
+                std::map<uint32_t, int64_t> takes;   // of an item in any condition, as PlanContainerTake takes them
                 for (const net::ItemCount* w : wants)
-                    if (w->count < 0 && CountOf(items, *w) < -w->count)
+                    if (w->count < 0)
+                        takes[w->item] -= w->count;
+                for (const auto& [item, count] : takes)
+                    if (coop::TotalOf(items, item) < count)
                         refused.insert(key);
             }
         }
@@ -219,7 +333,7 @@ namespace game
             TESObjectREFR* ref = LookupRef(c.change.ref);
             bool locker = IsGearLocker(c.change.ref);
             // a kind made while playing (the Co-op Teleporter, other mods' own) means something else here, or nothing
-            bool ok = IsLootable(ref) && IsItem(want.item) && !locker && !net::IsMadeWhilePlaying(want.item) &&
+            bool ok = HostHolds(ref, npcs) && IsItem(want.item) && !locker && !net::IsMadeWhilePlaying(want.item) &&
                 !refused.count({c.playerId, c.change.ref});
             if (ok && std::find(bodies.begin(), bodies.end(), c.change.ref) == bodies.end())
                 bodies.push_back(c.change.ref);
@@ -232,18 +346,31 @@ namespace game
                 refund.count = want.count;
             else if (want.count < 0)
             {
-                int32_t have = 0;
-                std::vector<net::ItemCount> items;
+                coop::ContainerTake plan;
+                std::vector<net::ItemCount> items, after;
                 if (ok && Read(ref, items, m_readMs))
-                    have = CountOf(items, want);
-                int32_t take = -want.count < have ? -want.count : have;
-                if (take > 0)
+                    plan = coop::PlanContainerTake(items, want);
+                else
+                    plan.missing = -want.count;
+                for (const net::ItemCount& remove : plan.removes)
                 {
-                    net::ItemCount taken = want;
-                    taken.count = -take;
-                    ChangeItemNow(ref, taken);
+                    ChangeItemNow(ref, remove);
+                    if (!remove.SameKind(want))
+                        LOG_INFO("Containers: %s took %08X at condition %d (mods %d) from %08X; the host's is at %d "
+                            "(mods %d), taken instead", coop.NameOf(c.playerId).c_str(), want.item, want.health,
+                            want.mods, c.change.ref, remove.health, remove.mods);
                 }
-                refund.count = -(-want.count - take);
+                if (plan.taken > 0 && Read(ref, after, m_readMs))
+                {
+                    int32_t stuck = coop::TotalOf(after, want.item) - (coop::TotalOf(items, want.item) - plan.taken);
+                    if (stuck > 0)
+                    {
+                        LOG_WARN("Containers: %d of %08X stayed in %08X when taken by kind; taken by item", stuck,
+                            want.item, c.change.ref);
+                        ChangeItemNow(ref, {want.item, -stuck, net::kNoCondition, 0});
+                    }
+                }
+                refund.count = -plan.missing;
             }
             else if (ok)
                 ChangeItemNow(ref, want);
@@ -261,10 +388,10 @@ namespace game
         for (uint32_t id : bodies)
         {
             std::vector<net::ItemCount> items;
-            if (TESObjectREFR* body = LookupRef(id); IsLootable(body) && Read(body, items, m_readMs))
+            if (TESObjectREFR* body = LookupRef(id); HostHolds(body, npcs) && Read(body, items, m_readMs))
             {
                 ++m_reads;
-                if (IsActor(body))
+                if (IsActor(body) && IsDead(body))
                     coop.SetBodyContents(id, items);
                 else
                     coop.SetContainerContents(id, items);
@@ -301,7 +428,8 @@ namespace game
                 uint32_t id = RefId(box);
                 if (net::IsMadeWhilePlaying(id) || IsGearLocker(id))
                     continue;
-                bool away = GetPose(box, it) && it.space != me.space && IsFarInterior(it.space);
+                bool away = GetPose(box, it) && it.space != me.space &&
+                    (IsFarInterior(it.space) || IsSecondWorld(it.space));
                 m_farBoxes += away;
                 byDistance.push_back({away ? 0.0f : DistanceToPlayer(box), id});
             }
@@ -458,8 +586,24 @@ namespace game
 
     void Containers::FriendLook(coop::Coop& coop, const Npcs& npcs, uint32_t now)
     {
+        if (m_itemScreen.Busy())
+            return;   // the box we view is the one its screen waits for
         TESObjectREFR* open = OpenContainer();
         bool isOpen = open != nullptr;
+        if (IsLivingActor(open))
+        {
+            // Our moves go to the host as with any box. What changes in the host's game meanwhile doesn't close the
+            // screen (the NPC uses its items as we look): the host gives back what couldn't be done
+            uint32_t npc = npcs.CopiedFromHost(RefId(open)) ? npcs.HostRefOf(RefId(open)) : 0;
+            coop.ViewContainer(npc, true);
+            std::vector<net::ItemCount> held;
+            if (npc && Read(open, held, m_readMs))
+            {
+                ++m_reads;
+                coop.LookAtContainer(held, false);
+            }
+            return;
+        }
         if (!open && m_closedToMatch)
         {
             TESObjectREFR* aimed = CrosshairRef();

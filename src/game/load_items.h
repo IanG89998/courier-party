@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace game
 {
@@ -14,4 +15,5 @@ namespace game
     // stale entry dropped, so the game makes the saved one afresh.
     bool InstallFreedFormGuard();
     uint32_t FreedFormsSkipped();
+    std::string LabFreedForms();   // lab builds only: frees a few forms and says whether the guard knows it
 }

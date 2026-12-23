@@ -3,6 +3,9 @@
 #pragma once
 
 #include "coop/given_rounds.h"
+#include "coop/health_bar.h"
+#include "coop/searches.h"
+#include "coop/replayed_lines.h"
 #include "coop/smoothing.h"
 #include "coop/ping.h"
 #include "coop/chat_history.h"
@@ -12,8 +15,10 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 struct NVSEInterface;
@@ -43,6 +48,7 @@ namespace game
     bool Wear(TESObjectREFR* ref, const net::WornItem& item);
     bool EquipPipBoyItemNow(TESObjectREFR* ref, TESForm* item, bool noUnequip);
     bool IsPastIntro();
+    bool IsQuestStageDone(uint32_t id, uint8_t stage);
     bool InDocMitchellsHouse();
     std::vector<std::string> LoadOrder();
     std::vector<std::string> LoadedMods();
@@ -90,17 +96,41 @@ namespace game
     void KeepActivations(bool on);
     std::vector<uint32_t> TakeActivations();
     bool UsedLikeActivator(const TESObjectREFR* ref);
-    uint32_t TakeDoorTrip();
+    net::HeadingTo TakeDoorTrip();
+    // the boat to the Fort: where a player is, and which player a companion follows (0: the host)
+    void BoatNeeds(std::function<bool(uint8_t, coop::Pose&)> poseOf, std::function<uint8_t(uint32_t)> leaderOf);
     uintptr_t CommandCode(const char* name);
     void SendQuestCommandsOf(std::function<bool(uint32_t)> hostRuns);
     std::vector<net::QuestCommand> TakeQuestCommands();
-    bool RunQuestCommand(const net::QuestCommand& command, const char** skipped);
+    // again: a stage already done runs once more, if the quest lets it
+    bool RunQuestCommand(const net::QuestCommand& command, const char** skipped, bool again = false);
+    void FinishFriendsSurgery(const net::QuestCommand& command);   // before the command itself is run
     void HoldPlayerEffects(bool on);
+    // While an object's script runs in a place our game only runs because a friend is there: what it does to "the
+    // player" (moves them, takes their controls, asks them something, saves) is that friend's, not our player's
+    class FriendsPlaceRun
+    {
+    public:
+        explicit FriendsPlaceRun(const TESObjectREFR* object);
+        ~FriendsPlaceRun();
+        FriendsPlaceRun(const FriendsPlaceRun&) = delete;
+        FriendsPlaceRun& operator=(const FriendsPlaceRun&) = delete;
+
+    private:
+        bool m_before;
+    };
     void UpdateOwnUseLock(uint32_t now, bool inConversation);
     bool OwnUseHoldsControls();
     bool SentByOwnUse(const TESObjectREFR* actor, bool take);
-    TESObjectREFR* TakeOwnUseTalk();
-    bool OpenConversation(TESObjectREFR* npc);
+    // the NPC our own use has talk to us, and the topic it starts with (0: its greeting)
+    TESObjectREFR* TakeOwnUseTalk(uint32_t& topic);
+    bool TakeSceneTalk();   // the conversation that opens now is with us: a scene that holds our player started it
+    // the host: someone's script starts a talk with "the player" where only a friend is; that friend's to have
+    struct FriendsTalk { uint32_t npc = 0, topic = 0; uint8_t patient = 0xFF; };
+    std::vector<FriendsTalk> TakeFriendsTalks();
+    bool OpenConversation(TESObjectREFR* npc, uint32_t topic = 0);
+    // what our own line has us use or go to, done once no menu is open
+    void DoLineUses(uint32_t now);
     void GiveBackOwnUseControls(const char* why);
     void ActivateAsPlayer(TESObjectREFR* ref);
     bool LabActivate(TESObjectREFR* ref);
@@ -108,6 +138,19 @@ namespace game
     void ScreenFromHost(bool on);
     // friends: whether the host's game runs this NPC (scripts here don't kill those)
     void HostRunsNpc(bool (*runs)(const TESObjectREFR* npc));
+    // friends: NPCs the host runs are hurt and killed by its game only, and their death reaches their scripts here
+    // when it is a death there too. Each frame: our refs of them, and whether they are dead there
+    bool InstallHostNpcGuards();
+    void SetHostNpcs(bool friendGame, const std::vector<std::pair<uint32_t, bool>>& npcs);
+    bool HostRunsActor(TESObjectREFR* actor);
+    // while one lives, health and deaths the mod sets go through
+    struct ModsOwnHurt
+    {
+        ModsOwnHurt();
+        ~ModsOwnHurt();
+        ModsOwnHurt(const ModsOwnHurt&) = delete;
+        ModsOwnHurt& operator=(const ModsOwnHurt&) = delete;
+    };
     // tests: a console kill, the player as killer, done here alone even on an NPC the host runs
     bool LabKillHere(TESObjectREFR* npc);
     void SkipIntroPopups(bool on, const std::vector<std::string>& loadOrder);
@@ -135,16 +178,45 @@ namespace game
     void SetUpGearLockers(const std::vector<std::string>& loadOrder);
     bool IsGearLocker(uint32_t ref);
     void UpdateRewardBoxes(bool host);
-    std::vector<net::PlayerCommand> GearForJoiner();
-    void ReplayingOthersLine(bool on);
+    void UpdateRoomLocker();
+    void ReplayingOthersLine(bool on, uint8_t player = 0xFF);
+    std::vector<net::PlayerCommand> GearForJoiner(uint8_t joiner);
+
+    // Places where a guard takes weapons (coop/searches.h). <used>: the door, or the guard spoken to.
+    struct PlayerCommandFor { uint8_t player; net::PlayerCommand command; };
+    void SearchTurn(const TESObjectREFR* used, uint8_t player);
+    // the player a guard is to search now, or <otherwise>
+    uint8_t SearchGreets(const TESObjectREFR* guard, uint8_t otherwise);
+    void OwnSearchUse(const TESObjectREFR* used);                      // our player's
+    void OthersSearchUse(const TESObjectREFR* used, uint8_t player);   // another player's, about to run here
+    void OwnSearchTold(uint32_t form, uint32_t var, uint64_t bits);    // the host's game set this variable here
+    void ReplayFor(uint8_t player);   // whose use or line runs here until the next call
+    void SearchJoined(uint8_t player);
+    void SearchVarsAsked(uint8_t player);
+    std::vector<net::PlayerCommand> SearchGearBack();   // everything a player's own search lockers still hold
+    void SearchesLoaded();
+    std::vector<coop::Searches::Saved> SearchesToSave();
+    bool RestoreSearch(const coop::Searches::Saved& s);
+    void UpdateSearches(uint32_t now, const std::vector<uint8_t>& friends, std::vector<PlayerCommandFor>& commands,
+        std::vector<std::pair<uint8_t, net::ScriptVar>>& vars);
     // the host's game runs a friend's dialogue line: "player" in it is that friend's stand-in, and what it does to
     // the player (items, perks, notes, factions) goes to the friend's game instead (dialogue.cpp)
     void LineSpeakerStandIn(TESObjectREFR* standIn);
+    // the host's game: who said a line to this NPC (coop::DoctorPatients::kHost: we did). A doctor's cure and its
+    // screen effects go to that player's game
+    void SpokeWith(const TESObjectREFR* npc, uint8_t player);
+    void ForgetPatients();
+    struct PatientCommand { uint8_t player; net::PlayerCommand command; };
+    std::vector<PatientCommand> TakePatientCommands();
     std::vector<net::PlayerCommand> TakeLineCommands();
     void LookAtQuestsNow();   // the host's game: send quest changes at the next frame, not within a second
     void RemoveAllItems(TESObjectREFR* ref);
     bool AddAndEquip(TESObjectREFR* ref, uint32_t formId, coop::GivenRounds* given = nullptr);
+#ifdef NVCOOP_LAB
+    bool LabTake(uint32_t formId);   // our player gets one and uses it, a drug too
+#endif
     void RemoveItem(TESObjectREFR* ref, uint32_t formId);
+    void EquipOwn(TESObjectREFR* ref, uint32_t formId);   // an item it carries, or nothing happens
     struct MyAttack
     {
         uint8_t shots = 0;
@@ -187,6 +259,9 @@ namespace game
     std::string MessageText();
     bool SetMessageText(const std::string& text);
     bool SetMessageButton(int index, const std::string& label);
+#ifdef NVCOOP_LAB
+    bool LabPressMessage(int index);   // the open message box's button, from 0, as if clicked
+#endif
     void OpenLoadMenu();
     void QuitGame();
     bool RunInBackground(bool on);
@@ -229,6 +304,8 @@ namespace game
     void KillByPlayer(TESObjectREFR* ref);
     bool AiThreadsRunning();
     uint16_t LimbsGone(TESObjectREFR* ref);
+    uint16_t GoneLimbsMask(TESObjectREFR* ref);
+    const char* LimbNode(TESObjectREFR* actor, int limb);
     void SetMaxHealth(TESObjectREFR* ref, float health);
     std::vector<TESObjectREFR*> MapMarkers();
     bool CanTravelTo(const TESObjectREFR* marker);
@@ -258,7 +335,15 @@ namespace game
     void Resurrect(TESObjectREFR* ref);
     void NoteMadeCharacters(const std::vector<uint32_t>& refIds);
     bool RunConsoleLine(const char* line, TESObjectREFR* on = nullptr);
+    // the actor's fight picks this target whatever the game would pick, until told nullptr
+    void KeepTarget(uint32_t actor, TESObjectREFR* target);
+    void KeepNoTargets();
+    bool InstallKeptTargets();
+    int Senses(TESObjectREFR* actor, TESObjectREFR* who);   // 1: it has them in sight, 2: it has noticed them
     std::string Evaluate(const char* expression, TESObjectREFR* on = nullptr);
+#ifdef NVCOOP_LAB
+    void LabRunScripts(int ms);   // a tiny script through the game's script runner, over and over
+#endif
     std::vector<uint32_t> SavedMadeCharacters();
     // " FF0013A2 (flags 0004050A, cell 000DEA7D, base FF0013A1 type 2A)" for each, or " FF0013A2 (gone)": for the log around a load
     std::string DescribeRefs(const std::vector<uint32_t>& ids);
@@ -299,15 +384,19 @@ namespace game
     void LevelUpNote(int action);
     bool InMenu();
     bool MenuOpen(uint32_t menu);   // is this menu id in the menu stack
+    // the factions an actor is in and its rank in each (below 0: taken out of it): its base's (or its template's, when
+    // the base takes factions from it) with the reference's own changes on top
+    std::map<uint32_t, int> Factions(TESObjectREFR* ref);
 #ifdef NVCOOP_LAB
     bool OnlyPauseMenuUp();         // tests: the pause menu is the only menu up
-    // tests: the factions an actor is in, as "<faction hex>:<rank>" separated by commas, sorted: its base's (or
-    // its template's, when the base takes factions from it) with the reference's own changes on top
+    // tests: the factions an actor is in, as "<faction hex>:<rank>" separated by commas, sorted
     std::string LabFactions(TESObjectREFR* ref);
     uint32_t LabTemplate(TESObjectREFR* ref);
+    bool LabLook(TESObjectREFR* ref);   // tests: our player looks at it
+    bool LabGrab(TESObjectREFR* ref);   // tests: our player carries it, as with the grab key held down
 #endif
     bool IsKeyPressed(int key);
-    bool OpenChat();
+    bool OpenChat(const std::string& prompt = "Say: ");
     bool ChatTyping();
     void CancelChat();
     bool KeyDown(int key);
@@ -330,9 +419,11 @@ namespace game
         TESObjectREFR* who = nullptr;
         std::string text;
         bool downed = false;
+        coop::HealthBar health;
     };
     void ShowFriendMarkers(const std::vector<FriendMark>& friends);
     void ShowReviveBar(const std::string& text);
+    void ShowRecordingSign(bool on);
     void HideTalkPromptOnFriends();
     bool IsStandIn(const TESObjectREFR* ref);
     bool InstallAllyDetectionSkip();
@@ -365,6 +456,10 @@ namespace game
     void SetSpeedMult(TESObjectREFR* actor, int mult);
     float CachedRunSpeed(TESObjectREFR* actor);
     std::vector<std::string> ModAnimFiles(TESObjectREFR* actor);
+#ifdef NVCOOP_LAB
+    float LabHeadHeight(TESObjectREFR* actor);   // its head bone above its feet: about 110 standing, under 40 lying
+    std::string LabPlaying(TESObjectREFR* actor);   // the animation files it plays, with their states
+#endif
     void SetAnimOverride(TESObjectREFR* actor, const std::string& path, bool on);
     float DistanceToPlayer(const TESObjectREFR* ref);
     bool InLoadingScreen();
@@ -446,6 +541,10 @@ namespace game
     void ChangeItemNow(TESObjectREFR* ref, const net::ItemCount& kind);
     bool IsItem(uint32_t formId);
     bool IsLootable(TESObjectREFR* ref);
+    // the container screen's modes: a box or body, stealing or pickpocketing, a companion's items
+    constexpr int kScreenLoot = 1, kScreenSteal = 2, kScreenCompanion = 3;
+    // asks the game to open the container screen on ref, as its own uses do
+    void OpenContainerScreen(TESObjectREFR* ref, int mode);
 
     struct QuestInfo
     {
@@ -477,7 +576,21 @@ namespace game
     struct EnableChange { uint32_t ref; bool enabled; };
     std::vector<EnableChange> TakeEnables();
     void SetEnabled(TESObjectREFR* ref, bool enabled);
+#ifdef NVCOOP_LAB
+    void LabFollowerGuard(bool on);
+    // tests: leader leads an NPC that is gone. Then "off": both are switched off, leader first; "on": only next is; "ai":
+    // neither, the game's AI comes upon it
+    std::string LabLostFollower(TESObjectREFR* leader, TESObjectREFR* next, const std::string& how);
+#endif
+    // Like SetEnabled, but also for a reference with an enable parent, which the Disable and Enable commands refuse.
+    void ForceEnabled(TESObjectREFR* ref, bool enabled);
     bool InDialogue();
+    // Before our player is moved: true once no talk is open, else the talk is closed first. The game doesn't expect its
+    // talk screen to be open while the player goes elsewhere, and crashed.
+    bool EndTalkToTravel(uint32_t now);
+#ifdef NVCOOP_LAB
+    void LabTalkTravel(bool on);   // tests: off moves our player out of an open talk, as before
+#endif
     int32_t PlayerXp();
     int32_t PlayerKarma();
     void GiveXp(int32_t xp);
@@ -501,6 +614,7 @@ namespace game
         int response = 0;
     };
     Spoken SpokenNow();
+    uint32_t DialogueTopic();   // the open conversation's topic, also before anything of it is said
     bool IsTalking(const TESObjectREFR* actor);
     bool InstallSayHooks();
     int KeepVatsAtFullSpeed();
@@ -520,6 +634,8 @@ namespace game
     bool IsPlaying(Sound& sound);
     void EndSubtitle(const std::string& text);
     bool SaidForOthers(const TESObjectREFR* speaker, const void* info);
+    std::vector<coop::ReplayedLine> ReplayedLinesToSave();
+    void RestoreReplayedLine(const coop::ReplayedLine& line);
     struct RadioLineStart
     {
         uint32_t station = 0, info = 0, part = 0;
@@ -545,6 +661,13 @@ namespace game
     // inside the line's ifs; the host's game runs the rest (dialogue.cpp)
     enum class FriendPart { Nothing, Some, Unreadable };
     FriendPart FriendPartOf(void* info, bool onEnd, std::vector<uint8_t>& data, int& kept, int& dropped);
+    // the game's own steps for a line said (marked said, so a line said once isn't said again) without its script
+    void RunWithoutScript(void* info, bool onEnd, const std::function<void()>& run);
+    // a line said to another player: marks it said here too (only a line said once that has a script: a greeting
+    // that changes nothing is for each player to hear), and makes known the topics it lists
+    void HeardSaid(void* info);
+    bool MattersToOthers(void* info);   // HeardSaid does something for it
+    bool MoreToSay();   // the conversation screen's line has a response still to come
     bool RunWithScriptData(void* info, bool onEnd, std::vector<uint8_t>& data, const std::function<void()>& run);
     std::string FindLabLine(const char* kind, int skip);
     void Greet(TESObjectREFR* actor);
@@ -555,6 +678,8 @@ namespace game
     std::string QuestName(uint32_t id);
     size_t DetachQuestScripts(bool (*accept)(uint32_t id, const void* context), const void* context);
     size_t PutBackQuestScripts();
+    // The quests that run in each player's own game: the screen effects their scripts start and end are that player's
+    void NoteOwnQuests(bool (*isOwn)(uint32_t id, const void* context), const void* context);
     std::vector<std::pair<uint32_t, double>> QuestVariables(uint32_t id);
     void* SwapQuestScript(uint32_t id, void* script);
     void* QuestScript(uint32_t id);
@@ -574,17 +699,22 @@ namespace game
     WorldItem ReadWorldItem(TESObjectREFR* ref);
     bool IsThere(const WorldItem& item);
     TESObjectREFR* TopEnableParent(TESObjectREFR* ref);
+    // on is what its enable parent asks for now (true when it has none)
+    bool EnableParentWantsOn(TESObjectREFR* ref);
     struct Condition { uint8_t health = net::kNoCondition; uint8_t mods = 0; };
     Condition ItemCondition(TESObjectREFR* ref);
     TESObjectREFR* PlaceItem(uint32_t base, int count, float x, float y, float z, uint8_t health = net::kNoCondition,
         uint8_t mods = 0);
     void MoveItem(TESObjectREFR* ref, float x, float y, float z, float rx, float ry, float rz);
     uint32_t GrabbedItem();
+    void LetGoOfGrab();   // our player drops what it carries
     void RemoveWorldItem(TESObjectREFR* ref);
     struct Hit { uint32_t targetRef; uint32_t attackerRef; float damage; bool killed; };
     std::vector<Hit> TakeHits();
+    std::vector<Hit> TakeSeenHits();   // every hit since the last call, whoever made it
     void ApplyHit(TESObjectREFR* target, TESObjectREFR* by, float damage);
     uint32_t CombatTarget(TESObjectREFR* actor);
+    int WouldAttack(TESObjectREFR* npc, TESObjectREFR* target);   // the game's own GetShouldAttack; -1: can't be asked
     void ForceTarget(TESObjectREFR* actor, TESObjectREFR* target);
     bool IsGeneric(TESObjectREFR* actor);
     TESObjectREFR* PlaceExtraEnemy(TESObjectREFR* like, TESObjectREFR* target);

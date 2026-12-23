@@ -12,6 +12,7 @@ namespace coop
         AsUsual,
         NotHere,
         OursAlone,
+        TheirsAlone,   // not done here, sent to the friends
     };
     struct UseCommandFacts
     {
@@ -22,11 +23,18 @@ namespace coop
         bool opensScreen = false;
         bool ownUse = false;
         bool friendGame = false;
+        bool friendsPlace = false;   // the script's object is where our game only runs because a friend is there
+        bool kills = false;
     };
     inline UseCommand ForUse(const UseCommandFacts& f)
     {
         if (f.replaying)
             return f.onOurPlayer || f.screenOrControls || f.opensScreen ? UseCommand::NotHere : UseCommand::AsUsual;
+        // the friend who is there sees and feels it: their game does the rest itself, but takes these from the host
+        if (f.friendsPlace && f.screenOrControls)
+            return UseCommand::TheirsAlone;
+        if (f.friendsPlace && (f.opensScreen || (f.onOurPlayer && f.kills)))
+            return UseCommand::NotHere;
         if (f.ownUse && f.screenOrControls && (!f.friendGame || f.controls))
             return UseCommand::OursAlone;
         return UseCommand::AsUsual;
@@ -36,6 +44,33 @@ namespace coop
     {
         return replaying ? UseCommand::NotHere : ownUse ? UseCommand::OursAlone : UseCommand::AsUsual;
     }
+
+    // An Activate in another player's line, or in a script that line sets off. The line's player "using" something runs
+    // its script here (the world is the host's); what the use itself does (through a door, into a box) is theirs.
+    enum class LineActivate
+    {
+        AsUsual,
+        ScriptHere,
+        InTheirGame,
+    };
+    struct LineActivateFacts
+    {
+        bool othersLine = false;
+        bool byThem = false;
+        bool runsScript = false;
+        bool activator = false;
+    };
+    inline LineActivate ForLineActivate(const LineActivateFacts& f)
+    {
+        if (!f.othersLine || !f.byThem)
+            return LineActivate::AsUsual;
+        return f.runsScript ? LineActivate::ScriptHere : f.activator ? LineActivate::AsUsual : LineActivate::InTheirGame;
+    }
+
+    // A script starts a conversation with the player on a topic of its own: the topic to open it with. None for the
+    // greeting, which an ordinary use of the NPC opens.
+    constexpr uint32_t kGreetingTopic = 0x000000C8;
+    inline uint32_t OwnTopic(uint32_t topic, bool isTopic) { return isTopic && topic != kGreetingTopic ? topic : 0; }
 
     constexpr uint16_t kBlockOnActivate = 2;
     inline bool ScriptHasBlock(const uint8_t* data, size_t size, uint16_t blockType)
@@ -76,11 +111,16 @@ namespace coop
         bool hostQuest = false;
         bool replaying = false;
         bool sentAsUse = false;
+        bool hostNpcs = false;     // from a script on an NPC the host runs
+        bool onActivate = false;   // in its OnActivate block
     };
     inline QuestCommandHere ForQuestCommand(const QuestCommandFacts& f)
     {
         if (!f.friendGame || f.oursOrLine || !f.hostQuest)
             return QuestCommandHere::AsUsual;
+        // the host's own copy of that script decides, but our player's use of the NPC happens only here
+        if (f.hostNpcs && !f.onActivate)
+            return QuestCommandHere::NotHere;
         return f.replaying || f.sentAsUse ? QuestCommandHere::NotHere : QuestCommandHere::ToHost;
     }
 

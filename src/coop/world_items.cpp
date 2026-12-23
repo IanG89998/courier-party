@@ -35,6 +35,55 @@ namespace coop
         }
         m_host[host.ref] = host;
         m_heardAt[host.ref] = now;
+        m_boundAt.erase(host.ref);
+    }
+
+    FriendItems::Drop* FriendItems::WaitingDrop(uint32_t ourRef)
+    {
+        for (auto& [seq, d] : m_waiting)
+            if (d.ref == ourRef)
+                return &d;
+        return nullptr;
+    }
+
+    void FriendItems::Forget(uint32_t ourRef)
+    {
+        m_own.erase(ourRef);
+        m_ledUntil.erase(ourRef);
+        m_holding.erase(ourRef);
+        m_landing.erase(ourRef);
+        m_followed.erase(ourRef);
+    }
+
+    void FriendItems::Dropped(uint32_t seq, uint32_t hostRef, uint32_t now)
+    {
+        auto it = m_waiting.find(seq);
+        if (it == m_waiting.end())
+            return;
+        Drop& d = it->second;
+        if (!hostRef)
+        {
+            d.refused = true;   // the next look gives it back, unless our player has picked it up by then
+            return;
+        }
+        if (d.taken)
+        {
+            // picked up again before the host's game had it: that pick-up can be sent now
+            d.take.ref = hostRef;
+            m_lateTakes.push_back(d.take);
+            m_copies[hostRef] = 0;
+            m_takenAt[hostRef] = now;
+        }
+        else if (d.ref)
+        {
+            m_copies[hostRef] = d.ref;
+            m_boundAt[hostRef] = now;
+            Forget(d.ref);
+            Own& o = m_own[d.ref];
+            o.sent = {d.drop.x, d.drop.y, d.drop.z, d.drop.rx, d.drop.ry, d.drop.rz};
+            o.movedAt = o.looseAt = now;
+        }
+        m_waiting.erase(it);
     }
 
     void FriendItems::Made(uint32_t hostRef, uint32_t ourRef)
@@ -49,14 +98,16 @@ namespace coop
             // under this ID isn't this copy's, and would make it look like our own drop
             m_removed.erase(ourRef);
             m_taken.erase(ourRef);
-            m_dropped.erase(ourRef);
-            m_own.erase(ourRef);
-            m_holding.erase(ourRef);
-            m_followed.erase(ourRef);
+            Forget(ourRef);
+            if (Drop* d = WaitingDrop(ourRef))
+                d->ref = 0;
             m_goneHere.erase(ourRef);
             m_switchedOn.erase(ourRef);
             const net::ItemState& host = m_host[hostRef];
             m_seen[ourRef] = {true, host.count, host.base, false, PoseOf(host), false, host.health, host.mods};
+            // the host's may still be falling: ours goes where it comes to rest
+            m_followed[ourRef] = {m_heardAt[hostRef], PoseOf(host), 0};
+            m_landing.insert(ourRef);
         }
     }
 
@@ -82,7 +133,10 @@ namespace coop
         m_heardAt.clear();
         m_copies.clear();
         m_seen.clear();
-        m_dropped.clear();
+        m_waiting.clear();
+        m_boundAt.clear();
+        m_lateTakes.clear();
+        m_ledUntil.clear();
         m_removed.clear();
         m_taken.clear();
         m_switchedOn.clear();
@@ -90,6 +144,7 @@ namespace coop
         m_parentGaps.clear();
         m_own.clear();
         m_holding.clear();
+        m_landing.clear();
         m_followed.clear();
         m_inventory.clear();
         m_inventoryBefore.clear();
@@ -124,7 +179,7 @@ namespace coop
     ItemActions FriendItems::Look(const std::vector<LocalItem>& local, bool sameArea, uint32_t now)
     {
         ItemActions out;
-        struct TakeSeen { uint32_t ourRef; uint32_t copyOf; net::ItemTake take; };
+        struct TakeSeen { uint32_t ourRef; uint32_t copyOf; net::ItemTake take; Drop* drop = nullptr; };
         struct DropSeen { uint32_t ref; net::ItemDrop drop; };
         std::vector<TakeSeen> takes;
         std::vector<DropSeen> drops;
@@ -139,10 +194,7 @@ namespace coop
             if (l.present && (m_removed.erase(l.ref) + m_taken.erase(l.ref)) > 0)
             {
                 m_seen.erase(l.ref);
-                m_dropped.erase(l.ref);
-                m_own.erase(l.ref);
-                m_holding.erase(l.ref);
-                m_followed.erase(l.ref);
+                Forget(l.ref);
                 if (auto c = hostOf.find(l.ref); c != hostOf.end())
                 {
                     m_copies[c->second] = 0;
@@ -178,6 +230,19 @@ namespace coop
                 }
             }
 
+            if (Drop* d = hostRef ? nullptr : WaitingDrop(l.ref))
+            {
+                // our own drop, lying where our player let it fall: the host's game has yet to say which item it is there
+                if (l.present && l.base == d->drop.base)
+                    continue;
+                if (!l.present && wasPresent && l.nearMe)
+                    takes.push_back({l.ref, 0, {0, was->second.base, was->second.count, was->second.health,
+                        was->second.mods}, d});
+                else
+                    d->ref = 0;
+                if (!l.present)
+                    continue;
+            }
             if (wasPresent && !l.present && l.nearMe && hostRef && !l.movable && !m_removed.count(l.ref))
             {
                 takes.push_back({l.ref, copy != hostOf.end() ? hostRef : 0,
@@ -230,15 +295,26 @@ namespace coop
                 // game knows its ID, so it stays here, unsent
                 if (net::IsMadeWhilePlaying(l.base))
                     continue;
-                if (m_started && l.nearMe && !m_dropped.count(l.ref))
-                    drops.push_back({l.ref, {l.base, l.count, l.x, l.y, l.z, l.health, l.mods, m_myPlace}});
+                if (m_started && l.nearMe)
+                    drops.push_back({l.ref, {l.base, l.count, l.x, l.y, l.z, l.health, l.mods, m_myPlace, l.rx, l.ry,
+                        l.rz}});
                 else
                     out.remove.push_back(l.ref);
                 continue;
             }
             auto host = m_host.find(hostRef);
             if (host == m_host.end())
+            {
+                // the host's game placed our drop but never showed it (gone again at once): ours goes too
+                auto bound = m_boundAt.find(hostRef);
+                if (bound != m_boundAt.end() && now - bound->second > kHostItemStaleMs)
+                {
+                    out.remove.push_back(l.ref);
+                    m_copies.erase(hostRef);
+                    m_boundAt.erase(bound);
+                }
                 continue;
+            }
             const net::ItemState& h = host->second;
             if (!h.present)
             {
@@ -252,19 +328,29 @@ namespace coop
             uint32_t word = m_heardAt[hostRef];
             if (now - word > kHostItemStaleMs)
             {
-                m_own.erase(l.ref);
-                m_holding.erase(l.ref);
+                Forget(l.ref);
                 continue;
             }
 
+            if (h.held)
+            {
+                out.letGo |= l.held;
+                m_own.erase(l.ref);
+                m_ledUntil.erase(l.ref);
+            }
+            const ItemPose hosts = PoseOf(h);
+            const bool off = mine.Differs(hosts, kItemMoveDistance, kItemTurnAngle);
             auto own = m_own.find(l.ref);
-            bool fresh = own == m_own.end() && (l.held || (was != m_seen.end() && was->second.present && m_started &&
-                sameArea && !l.following && (!l.movable || l.nearMe || was->second.nearMe) &&
-                mine.Differs(was->second.pose, kItemMoveDistance, kItemTurnAngle)));
+            // our player took hold of it, or pushed it away from where it lay in both games
+            bool fresh = own == m_own.end() && !h.held && (l.held || (l.byMe && was != m_seen.end() &&
+                was->second.present && m_started && sameArea && !l.following && off &&
+                !was->second.pose.Differs(hosts, kItemMoveDistance, kItemTurnAngle)));
             if (fresh)
             {
                 own = m_own.emplace(l.ref, Own{}).first;
+                own->second.looseAt = now;
                 m_followed.erase(l.ref);
+                m_ledUntil.erase(l.ref);
             }
             if (own != m_own.end())
             {
@@ -272,6 +358,8 @@ namespace coop
                 bool changed = fresh || mine.Differs(o.sent, kItemNudge, kItemNudgeAngle);
                 if (changed || l.held)
                     o.movedAt = now;
+                if (l.held)
+                    o.looseAt = now;
                 if (changed || l.held != o.held || (l.held && now - o.sentAt >= kHeldResendMs))
                 {
                     out.moved.push_back({hostRef, mine.x, mine.y, mine.z, mine.rx, mine.ry, mine.rz, l.held});
@@ -279,29 +367,57 @@ namespace coop
                     o.held = l.held;
                     o.sentAt = now;
                 }
-                if (!l.held && now - o.movedAt >= kOwnItemMs)
+                if (!l.held && (now - o.movedAt >= kOwnItemMs || now - o.looseAt >= kMaxLooseMs))
+                {
                     m_own.erase(own);
+                    m_ledUntil[l.ref] = now;
+                }
                 m_holding.erase(l.ref);
+                m_landing.erase(l.ref);
                 continue;
+            }
+            if (auto led = m_ledUntil.find(l.ref); led != m_ledUntil.end())
+            {
+                if (off && static_cast<int32_t>(word - led->second) < static_cast<int32_t>(kLedWordMs))
+                    continue;
+                m_ledUntil.erase(led);
             }
 
             auto followed = m_followed.find(l.ref);
-            bool newWord = followed == m_followed.end() || followed->second != word;
+            const bool hostMoved = followed == m_followed.end() ||
+                hosts.Differs(followed->second.to, kItemNudge, kItemNudgeAngle);
+            // another place is news too: two words can come within one millisecond
+            bool newWord = followed == m_followed.end() || followed->second.word != word || hostMoved;
             float dx = l.x - h.x, dy = l.y - h.y, dz = l.z - h.z;
-            float off = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (!l.following && !l.movable && off > 2 * kItemMoveDistance)
+            float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!l.following && !l.movable && distance > 2 * kItemMoveDistance)
                 out.differ.push_back({DesyncKind::Item, hostRef, DesyncAspect::Place,
-                    std::to_string(static_cast<int>(off)) + " units from the host's"});
-            if (newWord && (h.held || m_holding.count(l.ref) ||
-                mine.Differs(PoseOf(h), kItemMoveDistance, kItemTurnAngle)))
+                    std::to_string(static_cast<int>(distance)) + " units from the host's"});
+            // a carried or thrown item rolls on after its last word of moving: until two words agree on its place it
+            // goes to exactly there, not only near it
+            const bool landing = m_landing.count(l.ref) != 0;
+            if (newWord && landing && !hostMoved)
+                m_landing.erase(l.ref);
+            if (newWord && (h.held || m_holding.count(l.ref) || off ||
+                (landing && (hostMoved || mine.Differs(hosts, kItemNudge, kItemNudgeAngle)))))
             {
-                out.move.push_back({l.ref, h.x, h.y, h.z, h.rx, h.ry, h.rz, h.held});
-                m_followed[l.ref] = word;
+                Follow& f = m_followed[l.ref];
+                if (h.held || hosts.Differs(f.to, kItemNudge, kItemNudgeAngle))
+                    f.tries = 0;
+                f.to = hosts;
+                f.word = word;
+                if (f.tries++ < kMaxFollowTries)
+                    out.move.push_back({l.ref, h.x, h.y, h.z, h.rx, h.ry, h.rz, h.held});
             }
+            else if (!off && !l.following && followed != m_followed.end())
+                followed->second.tries = 0;
             if (h.held)
+            {
                 m_holding.insert(l.ref);
-            else
-                m_holding.erase(l.ref);
+                m_landing.erase(l.ref);
+            }
+            else if (m_holding.erase(l.ref))
+                m_landing.insert(l.ref);
         }
 
         for (auto it = m_host.begin(); it != m_host.end();)
@@ -343,6 +459,14 @@ namespace coop
         {
             if (looked.find(ref) != looked.end())
                 continue;
+            if (Drop* d = WaitingDrop(ref))
+            {
+                if (sameArea && seen.present && seen.nearMe)
+                    takes.push_back({ref, 0, {0, seen.base, seen.count, seen.health, seen.mods}, d});
+                else
+                    looked[ref] = seen;
+                continue;
+            }
             uint32_t hostRef = 0;
             if (!net::IsMadeWhilePlaying(ref))
                 hostRef = ref;
@@ -393,12 +517,23 @@ namespace coop
             int32_t& room = takeRoom[t.take.base];
             if (judged && room < t.take.count)
             {
+                if (t.drop)
+                    t.drop->ref = 0;
                 out.notTaken.push_back(t.take);
                 if (t.copyOf && looked.find(t.ourRef) == looked.end())
                     m_copies.erase(t.copyOf);
                 continue;
             }
             room -= t.take.count;
+            if (t.drop)
+            {
+                // the host's game is told once it has said which item this is there
+                t.drop->ref = 0;
+                t.drop->taken = true;
+                t.drop->take = t.take;
+                m_taken.insert(t.ourRef);
+                continue;
+            }
             out.takes.push_back(t.take);
             Taken(t.ourRef, t.copyOf);
             if (m_takenAt.size() > kMaxKnownItems)
@@ -408,18 +543,36 @@ namespace coop
         for (const DropSeen& d : drops)
         {
             int32_t& room = dropRoom[d.drop.base];
-            out.remove.push_back(d.ref);
             if (judged && room < d.drop.count)
             {
+                out.remove.push_back(d.ref);
                 out.notDropped.push_back(d.drop);
                 continue;
             }
             room -= d.drop.count;
+            // it stays where it lies: once the host's game has placed its own, ours is the copy of that
             out.drops.push_back(d.drop);
-            m_dropped.insert(d.ref);
+            out.drops.back().seq = ++m_lastDrop;
+            m_waiting[m_lastDrop] = {d.ref, out.drops.back()};
         }
-        for (auto it = m_dropped.begin(); it != m_dropped.end();)
-            it = looked.find(*it) != looked.end() ? std::next(it) : m_dropped.erase(it);
+        for (auto it = m_waiting.begin(); it != m_waiting.end();)
+        {
+            const Drop& d = it->second;
+            if (!d.refused)
+            {
+                ++it;
+                continue;
+            }
+            if (!d.taken)
+            {
+                if (d.ref)
+                    out.remove.push_back(d.ref);
+                out.refunds.push_back({d.drop.base, d.drop.count, d.drop.health, d.drop.mods});
+            }
+            it = m_waiting.erase(it);
+        }
+        out.takes.insert(out.takes.end(), m_lateTakes.begin(), m_lateTakes.end());
+        m_lateTakes.clear();
         for (uint32_t ref : out.remove)
             m_removed.insert(ref);
         if (m_taken.size() > kMaxKnownItems)
@@ -430,6 +583,8 @@ namespace coop
                 m_removed.erase(it);
         for (auto it = m_own.begin(); it != m_own.end();)
             it = looked.find(it->first) != looked.end() ? std::next(it) : m_own.erase(it);
+        for (auto it = m_ledUntil.begin(); it != m_ledUntil.end();)
+            it = looked.find(it->first) != looked.end() ? std::next(it) : m_ledUntil.erase(it);
         for (auto it = m_holding.begin(); it != m_holding.end();)
             it = looked.find(*it) != looked.end() ? std::next(it) : m_holding.erase(it);
         for (auto it = m_goneHere.begin(); it != m_goneHere.end();)

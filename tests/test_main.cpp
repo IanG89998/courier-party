@@ -1,12 +1,28 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+
 #include "coop/coop.h"
+#include "coop/mark_files.h"
+#include "coop/marks.h"
+#include "coop/recorder.h"
+#include "coop/video.h"
+#include "coop/shared_clock.h"
 #include "log.h"
+#include "game/bounded_turn.h"
+#include "game/hook_code.h"
 #include "coop/objects.h"
 #include "coop/activator_uses.h"
+#include "coop/host_npcs.h"
+#include "coop/trigger_quests.h"
+#include "coop/player_sets.h"
 #include "coop/locks.h"
 #include "coop/greetings.h"
 #include "coop/copy_kill.h"
+#include "coop/held_spot.h"
+#include "coop/kept_off.h"
 #include "coop/copy_revive.h"
 #include "coop/parked_actors.h"
 #include "coop/levelled_roll.h"
@@ -19,26 +35,45 @@
 #include "coop/voice.h"
 #include "coop/progress.h"
 #include "coop/quests.h"
+#include "coop/fort_boat.h"
+#include "coop/surgery.h"
+#include "coop/scripted_holds.h"
 #include "coop/sha256.h"
 #include "coop/shot_counter.h"
 #include "coop/vats_feel.h"
 #include "coop/face_tone.h"
 #include "coop/clock.h"
+#include "coop/floor_check.h"
 #include "coop/steer.h"
+#include "coop/trail.h"
 #include "coop/chat_history.h"
 #include "coop/talk_log.h"
 #include "coop/rtm_ini.h"
 #include "coop/ui_xml.h"
+#include "coop/health_bar.h"
 #include "coop/call_scan.h"
+#include "coop/disguise.h"
+#include "coop/video_room.h"
 #include "config.h"
 #include "coop/item_stacks.h"
 #include "coop/gear_lockers.h"
+#include "coop/player_scenes.h"
+#include "coop/searches.h"
+#include "coop/saves.h"
+#include "coop/replayed_lines.h"
 #include "coop/given_rounds.h"
 #include "coop/inventory_gate.h"
+#include "coop/item_screen.h"
 #include "coop/holds.h"
 #include "coop/container_guard.h"
 #include "coop/far_area.h"
+#include "coop/other_worlds.h"
 #include "coop/npc_share.h"
+#include "coop/doctors.h"
+#include "coop/bodyguards.h"
+#include "coop/implants.h"
+#include "coop/line_answers.h"
+#include "coop/party_items.h"
 #include "coop/party_perks.h"
 #include "dev/inspect_text.h"
 #include "dev/lab_channel.h"
@@ -56,8 +91,12 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <string>
+#include <chrono>
+#include <algorithm>
 #include <thread>
 #include <atomic>
 #include <set>
@@ -65,6 +104,8 @@
 #include <map>
 #include <tuple>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -101,6 +142,183 @@ namespace
         return port == 27960 ? 27961 : port;
     }
     const uint16_t kTestPort = TestPort();
+
+    // The rows this process owns in one of Windows' socket tables.
+    template <typename Table, typename Row, typename Get>
+    std::vector<Row> OwnSockets(Get get)
+    {
+        std::vector<Row> out;
+        std::vector<uint64_t> buffer(8192);
+        DWORD bytes = 0, result = 0;
+        for (int i = 0; i < 5; ++i)
+        {
+            bytes = static_cast<DWORD>(buffer.size() * sizeof(uint64_t));
+            result = get(buffer.data(), &bytes);
+            if (result != ERROR_INSUFFICIENT_BUFFER)
+                break;
+            buffer.resize(bytes / sizeof(uint64_t) + 1024);
+        }
+        if (result != NO_ERROR)
+        {
+            std::printf("  FAILED: can't read the socket table (error %lu)\n", result);
+            ++g_failures;
+            return out;
+        }
+        const Table* table = reinterpret_cast<const Table*>(buffer.data());
+        for (DWORD i = 0; i < table->dwNumEntries; ++i)
+            if (table->table[i].dwOwningPid == GetCurrentProcessId())
+                out.push_back(table->table[i]);
+        return out;
+    }
+
+    // A socket open to other PCs brings up a Windows Firewall question for every new build of the tests, on top of
+    // whatever the PC is being used for. Fills in the ones on 127.0.0.1 and the ones that aren't.
+    void SortSockets(std::set<std::string>& loopback, std::set<std::string>& open)
+    {
+        auto v4 = [&](const char* kind, DWORD address, DWORD port) {
+            char ip[INET_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET, &address, ip, sizeof(ip));
+            (address == htonl(INADDR_LOOPBACK) ? loopback : open).insert(std::string(kind) + " " + ip + ":" +
+                std::to_string(ntohs(static_cast<u_short>(port))));
+        };
+        auto v6 = [&](const char* kind, const UCHAR* address, DWORD port) {
+            char ip[INET6_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET6, address, ip, sizeof(ip));
+            open.insert(std::string(kind) + " [" + ip + "]:" + std::to_string(ntohs(static_cast<u_short>(port))));
+        };
+        for (auto& r : OwnSockets<MIB_UDPTABLE_OWNER_PID, MIB_UDPROW_OWNER_PID>([](void* b, DWORD* n) {
+                 return GetExtendedUdpTable(b, n, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0); }))
+            v4("UDP", r.dwLocalAddr, r.dwLocalPort);
+        for (auto& r : OwnSockets<MIB_UDP6TABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID>([](void* b, DWORD* n) {
+                 return GetExtendedUdpTable(b, n, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0); }))
+            v6("UDP", r.ucLocalAddr, r.dwLocalPort);
+        for (auto& r : OwnSockets<MIB_TCPTABLE_OWNER_PID, MIB_TCPROW_OWNER_PID>([](void* b, DWORD* n) {
+                 return GetExtendedTcpTable(b, n, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0); }))
+            v4("TCP", r.dwLocalAddr, r.dwLocalPort);
+        for (auto& r : OwnSockets<MIB_TCP6TABLE_OWNER_PID, MIB_TCP6ROW_OWNER_PID>([](void* b, DWORD* n) {
+                 return GetExtendedTcpTable(b, n, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0); }))
+            v6("TCP", r.ucLocalAddr, r.dwLocalPort);
+    }
+
+    // Looks at the sockets again and again while the tests run, so a new test that opens one to other PCs fails too.
+    class SocketWatch
+    {
+    public:
+        SocketWatch() : m_thread([this] {
+            while (!m_stop)
+            {
+                {
+                    std::lock_guard lock(m_mutex);
+                    SortSockets(m_loopback, m_open);
+                }
+                Sleep(20);
+            }
+        }) {}
+        ~SocketWatch() { Stop(); }
+        void Stop()
+        {
+            m_stop = true;
+            if (m_thread.joinable())
+                m_thread.join();
+        }
+        size_t OnLoopback() { std::lock_guard lock(m_mutex); return m_loopback.size(); }
+        std::set<std::string> TakeOpen()
+        {
+            std::lock_guard lock(m_mutex);
+            return std::exchange(m_open, {});
+        }
+
+    private:
+        std::mutex m_mutex;
+        std::set<std::string> m_loopback, m_open;
+        std::atomic<bool> m_stop{false};
+        std::thread m_thread;
+    };
+}
+
+TEST(a_bounded_turn_never_waits_for_good)
+{
+    game::BoundedTurn turn(50);
+    CHECK(turn.Take() && turn.Take());   // the same thread twice
+    turn.Give();
+    turn.Give();
+
+    // The freeze it is there for: the reader has the turn and waits for a lock of the game's, whose holder wants the turn
+    std::timed_mutex games;
+    std::atomic<bool> gamesHeld{false}, turnHeld{false}, readerGotIt{false};
+    int without = 0;
+    ULONGLONG start = GetTickCount64(), changed = 0;
+    std::thread reader([&] {
+        while (!gamesHeld)
+            Sleep(1);
+        bool mine = turn.Take();
+        turnHeld = true;
+        readerGotIt = games.try_lock_for(std::chrono::seconds(20));
+        if (readerGotIt)
+            games.unlock();
+        if (mine)
+            turn.Give();
+    });
+    games.lock();
+    gamesHeld = true;
+    while (!turnHeld)
+        Sleep(1);
+    for (int i = 0; i < 200; ++i)   // a cell's bodies, one after the other: one wait, not two hundred
+        if (turn.Take())
+            turn.Give();
+        else
+            ++without;
+    changed = GetTickCount64() - start;
+    games.unlock();
+    reader.join();
+    CHECK(readerGotIt && without == 200 && turn.GaveUp() == 200);
+#ifdef NVCOOP_LAB
+    CHECK(turn.Taken() == 203 && turn.Waited() == 200);
+#endif
+    CHECK(changed < 2000);
+
+    // The next hold is waited for again
+    std::atomic<bool> held{false};
+    bool nextGotIt = false;
+    std::thread next([&] { nextGotIt = turn.Take(); held = true; Sleep(10); if (nextGotIt) turn.Give(); });
+    while (!held)
+        Sleep(1);
+    CHECK(turn.Take());
+    turn.Give();
+    next.join();
+    CHECK(nextGotIt && turn.GaveUp() == 200);
+
+    // While nobody has to give up, only one thread at a time is in
+    game::BoundedTurn calm(10000);
+    int inside = 0, most = 0, times = 0;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&] {
+            for (int i = 0; i < 2000; ++i)
+                if (calm.Take())
+                {
+                    most = (std::max)(most, ++inside);
+                    ++times;
+                    --inside;
+                    calm.Give();
+                }
+        });
+    for (std::thread& t : threads)
+        t.join();
+    CHECK(most == 1 && times == 8000 && calm.GaveUp() == 0);
+}
+
+TEST(test_sockets_are_on_this_pc_only)
+{
+    coop::Coop host, a;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK(RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; }));
+    std::set<std::string> loopback, open;
+    SortSockets(loopback, open);
+    CHECK(loopback.size() == 2);
+    CHECK(loopback.count("UDP 127.0.0.1:" + std::to_string(kTestPort)) == 1);
+    CHECK(open.empty());
 }
 
 TEST(death_load_holds_our_world_work)
@@ -1716,10 +1934,17 @@ TEST(fast_travel_pulls_everyone_a_door_only_its_player)
 
     host.SetSplitZones(true);
     CHECK(RunUntil(all, [&] { return a.SplitZones() && b.SplitZones(); }));
-    a.NoteDoorTrip(8, GetTickCount());
-    RunUntil(all, [] { return false; }, 300);
+    net::HeadingTo to;
+    CHECK(!host.HeadingOf(a.MyPlayerId(), GetTickCount(), to));
+    a.NoteDoorTrip(net::HeadingTo{8, 10, 20}, GetTickCount());
+    CHECK(RunUntil(all, [&] { return host.HeadingOf(a.MyPlayerId(), GetTickCount(), to); }));
+    CHECK(to.space == 8 && to.x == 10 && to.y == 20 && !host.HeadingOf(b.MyPlayerId(), GetTickCount(), to));
+    CHECK(!host.HeadingOf(a.MyPlayerId(), GetTickCount() + 30000, to));   // never went through it
+    a.NoteDoorTrip(net::HeadingTo{8, 10, 20}, GetTickCount());
+    CHECK(RunUntil(all, [&] { return host.HeadingOf(a.MyPlayerId(), GetTickCount(), to); }));
     a.SetMyPose({8, 10, 10, 0, 0});
     RunUntil(all, [] { return false; }, 300);
+    CHECK(!host.HeadingOf(a.MyPlayerId(), GetTickCount(), to));   // there
     CHECK(!host.TakeTravel(p, leader) && !a.TakeTravel(p, leader) && !b.TakeTravel(p, leader));
     a.NoteDoorTrip(5, GetTickCount());
     a.SetMyPose({5, 100, 0, 0, 0});
@@ -1837,6 +2062,114 @@ TEST(puppet_runs_forward_with_its_player)
     CHECK(f == (0x200 | 0x1));
 }
 
+// A player runs round the top of the Novac motel's stairs and back along the balcony, their character some way behind.
+// How far the character gets from the way they went, and how often its legs switch direction.
+static float FurthestFromTheWay(bool trail, float behind, int* switches = nullptr)
+{
+    const std::vector<std::pair<float, float>> way = {{23030.f, -31204.f}, {22988.f, -31366.f}, {22928.f, -31506.f},
+        {22882.f, -31556.f}, {22825.f, -31556.f}, {22790.f, -31406.f}, {22829.f, -31330.f}, {22897.f, -31150.f}};
+    constexpr float kSpeed = 340, kFrame = 0.016f;
+    std::vector<std::pair<float, float>> been;
+    for (size_t i = 0; i + 1 < way.size(); ++i)
+    {
+        float dx = way[i + 1].first - way[i].first, dy = way[i + 1].second - way[i].second, d = std::hypot(dx, dy);
+        for (float at = 0; at < d; at += kSpeed * kFrame)
+            been.push_back({way[i].first + dx * at / d, way[i].second + dy * at / d});
+    }
+    coop::Trail t;
+    coop::Steer steer;
+    float x = been[0].first, y = been[0].second, most = 0, vx = 0, vy = 0;
+    uint32_t legs = 0;
+    size_t late = static_cast<size_t>(behind / (kSpeed * kFrame));
+    for (size_t i = 1; i < been.size(); ++i)
+    {
+        auto [px, py] = been[i];
+        vx = (px - been[i - 1].first) / kFrame;
+        vy = (py - been[i - 1].second) / kFrame;
+        float heading = std::atan2(vx, vy);
+        t.Player(px, py, 7000);
+        if (i < late)
+            continue;
+        coop::Steer::Input in{x, y, px, py, vx, vy, heading, 0x201};
+        coop::Trail::Aim aim{};
+        bool follow = trail && t.Follow(x, y, 7000, aim);
+        if (trail)
+            in.heading = heading = t.Heading(heading, vx, vy, follow ? &aim : nullptr, false, static_cast<uint32_t>(i * 16));
+        if (follow)
+            in = {x, y, x + aim.x * aim.left, y + aim.y * aim.left, aim.x * kSpeed, aim.y * kSpeed, heading, 0x201};
+        uint32_t f = steer.Flags(in);
+        if (switches && legs && (f & 0xF) != legs)
+            ++*switches;
+        legs = f & 0xF;
+        float forward = ((f & 1) ? 1.f : 0.f) - ((f & 2) ? 1.f : 0.f), right = ((f & 8) ? 1.f : 0.f) - ((f & 4) ? 1.f : 0.f);
+        if (float n = std::hypot(forward, right); n > 0)
+        {
+            x += (std::sin(heading) * forward + std::cos(heading) * right) / n * kSpeed * kFrame;
+            y += (std::cos(heading) * forward - std::sin(heading) * right) / n * kSpeed * kFrame;
+        }
+        float off = 1e9f;
+        for (auto [bx, by] : been)
+            off = (std::min)(off, std::hypot(bx - x, by - y));
+        most = (std::max)(most, off);
+    }
+    return most;
+}
+
+TEST(trail_keeps_a_character_on_the_stairs_where_the_way_doubles_back)
+{
+    float straight = FurthestFromTheWay(false, 110), along = FurthestFromTheWay(true, 110);
+    std::printf("off the way round the stairs: straight %.0f, along the trail %.0f\n", straight, along);
+    CHECK(along < 25);
+    CHECK(along < straight);
+    for (float behind : {70.f, 110.f, 170.f})
+    {
+        int before = 0, switches = 0;
+        FurthestFromTheWay(false, behind, &before);
+        CHECK(FurthestFromTheWay(true, behind, &switches) < 25);
+        std::printf("%.0f behind: legs switch direction %d times, straight %d\n", behind, switches, before);
+        CHECK(switches <= before);
+    }
+    CHECK(FurthestFromTheWay(true, 50) < FurthestFromTheWay(false, 50));
+}
+
+TEST(trail_leads_straight_on_a_straight_walk)
+{
+    coop::Trail t;
+    coop::Trail::Aim aim{};
+    CHECK(!t.Follow(0, 0, 0, aim));
+    for (int y = 0; y <= 200; y += 5)
+        t.Player(0, static_cast<float>(y), 0);
+    CHECK(t.Follow(0, 100, 0, aim));
+    CHECK(std::fabs(aim.x) < 0.01f && aim.y > 0.99f);
+    CHECK(std::fabs(aim.left - 100) < 1);
+    CHECK(!t.Follow(0, 180, 0, aim));   // close behind: straight at the player
+}
+
+TEST(trail_is_not_followed_from_afar_or_from_another_floor)
+{
+    coop::Trail t;
+    coop::Trail::Aim aim{};
+    for (int y = 0; y <= 200; y += 5)
+        t.Player(0, static_cast<float>(y), 0);
+    CHECK(!t.Follow(150, 50, 0, aim));
+    CHECK(!t.Follow(0, 50, -250, aim));
+    CHECK(t.Follow(0, 50, 0, aim));
+    t.Player(2000, 0, 0);   // a door or a fast trip: no walk
+    CHECK(!t.Follow(0, 50, 0, aim));
+}
+
+TEST(trail_knows_stairs)
+{
+    coop::Trail flat, stairs;
+    for (int i = 0; i <= 200; i += 5)
+    {
+        flat.Player(0, static_cast<float>(i), 0);
+        stairs.Player(0, static_cast<float>(i), i * 0.8f);
+    }
+    CHECK(!flat.OnStairs());
+    CHECK(stairs.OnStairs());
+}
+
 TEST(puppet_moves_at_its_players_own_gait)
 {
     coop::Steer walk;
@@ -1890,6 +2223,65 @@ TEST(puppet_copies_sneaking_but_not_their_keys)
     CHECK(f == (0x400 | 0x100 | 0x1));
 }
 
+// one call every 16 ms from `from`; how many times it says to put it back, and when first
+static int FloorPutBacks(coop::FloorCheck& c, float z, float want, float behind, uint32_t from, uint32_t forMs,
+    uint32_t* first = nullptr)
+{
+    int n = 0;
+    for (uint32_t t = 0; t <= forMs; t += 16)
+        if (c.PutBack(z, want, behind, from + t) && n++ == 0 && first)
+            *first = t;
+    return n;
+}
+
+TEST(character_right_under_its_player_is_put_back_on_their_floor)
+{
+    coop::FloorCheck below, above;
+    uint32_t first = 0;
+    CHECK(FloorPutBacks(below, 6985, 7233, 0, 1000, 700, &first) == 1 && first >= 500 && first < 550);
+    CHECK(FloorPutBacks(above, 7233, 6985, 30, 1000, 700) == 1);
+}
+
+TEST(character_behind_on_the_stairs_is_left_to_walk)
+{
+    coop::FloorCheck stairs, jump;
+    CHECK(FloorPutBacks(stairs, 7065, 7146, 100, 1000, 10000) == 0);
+    CHECK(FloorPutBacks(stairs, 7000, 7150, 180, 11016, 1200) == 0);
+    CHECK(FloorPutBacks(jump, 7000, 7110, 0, 1000, 400) == 0);
+    CHECK(FloorPutBacks(jump, 7000, 7000, 0, 1416, 5000) == 0);
+}
+
+TEST(character_a_floor_below_and_blocked_there_is_put_back_too)
+{
+    coop::FloorCheck c;
+    uint32_t first = 0;
+    CHECK(FloorPutBacks(c, 6985, 7233, 170, 1000, 1700, &first) == 1 && first >= 1500);
+}
+
+TEST(character_that_will_not_stay_up_is_put_back_less_and_less)
+{
+    coop::FloorCheck c;
+    int n = FloorPutBacks(c, 6985, 7233, 0, 1000, 30000);
+    CHECK(n >= 4 && n <= 7);
+    CHECK(FloorPutBacks(c, 7233, 7233, 0, 31016, 4000) == 0);
+    uint32_t first = 0;
+    CHECK(FloorPutBacks(c, 6985, 7233, 0, 35032, 600, &first) == 1 && first < 550);
+}
+
+TEST(character_not_looked_at_for_a_while_starts_afresh)
+{
+    coop::FloorCheck c;
+    CHECK(!c.PutBack(6985, 7233, 0, 1000));
+    CHECK(!c.PutBack(6985, 7233, 0, 9000));
+    CHECK(FloorPutBacks(c, 6985, 7233, 0, 0xFFFFFF00u, 700) == 1);
+}
+
+TEST(players_a_floor_apart_are_not_in_each_others_way)
+{
+    CHECK(coop::SameFloor(6985, 7040));
+    CHECK(!coop::SameFloor(6985, 7233));
+}
+
 TEST(puppet_jump_flag_is_not_copied_to_its_legs)
 {
     coop::Steer steer;
@@ -1933,14 +2325,48 @@ int main(int argc, char** argv)
         volatile size_t i = 1;
         return none[i];
     }
+    // --part <n> <of>: every <of>th test from the <n>th, so that several processes can share the run;
+    // --only <text>: the tests with that in their name
+    size_t part = 0, of = 1, index = 0;
+    const char* only = "";
+    if (argc > 3 && std::strcmp(argv[1], "--part") == 0)
+    {
+        part = std::strtoul(argv[2], nullptr, 10) - 1;
+        of = std::strtoul(argv[3], nullptr, 10);
+    }
+    else if (argc > 2 && std::strcmp(argv[1], "--only") == 0)
+        only = argv[2];
+    if (of == 0 || part >= of)
+    {
+        std::printf("--part <n> <of>: n from 1 to of\n");
+        return 2;
+    }
+    net::SetLoopbackOnly(true);
+    SocketWatch sockets;
     std::string failedTests;
+    size_t ran = 0;
     for (auto& t : Tests())
     {
+        if (index++ % of != part || !std::strstr(t.name, only))
+            continue;
+        ++ran;
         int before = g_failures;
         t.run();
+        for (const std::string& s : sockets.TakeOpen())
+        {
+            std::printf("  FAILED: socket open to other PCs: %s\n", s.c_str());
+            ++g_failures;
+        }
         std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", t.name);
         if (g_failures != before)
             failedTests += (failedTests.empty() ? "" : ", ") + std::string(t.name);
+    }
+    sockets.Stop();
+    std::printf("\nSockets seen on 127.0.0.1: %zu\n", sockets.OnLoopback());
+    if (!ran)
+    {
+        std::printf("\nNo such tests\n");
+        return 2;
     }
     if (g_failures)
         std::printf("\n%d check(s) failed in: %s\n", g_failures, failedTests.c_str());
@@ -2031,6 +2457,44 @@ TEST(door_messages_round_trip_and_checks)
     CHECK(extra.Type(t) && !DecodeDoorUse(extra, use));
 }
 
+TEST(a_door_shares_neither_an_open_flag_that_leads_away_nor_an_old_level)
+{
+    using coop::SharedDoor;
+    const uint32_t door = 0xE7A1A;
+    CHECK(SharedDoor(door, true, false, false, 0) == (DoorState{door, kDoorOpen, 0}));
+    CHECK(SharedDoor(door, true, true, false, 0) == (DoorState{door, 0, 0}));
+    CHECK(SharedDoor(door, true, true, true, 50) == (DoorState{door, kDoorLocked, 50}));
+    CHECK(SharedDoor(door, false, false, false, 25) == (DoorState{door, 0, 0}));
+
+    // the host's door never had a lock; ours was locked once and keeps the level: nothing to put right
+    coop::FriendDoors doors;
+    std::vector<DoorState> uses;
+    doors.Heard(SharedDoor(door, false, true, false, 0));
+    for (uint32_t now = 1000; now < 5000; now += 250)
+        CHECK(doors.Observe(now, {coop::LocalDoor{SharedDoor(door, true, true, false, 25), true}}, uses).empty());
+    CHECK(uses.empty());
+}
+
+TEST(a_group_a_script_plays_every_frame_counts_once_in_two_seconds)
+{
+    coop::HostObjects h;
+    const uint32_t sign = 0xE58C2, other = 0xE58C0;
+    int counted = 0;
+    for (uint32_t now = 1000; now < 1000 + 5 * coop::kRepeatedPlayMs; now += 16)
+        counted += h.RepeatedPlay(sign, false, 6, true, now) ? 0 : 1;
+    CHECK(counted == 5);
+    // another object, another group, and going back to the first group all count at once
+    CHECK(!h.RepeatedPlay(other, false, 6, true, 20000));
+    CHECK(!h.RepeatedPlay(other, false, 7, true, 20016));
+    CHECK(!h.RepeatedPlay(other, false, 6, true, 20032));
+    CHECK(h.RepeatedPlay(other, false, 6, true, 20048));
+    // so does the same group on an object destroyed since, or played from its start
+    CHECK(!h.RepeatedPlay(other, true, 6, true, 20064));
+    CHECK(!h.RepeatedPlay(other, true, 6, false, 20080));
+    h.Clear();
+    CHECK(!h.RepeatedPlay(other, true, 6, false, 20096));
+}
+
 TEST(friend_doors_follow_the_host_and_send_own_uses)
 {
     using coop::LocalDoor;
@@ -2107,6 +2571,111 @@ TEST(doors_reach_friends_and_door_uses_reach_the_host)
     CHECK(asked.size() == 1 && asked[0] == locked);
     buddy.Stop();
     host.Stop();
+}
+
+TEST(item_screen_waits_for_the_hosts_contents)
+{
+    using coop::ItemScreen;
+    using Do = ItemScreen::Do;
+    ItemScreen s;
+    CHECK(!s.Busy() && s.Step(0, false, 0) == Do::Nothing);
+    // one question to the host however often the game asks, then the copy is matched, then the screen may open
+    CHECK(!s.MayOpen(0xA, 3, 1000) && s.Busy() && s.Ref() == 0xA && s.Mode() == 3);
+    CHECK(s.Step(1000, false, 0) == Do::AskHost);
+    CHECK(!s.MayOpen(0xA, 3, 1016) && s.Step(1016, false, 0) == Do::Nothing);
+    CHECK(s.Step(1100, true, 0) == Do::Match);
+    CHECK(s.MayOpen(0xA, 3, 1116) && !s.MayOpen(0xB, 3, 1116));
+    // that other one took its place
+    CHECK(s.Ref() == 0xB && s.Step(1120, true, 0) == Do::AskHost);   // an answer from before the question is no answer
+    CHECK(s.Step(1130, true, 0) == Do::Match);
+    // we open it, once
+    CHECK(s.Step(1140, true, 0) == Do::Open && s.Step(1150, true, 0) == Do::Nothing && s.Busy());
+    CHECK(s.Step(1160, true, 0xB) == Do::Nothing && !s.Busy());
+
+    // no answer: given up once; asking again starts afresh
+    CHECK(!s.MayOpen(0xA, 2, 2000) && s.Step(2000, false, 0) == Do::AskHost);
+    CHECK(s.Step(2000 + ItemScreen::kAnswerMs - 1, false, 0) == Do::Nothing);
+    CHECK(s.Step(2000 + ItemScreen::kAnswerMs, false, 0) == Do::GiveUp && !s.Busy());
+    CHECK(s.Step(5010, true, 0) == Do::Nothing && !s.MayOpen(0xA, 2, 5900) && s.Busy());
+
+    // matched, but the screen never opens
+    CHECK(s.Step(6000, false, 0) == Do::AskHost && s.Step(6010, true, 0) == Do::Match);
+    CHECK(s.Step(6020, true, 0) == Do::Open && s.Step(6010 + ItemScreen::kOpenMs, true, 0) == Do::Drop && !s.Busy());
+}
+
+TEST(friend_container_answered_only_by_the_host_after_our_changes)
+{
+    coop::FriendContainer c;
+    std::vector<ContainerChange> sent;
+    CHECK(!c.Answered());
+    c.View(0xA, false);
+    CHECK(!c.Answered());
+    c.Heard({0xB, 0, {{1, 2}}});
+    CHECK(!c.Answered());
+    c.Heard({0xA, 0, {{1, 2}}});
+    CHECK(c.Answered());
+    CHECK(c.Look({{1, 1}}, sent, true).size() == 1 && sent.empty() && !c.Answered());
+    c.Settle({{1, 2}});
+    // our moves on the open screen are sent; what changes in the host's game meanwhile is told, not a move of ours
+    c.View(0xA, true);
+    c.Look({{1, 2}, {7, 1}}, sent, false);
+    CHECK(sent.size() == 1 && sent[0].ref == 0xA && sent[0].change.item == 7 && sent[0].change.count == 1);
+    c.Heard({0xA, 0, {{1, 2}}});
+    CHECK(!c.Answered());
+    c.Closing({{1, 1}, {7, 1}}, sent);
+    CHECK(sent.size() == 2 && sent[1].change.item == 1 && sent[1].change.count == -1);
+    // a fresh view asks afresh
+    c.View(0, false);
+    c.View(0xA, false);
+    CHECK(!c.Answered());
+}
+
+TEST(scripted_holds_end_with_the_session)
+{
+    using Kind = PlayerCommandKind;
+    auto command = [](Kind kind, uint32_t form, uint8_t flags) {
+        PlayerCommand c;
+        c.kind = kind;
+        c.form = form;
+        c.flags = flags;
+        return c;
+    };
+    coop::ScriptedHolds h;
+    CHECK(!h.Any() && h.GiveBack().empty());
+    h.Done(command(Kind::AddItem, 0xF, 0));
+    CHECK(!h.Any());
+    h.Done(command(Kind::DisableControls, 0, 0x4B));
+    h.Done(command(Kind::EnableControls, 0, 0x03));
+    h.Done(command(Kind::AddImageSpaceModifier, 0xA1, 0));
+    h.Done(command(Kind::AddImageSpaceModifier, 0xA2, 0));
+    h.Done(command(Kind::RemoveImageSpaceModifier, 0xA1, 0));
+    h.Done(command(Kind::AddPlayerPackage, 0xB1, 0));
+    std::vector<PlayerCommand> back = h.GiveBack();
+    CHECK(back.size() == 3 && back[0].kind == Kind::RemovePlayerPackage);
+    CHECK(back[1].kind == Kind::RemoveImageSpaceModifier && back[1].form == 0xA2);
+    CHECK(back[2].kind == Kind::EnableControls && back[2].flags == 0x48);
+    CHECK(!h.Any() && h.GiveBack().empty());
+    // all ended by the host's own scripts: nothing to give back
+    h.Done(command(Kind::DisableControls, 0, 0x7F));
+    h.Done(command(Kind::EnableControls, 0, 0x7F));
+    CHECK(!h.Any());
+}
+
+TEST(older_saves_are_told_by_age)
+{
+    CHECK(!coop::OlderSave(10, 10) && !coop::OlderSave(8, 10) && !coop::OlderSave(10 + coop::kSaveAgeSlack, 10));
+    CHECK(coop::OlderSave(11 + coop::kSaveAgeSlack, 10) && coop::OlderSave(90000, 0));
+    CHECK(!coop::OlderSave(kNoSaveAge, 10) && !coop::OlderSave(90000, kNoSaveAge));
+    CHECK(coop::SecondsSince(100, 50) == 0 && coop::SecondsSince(0, 30000000) == 3);
+    CHECK(coop::SecondsSince(0, UINT64_MAX) != kNoSaveAge);
+    for (uint32_t age : {0u, 77u, kNoSaveAge})
+    {
+        Bytes b = Encode(SaveOrder{true, "Quicksave", age});
+        Reader r(b);
+        MsgType t;
+        SaveOrder o;
+        CHECK(r.Type(t) && t == MsgType::SaveOrder && Decode(r, o) && o.load && o.name == "Quicksave" && o.age == age);
+    }
 }
 
 TEST(container_messages_round_trip_and_checks)
@@ -2685,6 +3254,20 @@ TEST(fake_lag_setting_is_read_or_left_off)
     CHECK(!net::ParseFakeLag(nullptr, lag) && !lag.On());
 }
 
+TEST(a_place_that_takes_gear_takes_it_from_one_player)
+{
+    using S = coop::SceneOf;
+    CHECK(coop::SceneOfScript(0x000FB4DD) == S::OwnGame && coop::SceneOfScript(0x000FB4DE) == S::OwnGame);
+    CHECK(coop::SceneOfScript(coop::SceneStartedBy(0x000A46CC)) == S::SpeakerHere);
+    CHECK(coop::SceneOfScript(coop::SceneStartedBy(0x0017A972)) == S::Speaker);
+    CHECK(coop::SceneOfScript(0) == S::Everyone && coop::SceneOfScript(coop::SceneStartedBy(0x00129D1E)) == S::Everyone);
+    for (const coop::GearLockerId& l : coop::kGearLockers)
+        if (l.id == 0x0E3669 || l.id == 0x136A26)   // Hidden Valley's chest and the arena's: only the speaker's gear
+            CHECK(!l.line);
+        else
+            CHECK(l.line);
+}
+
 TEST(gear_lockers_catch_a_joiner_up_without_taking_or_giving_twice)
 {
     coop::GearLockers lockers;
@@ -2800,6 +3383,194 @@ TEST(a_gear_give_back_in_another_players_replayed_use_is_ours_after_the_replay)
     CHECK(lockers.ForReplayedUse(none) == R::NotDone);
 }
 
+TEST(each_player_is_searched_on_their_own)
+{
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> game;   // the host's game's variables
+    auto read = [&](const coop::SearchVar& v) { return game[{v.form, v.var}]; };
+    auto write = [&](const coop::SearchVar& v, uint64_t bits) { game[{v.form, v.var}] = bits; };
+    const int rush = coop::SearchPlaceOfGuard(0x1185D4);
+    CHECK(rush >= 0 && coop::SearchPlaceOfLocker(0x1715B3) == rush && coop::SearchPlaceOfScript(0x1715B1) == rush);
+    CHECK(coop::SearchPlaceOfGuard(0) < 0 && coop::SearchPlaceOfScript(0) < 0 && coop::SearchPlaceOfLocker(0) < 0);
+    CHECK(coop::SearchPlaceOfLocker(0x139B6B) < 0);   // the Fort stays shared
+    CHECK(coop::IsSearchVar(0x1185D4, 4) && !coop::IsSearchVar(0x1185D4, 1) && !coop::IsSearchVar(0, 0));
+    uint64_t& searched = game[{0x1185D4, 4}];
+    coop::Searches s;
+    s.Joined(1, 0, read, write);
+    CHECK(s.Changes(read).size() > 1);   // a friend who comes in is told they haven't been searched anywhere
+    CHECK(s.Changes(read).empty());
+
+    // the friend is searched; the host, who wasn't, still is stopped at the door
+    s.Turn(rush, 1, 1000, read, write);
+    CHECK(s.Whose(rush) == 1 && searched == 0);
+    searched = 7;
+    s.GearMoved(rush, true, 1000, read);
+    auto told = s.Changes(read);
+    CHECK(told.size() == 1 && told[0].first == 1 && told[0].second == (net::ScriptVar{0x1185D4, 4, 7}));
+    s.Update(1000 + coop::Searches::kAfterGearMs - 1, read, write);
+    CHECK(s.Whose(rush) == 1);
+    s.Update(1000 + coop::Searches::kAfterGearMs, read, write);
+    CHECK(s.Whose(rush) == 0 && searched == 0);
+
+    // the host is searched too; each leaves with only their own search undone, in either order
+    s.Turn(rush, 0, 9000, read, write);
+    searched = 7;
+    s.Turn(rush, 1, 10000, read, write);
+    CHECK(searched == 7);
+    searched = 0;
+    s.Turn(rush, 0, 11000, read, write);
+    CHECK(searched == 7);
+    told = s.Changes(read);
+    CHECK(told.size() == 1 && told[0].second.bits == 0);
+
+    // a friend who leaves mid-search and comes back starts unsearched, and the host's own value is back
+    s.Turn(rush, 1, 12000, read, write);
+    searched = 5;
+    s.Joined(1, 13000, read, write);
+    CHECK(s.Whose(rush) == 0 && searched == 7);
+    s.Turn(rush, 1, 14000, read, write);
+    CHECK(searched == 0);
+    s.AllToHost(15000, read, write);
+    CHECK(searched == 7);
+    CHECK(s.ToSave().empty());
+    s.Turn(rush, 1, 16000, read, write);
+    searched = 0;
+
+    // saved in the friend's turn: the host's own value goes with the save and is back after loading it
+    auto saved = s.ToSave();
+    CHECK(saved.size() == 1 && saved[0].guard == 0x1185D4 && saved[0].bits[0] == 7);
+    s.Loaded();
+    CHECK(s.Whose(rush) == 0 && searched == 0);
+    CHECK(coop::Searches::Restore(saved[0], write) && searched == 7);
+    saved[0].bits[3] = 0xFFFFFFFFFFFFFFFF;
+    coop::Searches::Saved values;
+    coop::SaveNote note{"Save 12 - Primm", 0x1DC0FFEE12345678, coop::ToText(saved[0])}, back;
+    CHECK(coop::FromLine(coop::ToLine(note), back) && back.save == note.save && back.written == note.written);
+    CHECK(coop::FromText(back.text, values) && values.guard == 0x1185D4 && values.bits[0] == 7);
+    CHECK(values.bits[3] == 0xFFFFFFFFFFFFFFFF);
+    // the game puts the file in place just after the save is announced; one made earlier or much later isn't it
+    const uint64_t second = 10000000, made = note.written;
+    CHECK(note.IsOf(made) && note.IsOf(made + 3 * second) && note.IsOf(made - second));
+    CHECK(!note.IsOf(0) && !note.IsOf(made - 60 * second) && !note.IsOf(made + 3600 * second));
+    CHECK(!coop::FromLine("", back) && !coop::FromLine("12\tSave", back) && !coop::FromLine("12\t..\\x\tsaid 1 2", back));
+    CHECK(!coop::FromText("search 123 7 0 0 0", values) && !coop::FromText("said 1185D4 159A4B", values));
+    saved[0].guard = 0x123;
+    CHECK(!coop::Searches::Restore(saved[0], write));
+}
+
+TEST(a_replayed_line_is_never_ours_however_late_it_ends)
+{
+    const uint32_t guard = 0x1185D4, asks = 0x159A4C, stowed = 0x159A4B;
+    coop::ReplayedLines r;
+    r.Say({guard, asks}, 1000);
+    CHECK(r.Has({guard, asks}, 1000) && !r.Has({0x14, asks}, 1000) && !r.Has({guard, stowed}, 1000));
+    // the next one starts before the first has ended; the last ends when the guard talks to us, minutes later
+    r.Say({guard, stowed}, 3000);
+    CHECK(r.Has({guard, asks}, 3000) && r.Has({guard, stowed}, 200000));
+    CHECK(!r.Has({guard, stowed}, 3000 + coop::ReplayedLines::kKeptMs));
+    // a save has each one's last line on them, and it ends again in a game that never heard it
+    r.Say({0x123, asks}, 4000);
+    auto saved = r.ToSave(5000);
+    CHECK(saved.size() == 2 && saved[1].speaker == guard && saved[1].line == stowed);
+    coop::ReplayedLine line;
+    coop::ReplayedLines later;
+    CHECK(coop::FromText(coop::ToText(saved[1]), line));
+    later.Say(line, 0xFFFFFFF0u);   // the tick count goes round
+    CHECK(later.Has({guard, stowed}, 5) && !later.Has({guard, stowed}, 0xFFFFFFF0u + coop::ReplayedLines::kKeptMs));
+    CHECK(!coop::FromText("search 1185D4 7 0 0 0", line) && !coop::FromText("said 0 0", line));
+}
+
+TEST(a_guard_stops_whoever_came_in)
+{
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> game;
+    auto read = [&](const coop::SearchVar& v) { return game[{v.form, v.var}]; };
+    auto write = [&](const coop::SearchVar& v, uint64_t bits) { game[{v.form, v.var}] = bits; };
+    const int tops = coop::SearchPlaceOfGuard(0x128594), luxe = coop::SearchPlaceOfGuard(0x163466);
+    uint64_t& atTops = game[{0x128588, 1}];
+    uint64_t& atLuxe = game[{0x10D2C6, 53}];
+    const uint32_t after = coop::Searches::kAfterGearMs;
+    uint8_t who = 9;
+    coop::Searches s;
+    CHECK(!s.Stops(tops, who, read) && who == 9);
+
+    // both come in within seconds: the last one first, then the other, who still waits
+    s.Turn(tops, 0, 1000, read, write, true);
+    s.Turn(tops, 1, 2000, read, write, true);
+    CHECK(s.Stops(tops, who, read) && who == 1);
+    s.Turn(tops, 1, 5000, read, write);
+    s.GearMoved(tops, true, 6000, read);
+    atTops = 1;
+    CHECK(!s.Stops(tops, who, read));
+    s.Update(6000 + after, read, write);
+    CHECK(s.Stops(tops, who, read) && who == 0 && atTops == 0);
+    s.GearMoved(tops, true, 8000, read);
+    atTops = 1;
+    s.Update(8000 + after, read, write);
+    CHECK(s.Whose(tops) == 0 && atTops == 1 && !s.Stops(tops, who, read));
+
+    // the host leaves: this guard would go for the friend inside again if the host's own value were back
+    s.Turn(tops, 0, 20000, read, write, true);
+    s.GearMoved(tops, false, 20000, read);
+    CHECK(!s.Stops(tops, who, read));
+    s.Update(20000, read, write);
+    CHECK(s.Whose(tops) == 0);   // their script is still at it
+    atTops = 0;
+    CHECK(!s.Stops(tops, who, read));
+    s.Update(20001, read, write);
+    CHECK(s.Whose(tops) == 1 && atTops == 1);
+    CHECK(s.ToSave().size() == 1 && s.ToSave()[0].bits[0] == 0);
+    s.Update(999999, read, write);
+    CHECK(s.Whose(tops) == 1);
+    s.Present({1}, 999999, read, write);
+    CHECK(s.Whose(tops) == 1);
+    s.Present({}, 999999, read, write);   // the friend left the game
+    CHECK(s.Whose(tops) == 0 && atTops == 0);
+
+    // elsewhere the host's own is back at once, and talking on after the search doesn't hold it up
+    s.Turn(luxe, 1, 30000, read, write, true);
+    s.GearMoved(luxe, true, 31000, read);
+    atLuxe = 1;
+    s.Turn(luxe, 1, 31500, read, write);
+    s.Update(31500 + after, read, write);
+    CHECK(s.Whose(luxe) == 0 && atLuxe == 0);
+}
+
+TEST(another_players_use_leaves_a_friends_own_search)
+{
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> game;   // the friend's game's variables
+    auto read = [&](const coop::SearchVar& v) { return game[{v.form, v.var}]; };
+    auto write = [&](const coop::SearchVar& v, uint64_t bits) { game[{v.form, v.var}] = bits; };
+    const int rush = coop::SearchPlaceOfGuard(0x1185D4);
+    const uint32_t hold = coop::OwnSearch::kHoldMs;
+    uint64_t& searched = game[{0x1185D4, 4}];
+    coop::OwnSearch s;
+    searched = 7;
+    s.OthersUse(-1, 1000, read);
+    s.OthersUse(rush, 1000, read);
+    searched = 0;   // the host left: the script here clears it
+    s.Update(1000, read, write);
+    CHECK(searched == 7);
+    searched = 0;   // a script of theirs that ends later
+    s.Update(1000 + hold, read, write);
+    CHECK(searched == 7);
+    searched = 0;   // over: our own scripts are free again
+    s.Update(1001 + hold, read, write);
+    CHECK(searched == 0);
+
+    // the host's game says something new about us meanwhile, and we leave ourselves
+    searched = 7;
+    s.OthersUse(rush, 9000, read);
+    searched = 0;
+    s.Told(0x1185D4, 4, 0);
+    s.Update(9001, read, write);
+    CHECK(searched == 0);
+    searched = 7;
+    s.OthersUse(rush, 20000, read);
+    s.OwnUse(rush);
+    searched = 0;
+    s.Update(20001, read, write);
+    CHECK(searched == 0);
+}
+
 TEST(holdout_weapons_kept_go_by_each_players_own_sneak)
 {
     CHECK(coop::HoldoutListFor(coop::kHoldoutWeapons, 60) == coop::kImprovedHoldoutWeapons);
@@ -2807,6 +3578,43 @@ TEST(holdout_weapons_kept_go_by_each_players_own_sneak)
     CHECK(coop::HoldoutListFor(coop::kImprovedHoldoutWeapons, 50) == coop::kImprovedHoldoutWeapons);
     CHECK(coop::HoldoutListFor(0x00179347, 10) == 0x00179347);
     CHECK(coop::HoldoutListFor(0, 80) == 0);
+}
+
+TEST(a_light_that_cannot_be_carried_is_no_item)
+{
+    CHECK(coop::IsFixtureLight(0x1E, 0) && coop::IsFixtureLight(0x1E, 1 | 8));
+    CHECK(!coop::IsFixtureLight(0x1E, 2) && !coop::IsFixtureLight(0x1E, 2 | 8));
+    CHECK(!coop::IsFixtureLight(0x28, 0));
+}
+
+TEST(host_takes_the_nearest_of_an_item_when_the_friends_condition_isnt_there)
+{
+    const uint32_t gun = 0x15169, ammo = 0x103B1B;
+    const std::vector<ItemCount> body{{ammo, 10}, {gun, 1, 40, 0}, {gun, 2, 80, 0}, {gun, 1, 62, 1}};
+    using Kinds = std::vector<ItemCount>;
+
+    auto exact = coop::PlanContainerTake(body, {gun, -1, 80, 0});
+    CHECK(exact.taken == 1 && exact.missing == 0 && (exact.removes == Kinds{{gun, -1, 80, 0}}));
+
+    auto partial = coop::PlanContainerTake(body, {ammo, -25});
+    CHECK(partial.taken == 10 && partial.missing == 15 && (partial.removes == Kinds{{ammo, -10}}));
+
+    // the nearest condition with the same mods, though the modded one is nearer still
+    auto closest = coop::PlanContainerTake(body, {gun, -1, 61, 0});
+    CHECK(closest.taken == 1 && closest.missing == 0 && (closest.removes == Kinds{{gun, -1, 80, 0}}));
+    auto low = coop::PlanContainerTake(body, {gun, -1, 41, 0});
+    CHECK((low.removes == Kinds{{gun, -1, 40, 0}}));
+
+    auto spills = coop::PlanContainerTake(body, {gun, -5, 80, 0});
+    CHECK(spills.taken == 4 && spills.missing == 1 &&
+        (spills.removes == Kinds{{gun, -2, 80, 0}, {gun, -1, 40, 0}, {gun, -1, 62, 1}}));
+
+    auto none = coop::PlanContainerTake(body, {0x999, -2});
+    CHECK(none.taken == 0 && none.missing == 2 && none.removes.empty());
+    auto put = coop::PlanContainerTake(body, {gun, 2, 80, 0});
+    CHECK(put.taken == 0 && put.missing == 0 && put.removes.empty());
+
+    CHECK(coop::TotalOf(body, gun) == 4 && coop::TotalOf(body, ammo) == 10 && coop::TotalOf(body, 0x999) == 0);
 }
 
 TEST(rounds_given_with_harmless_guns_are_taken_back_but_not_its_own)
@@ -2939,6 +3747,17 @@ TEST(item_messages_round_trip_and_checks)
     Bytes bad = Encode(ItemDrop{0x4332, 1, 1, 2, 3, 200});
     Reader br(bad);
     CHECK(br.Type(t) && !Decode(br, drop));
+    Bytes turned = Encode(ItemDrop{0x4332, 1, 1, 2, 3, 30, 3, 0, 0.5f, -1, 3, 77});
+    Reader dr(turned);
+    CHECK(dr.Type(t) && Decode(dr, drop) && drop.rx == 0.5f && drop.ry == -1 && drop.rz == 3 && drop.seq == 77);
+    Bytes answer = Encode(ItemDropped{77, 0xFF001400});
+    Reader ar(answer);
+    ItemDropped dropped;
+    CHECK(ar.Type(t) && t == MsgType::ItemDropped && Decode(ar, dropped) && dropped.seq == 77 &&
+        dropped.ref == 0xFF001400);
+    Bytes refused = Encode(ItemDropped{78, 0});
+    Reader fr(refused);
+    CHECK(fr.Type(t) && Decode(fr, dropped) && dropped.seq == 78 && dropped.ref == 0);
     Bytes badMods = Encode(ItemDrop{0x4332, 1, 1, 2, 3, 30, 9});
     Reader bm(badMods);
     CHECK(bm.Type(t) && !Decode(bm, drop));
@@ -3009,7 +3828,7 @@ TEST(friend_items_follow_the_host_and_send_own_pickups_and_drops)
     LocalItem dropped{0xFF000300, 0x4240, 24, true, 7, 8, 9, true};
     a = items.Look({dropped});
     CHECK(a.drops.size() == 1 && a.drops[0].base == 0x4240 && a.drops[0].count == 24 && a.drops[0].x == 7 &&
-        a.remove == std::vector<uint32_t>{0xFF000300});
+        a.drops[0].seq == 1 && a.remove.empty());
     LocalItem distant{0xFF000400, 0x4240, 1, true, 900, 0, 0, false};
     a = items.Look({distant});
     CHECK(a.drops.empty() && a.remove == std::vector<uint32_t>{0xFF000400});
@@ -3066,7 +3885,8 @@ TEST(item_pickups_and_drops_reach_the_host_and_items_reach_friends)
     coop::LocalItem droppedGun{0xFF000310, 0x4332, 1, true, 7, 8, 9, true};
     droppedGun.health = 45;
     droppedGun.mods = 1;
-    buddy.LookAtItems({{0xFF000300, 0x4240, 24, true, 7, 8, 9, true}, droppedGun}, true);
+    coop::LocalItem droppedAmmo{0xFF000300, 0x4240, 24, true, 7, 8, 9, true};
+    buddy.LookAtItems({droppedAmmo, droppedGun}, true);
     std::vector<coop::Coop::ItemDropFrom> drops;
     CHECK(RunUntil({&host, &buddy}, [&] {
         for (auto& d : host.TakeItemDrops())
@@ -3075,6 +3895,18 @@ TEST(item_pickups_and_drops_reach_the_host_and_items_reach_friends)
     }));
     CHECK((drops.size() == 2 && drops[0].playerId == 1 && drops[0].drop.count == 24 &&
         drops[0].drop.health == net::kNoCondition && drops[1].drop.health == 45 && drops[1].drop.mods == 1));
+    // the host's game placed the one and not the other: the first is now the friend's copy, the second is given back
+    host.AnswerDrop(1, drops[0].drop.seq, 0xFF001500);
+    host.AnswerDrop(1, drops[1].drop.seq, 0);
+    std::vector<net::ItemCount> back;
+    CHECK(RunUntil({&host, &buddy}, [&] {
+        buddy.LookAtItems({droppedAmmo, droppedGun}, true);
+        for (auto& r : buddy.TakeItemRefunds())
+            back.push_back(r);
+        return !back.empty();
+    }));
+    CHECK((back.size() == 1 && back[0].item == 0x4332 && back[0].count == 1 && back[0].health == 45 &&
+        buddy.OurItemOf(0xFF001500) == 0xFF000300));
 
     host.SetWorldItems({});
     bool gone = false;
@@ -3118,7 +3950,7 @@ TEST(friend_items_real_pickups_and_quick_drops)
     CHECK(a.drops.empty());
     drop.present = true;
     a = items.Look({drop});
-    CHECK((a.drops.size() == 1 && a.drops[0].count == 5 && a.remove == std::vector<uint32_t>{0xFF000300}));
+    CHECK((a.drops.size() == 1 && a.drops[0].count == 5 && a.remove.empty()));
     drop.present = false;
     a = items.Look({drop});
     CHECK(a.drops.empty());
@@ -3135,11 +3967,15 @@ TEST(friend_item_copy_under_a_reused_id_is_not_our_drop)
     using coop::LocalItem;
     coop::FriendItems items;
     items.Look({});
-    // our player drops: sent, and removed here
+    // our player drops: sent; it is gone here at once (not to our player)
     LocalItem drop{0xFF000300, 0xCCEF2, 1, true, 7, 8, 9, true};
+    items.Holding({});
     auto a = items.Look({drop});
-    CHECK(a.drops.size() == 1 && a.remove == std::vector<uint32_t>{0xFF000300});
+    CHECK(a.drops.size() == 1 && a.remove.empty());
+    items.Holding({});
     a = items.Look({});
+    CHECK(a.takes.empty() && a.notTaken.size() == 1);
+    items.Dropped(1, 0xFF001389);
     // the host's item arrives, and the game gives our copy of it the ID it freed
     items.Heard({0xFF001389, 0xCCEF2, 1, true, 7, 8, 9});
     a = items.Look({});
@@ -3194,8 +4030,8 @@ TEST(friend_items_go_by_what_our_player_holds)
     items.Holding(held);
     LocalItem drop{0xFF000301, 0xCCEF2, 1, true, 7, 8, 9, true};
     a = items.Look({drop});
-    CHECK(a.drops.size() == 1 && a.remove == std::vector<uint32_t>{0xFF000301});
-    // still there a look later (the removal lags): not sent again
+    CHECK(a.drops.size() == 1 && a.remove.empty());
+    // still there a look later, not answered yet: not sent again
     items.Holding(held);
     a = items.Look({drop});
     CHECK(a.drops.empty());
@@ -3281,6 +4117,7 @@ TEST(friend_items_send_our_own_moves_and_follow_the_hosts)
     auto a = items.Look({can}, true, 1000);
     CHECK(a.moved.empty() && a.move.empty());
 
+    can.byMe = true;
     can.x = 160;
     can.ry = 1.5f;
     a = items.Look({can}, true, 1500);
@@ -3364,6 +4201,316 @@ TEST(friend_items_send_our_own_moves_and_follow_the_hosts)
     CHECK(a.move.size() == 1 && a.move[0].z == 9448);
 }
 
+TEST(friend_items_moved_in_our_game_alone_go_back_and_are_not_sent)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem can{0x171CAA, 0x171CE0, 1, true, 100, 0, 0, true};
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 100, 0, 0}, 1000);
+    items.Look({can}, true, 1000);
+
+    // our game's physics moved it, no player of ours: the host's place holds
+    can.x = 200;
+    auto a = items.Look({can}, true, 1500);
+    CHECK(a.moved.empty() && a.move.size() == 1 && a.move[0].x == 100);
+    a = items.Look({can}, true, 2000);
+    CHECK(a.moved.empty() && a.move.empty());
+    // it won't stay there: a few tries, then left alone until the host's item moves or ours lies right again
+    size_t tries = 1;
+    for (uint32_t word = 4000; word < 40000; word += 3000)
+    {
+        items.Heard({0x171CAA, 0x171CE0, 1, true, 100, 0, 0}, word);
+        a = items.Look({can}, true, word);
+        CHECK(a.moved.empty());
+        tries += a.move.size();
+    }
+    CHECK(tries == coop::kMaxFollowTries);
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 400, 0, 0}, 41000);
+    a = items.Look({can}, true, 41000);
+    CHECK(a.move.size() == 1 && a.move[0].x == 400);
+    can.x = 400;
+    items.Look({can}, true, 41500);
+    can.x = 500;
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 400, 0, 0}, 44000);
+    a = items.Look({can}, true, 44000);
+    CHECK(a.move.size() == 1);
+
+    // near our walking player, but it already lay elsewhere than the host's: not our player's doing
+    can.byMe = true;
+    can.x = 560;
+    a = items.Look({can}, true, 44500);
+    CHECK(a.moved.empty());
+}
+
+TEST(friend_item_the_host_let_go_of_is_followed_until_it_lies_still)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem can{0x171CAA, 0x171CE0, 1, true, 100, 0, 0, true};
+    auto word = [&](float x, bool held, uint32_t at) {
+        net::ItemState s{0x171CAA, 0x171CE0, 1, true, x, 0, 0};
+        s.held = held;
+        items.Heard(s, at);
+        auto a = items.Look({can}, true, at);
+        if (!a.move.empty())
+            can.x = a.move.back().x;
+        return a.move.size();
+    };
+    CHECK(word(100, false, 1000) == 0);
+    CHECK(word(150, true, 1500) == 1);
+    CHECK(word(200, false, 2000) == 1);   // let go of
+    CHECK(word(216, false, 2500) == 1);   // still rolling: near enough is not enough
+    CHECK(word(225, false, 5500) == 1);   // where it came to rest
+    CHECK(can.x == 225);
+    CHECK(word(225, false, 8500) == 0);   // it lies still there: done
+    // from then on it is near enough as any other item
+    can.x = 235;
+    CHECK(word(225, false, 11500) == 0);
+    CHECK(word(235, false, 14500) == 0);
+}
+
+TEST(friend_copy_made_while_the_hosts_item_falls_goes_where_it_comes_to_rest)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    const uint32_t hosts = 0xFF001389, ours = 0xFF000300;
+    items.Heard({hosts, 0x171CE0, 1, true, 100, 0, 28}, 1000);
+    CHECK(items.Look({}, true, 1000).make.size() == 1);
+    items.Made(hosts, ours);
+    LocalItem can{ours, 0x171CE0, 1, true, 100, 0, 28, true};
+    CHECK(items.Look({can}, true, 1500).move.empty());
+    can.z = 20;   // it fell on in our game too, but not as far
+    items.Heard({hosts, 0x171CE0, 1, true, 100, 0, 8}, 2000);
+    auto a = items.Look({can}, true, 2000);
+    CHECK((a.move.size() == 1 && a.move[0].ref == ours && a.move[0].z == 8));
+    can.z = 8;
+    items.Heard({hosts, 0x171CE0, 1, true, 100, 0, 8}, 5000);
+    CHECK(items.Look({can}, true, 5000).move.empty());
+    can.z = 20;   // from then on it is near enough as any other item
+    items.Heard({hosts, 0x171CE0, 1, true, 100, 0, 8}, 8000);
+    CHECK(items.Look({can}, true, 8000).move.empty());
+}
+
+TEST(friend_item_leads_until_it_lies_still_and_then_heeds_newer_words_only)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem can{0x171CAA, 0x171CE0, 1, true, 100, 0, 0, true};
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 100, 0, 0}, 1000);
+    items.Look({can}, true, 1000);
+    can.held = true;
+    can.x = 200;
+    auto a = items.Look({can}, true, 1500);
+    CHECK(a.moved.size() == 1 && a.moved[0].held);
+    can.held = false;
+    can.x = 300;   // thrown
+    a = items.Look({can}, true, 2000);
+    CHECK(a.moved.size() == 1 && !a.moved[0].held);
+    // the host's word is behind: it doesn't pull it back
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 200, 0, 0}, 2400);
+    a = items.Look({can}, true, 2500);
+    CHECK(a.move.empty());
+    a = items.Look({can}, true, 2000 + coop::kOwnItemMs);
+    CHECK(a.move.empty() && a.moved.empty());
+    a = items.Look({can}, true, 2500 + coop::kOwnItemMs);   // no longer ours, and the word is still the old one
+    CHECK(a.move.empty() && a.moved.empty());
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 200, 0, 0}, 2500 + coop::kOwnItemMs + coop::kLedWordMs);
+    a = items.Look({can}, true, 2600 + coop::kOwnItemMs + coop::kLedWordMs);   // the host's game decided otherwise
+    CHECK(a.move.size() == 1 && a.move[0].x == 200);
+
+    // one that never lies still is led for so long only
+    coop::FriendItems rolling;
+    LocalItem ball{0x171CAB, 0x171CE0, 1, true, 100, 0, 0, true};
+    rolling.Heard({0x171CAB, 0x171CE0, 1, true, 100, 0, 0}, 1000);
+    rolling.Look({ball}, true, 1000);
+    ball.held = true;
+    rolling.Look({ball}, true, 1500);
+    ball.held = false;
+    size_t sent = 0;
+    for (uint32_t t = 2000; t < 30000; t += 500)
+    {
+        ball.x += 20;
+        if (t % 3000 == 0)
+            rolling.Heard({0x171CAB, 0x171CE0, 1, true, ball.x, 0, 0}, t);
+        sent += rolling.Look({ball}, true, t).moved.size();
+    }
+    CHECK(sent <= coop::kMaxLooseMs / 500 + 1);
+}
+
+TEST(friend_lets_go_of_what_the_host_carries)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    LocalItem can{0x171CAA, 0x171CE0, 1, true, 100, 0, 0, true};
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 100, 0, 0}, 1000);
+    items.Look({can}, true, 1000);
+    can.held = true;
+    auto a = items.Look({can}, true, 1500);
+    CHECK(a.moved.size() == 1 && !a.letGo);
+    items.Heard({0x171CAA, 0x171CE0, 1, true, 150, 0, 60, 0, 0, 0, true}, 1900);
+    a = items.Look({can}, true, 2000);
+    CHECK(a.letGo && a.moved.empty() && a.move.size() == 1 && a.move[0].x == 150 && a.move[0].held);
+    can.held = false;
+    a = items.Look({can}, true, 2500);
+    CHECK(!a.letGo && a.moved.empty());
+}
+
+TEST(friend_drop_stays_and_becomes_the_copy_of_the_hosts)
+{
+    using coop::LocalItem;
+    coop::FriendItems items;
+    items.Look({}, true, 1000);
+    LocalItem drop{0xFF000300, 0xCCEF2, 2, true, 7, 8, 90, true};
+    drop.rz = 1;
+    auto a = items.Look({drop}, true, 1500);
+    CHECK(a.drops.size() == 1 && a.drops[0].z == 90 && a.drops[0].rz == 1 && a.drops[0].seq == 1 && a.remove.empty());
+    drop.z = 0;   // it fell to the ground
+    a = items.Look({drop}, true, 2000);
+    CHECK(a.drops.empty() && a.moved.empty() && a.remove.empty());
+    items.Dropped(1, 0xFF001389, 2100);
+    CHECK(items.OurRefOf(0xFF001389) == 0xFF000300 && items.HostRefOf(0xFF000300) == 0xFF001389);
+    a = items.Look({drop}, true, 2150);   // nothing said of it yet
+    CHECK(a.moved.empty() && a.remove.empty() && a.make.empty() && a.drops.empty());
+    items.Heard({0xFF001389, 0xCCEF2, 2, true, 7, 8, 60}, 2200);
+    a = items.Look({drop}, true, 2500);
+    CHECK(a.make.empty() && a.remove.empty() && a.move.empty() && a.moved.size() == 1 && a.moved[0].z == 0 &&
+        a.moved[0].ref == 0xFF001389);
+    a = items.Look({drop}, true, 3000);
+    CHECK(a.moved.empty() && a.move.empty());
+    // picked up later: an ordinary pick-up
+    drop.present = false;
+    a = items.Look({drop}, true, 9000);
+    CHECK(a.takes.size() == 1 && a.takes[0].ref == 0xFF001389 && a.takes[0].count == 2);
+}
+
+TEST(friend_drop_picked_up_or_refused_before_the_hosts_answer)
+{
+    using coop::LocalItem;
+    // picked up again at once: the host hears of it once it has said which item it is
+    coop::FriendItems items;
+    std::map<uint32_t, int32_t> held{{0xCCEF2, 5}};
+    auto look = [&](std::vector<LocalItem> l, uint32_t now) { items.Holding(held); return items.Look(l, true, now); };
+    look({}, 1000);
+    held[0xCCEF2] = 4;
+    LocalItem drop{0xFF000300, 0xCCEF2, 1, true, 7, 8, 9, true};
+    auto a = look({drop}, 1500);
+    CHECK(a.drops.size() == 1);
+    held[0xCCEF2] = 5;
+    a = look({}, 2000);
+    CHECK(a.takes.empty() && a.notTaken.empty());
+    items.Dropped(1, 0xFF001389, 2100);
+    items.Heard({0xFF001389, 0xCCEF2, 1, true, 7, 8, 9}, 2200);
+    a = look({}, 2500);
+    CHECK(a.takes.size() == 1 && a.takes[0].ref == 0xFF001389 && a.takes[0].base == 0xCCEF2 && a.make.empty());
+    items.Heard({0xFF001389, 0xCCEF2, 1, false, 7, 8, 9}, 3000);
+    a = look({}, 3100);
+    CHECK(a.takes.empty() && a.make.empty() && a.remove.empty());
+
+    // refused while it lies here: it goes, and our player gets it back
+    held[0xCCEF2] = 4;
+    drop.ref = 0xFF000301;
+    a = look({drop}, 4000);
+    CHECK(a.drops.size() == 1 && a.drops[0].seq == 2);
+    items.Dropped(2, 0, 4100);
+    a = look({drop}, 4500);
+    CHECK((a.remove == std::vector<uint32_t>{0xFF000301} && a.refunds.size() == 1 && a.refunds[0].item == 0xCCEF2 &&
+        a.refunds[0].count == 1));
+    held[0xCCEF2] = 5;
+    a = look({}, 5000);
+    CHECK(a.takes.empty() && a.refunds.empty());
+
+    // refused, but our player has picked it up meanwhile: nothing to give back
+    held[0xCCEF2] = 4;
+    drop.ref = 0xFF000302;
+    look({drop}, 6000);
+    items.Dropped(3, 0, 6100);
+    held[0xCCEF2] = 5;
+    a = look({}, 6500);
+    CHECK(a.takes.empty() && a.refunds.empty() && a.remove.empty());
+
+    // placed by the host's game but never shown (picked up there at once): ours goes in the end
+    held[0xCCEF2] = 4;
+    drop.ref = 0xFF000303;
+    look({drop}, 7000);
+    items.Dropped(4, 0xFF001400, 7100);
+    a = look({drop}, 7500);
+    CHECK(a.remove.empty());
+    a = look({drop}, 7200 + coop::kHostItemStaleMs);
+    CHECK(a.remove == std::vector<uint32_t>{0xFF000303});
+}
+
+TEST(npc_pose_round_trip_and_checks)
+{
+    NpcPose in;
+    in.ref = 0xFF001234;
+    in.bonesHash = 0xABCDEF01;
+    in.x = -70974.5f; in.y = 2329.5f; in.z = 8380.0f;
+    in.rootX = 1.5f; in.rootY = -2.5f; in.rootZ = 3.25f;
+    in.held = in.hosts = true;
+    for (int i = 0; i < 22 * 4; ++i)
+        in.quats.push_back(static_cast<int16_t>(i * 300 - 13000));
+    for (int i = 0; i < 22 * 7; ++i)
+        in.world.push_back(static_cast<int16_t>(i * 200 - 15000));
+    Bytes b = Encode(in);
+    Reader r(b);
+    MsgType type;
+    NpcPose out;
+    CHECK(r.Type(type) && type == MsgType::NpcPose && Decode(r, out));
+    CHECK(out.ref == in.ref && out.bonesHash == in.bonesHash && out.rootZ == 3.25f && out.x == in.x && out.z == in.z &&
+        out.quats == in.quats && out.world == in.world && out.held && !out.last && out.hosts);
+    NpcPose cut = in;
+    cut.world.resize(5);
+    Bytes b3 = Encode(cut);
+    Reader r3(b3);
+    CHECK(r3.Type(type) && Decode(r3, out) && out.world.empty());
+    auto refused = [&](const NpcPose& p) {
+        Bytes bytes = Encode(p);
+        Reader reader(bytes);
+        return reader.Type(type) && !Decode(reader, out);
+    };
+    NpcPose bad = in;
+    bad.rootX = NAN;
+    CHECK(refused(bad));
+    bad = in;
+    bad.ref = 0x14;   // each game's own player
+    CHECK(refused(bad));
+}
+
+TEST(body_poses_reach_the_host_and_the_other_friends)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK(RunUntil({&host, &a, &b}, [&] { return a.GetFriendState() == coop::FriendState::Joined &&
+        b.GetFriendState() == coop::FriendState::Joined; }));
+    NpcPose pose;
+    pose.ref = 0x104C0C;
+    pose.quats.assign(16, 100);
+    pose.names.assign(4, 1);
+    pose.x = 10;
+    pose.last = true;
+    pose.hosts = true;   // only the host's own game may say so
+    a.SendNpcPose(pose);
+    std::vector<NpcPose> onHost, onB, onA;
+    auto collect = [&] {
+        for (auto& p : host.TakeNpcPoses()) onHost.push_back(p);
+        for (auto& p : a.TakeNpcPoses()) onA.push_back(p);
+        for (auto& p : b.TakeNpcPoses()) onB.push_back(p);
+    };
+    CHECK(RunUntil({&host, &a, &b}, [&] { collect(); return !onHost.empty() && !onB.empty(); }));
+    CHECK((onHost.size() == 1 && onHost[0].ref == 0x104C0C && !onHost[0].hosts && onB.size() == 1 && onB[0].x == 10 &&
+        !onB[0].hosts && onA.empty()));
+    pose.x = 20;
+    pose.held = true;
+    host.SendNpcPose(pose);
+    CHECK(RunUntil({&host, &a, &b}, [&] { collect(); return !onA.empty() && onB.size() == 2; }));
+    CHECK((onA.size() == 1 && onA[0].x == 20 && onA[0].hosts && onA[0].held && onHost.size() == 1));
+    a.Stop();
+    b.Stop();
+    host.Stop();
+}
+
 TEST(friend_movables_move_both_ways_but_are_never_picked_up)
 {
     using coop::LocalItem;
@@ -3373,6 +4520,7 @@ TEST(friend_movables_move_both_ways_but_are_never_picked_up)
     items.Heard({0x10B8D0, 0x1093C0, 1, true, 10, 0, 0});
     auto a = items.Look({crate}, true, 1000);
     CHECK(a.moved.empty() && a.move.empty() && a.takes.empty());
+    crate.byMe = true;
     crate.x = 80;
     a = items.Look({crate}, true, 1500);
     CHECK(a.moved.size() == 1 && a.moved[0].ref == 0x10B8D0 && a.moved[0].x == 80);
@@ -3403,6 +4551,7 @@ TEST(friend_movables_move_both_ways_but_are_never_picked_up)
     items.Look({kicked}, true, 5000);
     kicked.x = 700;
     kicked.nearMe = false;
+    kicked.byMe = true;
     a = items.Look({kicked}, true, 5500);
     CHECK(a.moved.size() == 1 && a.moved[0].ref == 0x178A7C && a.moved[0].x == 700);
 }
@@ -3418,6 +4567,7 @@ TEST(friends_item_moves_reach_the_host_checked)
         {0x172217, 0x32EFE, 1, true, 0, 0, 50, 0, 0, 0, true}});
     coop::LocalItem can{0x171CAA, 0x171CE0, 1, true, 0, 0, 0, false};
     coop::LocalItem bottle{0x172217, 0x32EFE, 1, true, 0, 0, 50, false};
+    can.byMe = bottle.byMe = true;
     CHECK(RunUntil({&host, &buddy}, [&] { return !buddy.LookAtItems({can, bottle}, true).move.empty(); }));
     can.x = 100;
     buddy.LookAtItems({can, bottle}, true);
@@ -3487,6 +4637,10 @@ TEST(desyncs_are_what_lasts_past_the_fixes)
     Bytes b = Encode(DesyncReport{2, 0, 1});
     Reader r(b);
     CHECK(r.Type(mt) && mt == MsgType::DesyncReport && Decode(r, rep) && rep.npcs == 2 && rep.doors == 1);
+    Bytes said = Encode(DesyncReport{1, 0, 0, 0, 0, {"NPC 00163158 (Ranger\n, 1200 away): not here"}});
+    Reader rs(said);
+    CHECK(rs.Type(mt) && Decode(rs, rep) && rep.started.size() == 1 &&
+        rep.started[0] == "NPC 00163158 (Ranger , 1200 away): not here");
     Bytes many = Encode(DesyncReport{static_cast<uint16_t>(kMaxDesyncCount + 1), 0, 0});
     Reader rm(many);
     CHECK(rm.Type(mt) && !Decode(rm, rep));
@@ -3516,6 +4670,64 @@ TEST(friend_items_say_what_disagrees)
     items.Heard({0x172217, 0x32EFE, 1, true, 10, 0, 0}, 4000);
     a = items.Look({bottle}, true, 4000);
     CHECK(a.differ.size() == 1 && a.differ[0].ref == 0x172217 && a.differ[0].detail.find("gone here") == 0);
+}
+
+TEST(quests_and_variables_are_out_of_step_only_past_their_own_time)
+{
+    using coop::DesyncAspect;
+    using coop::DesyncKind;
+    coop::DesyncTracker t;
+    for (uint32_t ms = 0; ms <= 60000; ms += 5000)   // looked at every 5 s: seen that seldom is still one spell
+    {
+        t.Saw({DesyncKind::Quest, 0x104EAE, DesyncAspect::Stage, "stage 10 here, 20 in the host's game"}, ms);
+        t.Saw({DesyncKind::Variable, 0x104EAE, DesyncAspect::Stage, "bDone 0 here, 1 in the host's game"}, ms);
+        t.Saw({DesyncKind::Npc, 0x104C0C, DesyncAspect::Gear, "lacks 1"}, ms);
+        t.Saw({DesyncKind::Npc, 0x104C0C, DesyncAspect::Gear, "lacks 1"}, ms + 2500);
+        auto events = t.Sweep(ms + 2500);
+        CHECK(events.size() == (ms == 15000 || ms == 20000 || ms == 60000 ? 1u : 0u));
+        if (ms == 15000)
+            CHECK(events[0].what.kind == DesyncKind::Variable && t.Lasting().Total() == 0);   // the log's only
+        if (ms == 60000)
+            CHECK(events[0].what.kind == DesyncKind::Quest && t.Lasting().quests == 1 && t.Lasting().npcs == 1);
+    }
+    CHECK(t.Sweep(80000).size() == 3 && t.Lasting().Total() == 0);
+}
+
+TEST(screens_differ_by_forced_weather_and_effects)
+{
+    using coop::DesyncKind;
+    CHECK(coop::CompareScreens(0, {}, 0, {}).empty() && coop::CompareScreens(5, {1, 2}, 5, {2, 1}).empty());
+    auto d = coop::CompareScreens(5, {1, 2}, 0, {2, 3});
+    CHECK(d.size() == 3 && d[0].kind == DesyncKind::Weather && d[0].ref == 5 && d[1].ref == 1 && d[2].ref == 3);
+    CHECK(coop::CompareScreens(0, {}, 7, {})[0].ref == 7);
+    coop::DesyncTracker t;
+    for (uint32_t ms = 0; ms <= 120000; ms += 5000)
+    {
+        for (const auto& one : d)
+            t.Saw(one, ms);
+        CHECK(t.Sweep(ms).size() == (ms == 120000 ? 3u : 0u));
+    }
+    CHECK(t.Lasting().weather == 1 && t.Lasting().Total() == 1);   // the effects are for the log only
+
+    net::HostScreen said{0x000E3792, {1, 2, 3}}, heard;
+    net::Bytes b = net::Encode(said);
+    net::Reader r(b.data(), b.size());
+    net::MsgType type;
+    CHECK(r.Type(type) && type == net::MsgType::HostScreen && net::Decode(r, heard) && heard.forced == said.forced && heard.effects == said.effects);
+    b.pop_back();
+    net::Reader cut(b.data(), b.size());
+    CHECK(cut.Type(type) && !net::Decode(cut, heard));
+}
+
+TEST(values_each_player_keeps_are_not_out_of_step)
+{
+    const std::vector<std::string> order{"FalloutNV.esm", "Other.esm", "honesthearts.esm"};
+    CHECK(coop::IsOwnValue(0x000E7533, "CurTime", order) && !coop::IsOwnValue(0x000E7533, "bDone", order));
+    CHECK(!coop::IsOwnValue(0x000E7533, "", order) && !coop::IsOwnValue(0x010E7533, "curtime", order));
+    CHECK(coop::IsOwnValue(0x02008891, "fStartTimer", order) && coop::IsOwnValue(0x0017912D, "", order));
+    CHECK(!coop::IsOwnValue(0x05008891, "fStartTimer", order));
+    // what Black Mountain Radio played last
+    CHECK(coop::IsOwnValue(0x000E61A6, "LastSongPlayed2", order) && !coop::IsOwnValue(0x000E61A6, "testvar", order));
 }
 
 TEST(a_friends_lasting_desync_reaches_the_host)
@@ -4433,6 +5645,181 @@ TEST(quest_messages_round_trip_and_checks)
     for (uint32_t i = 0; i < kMaxQuestsPerMessage + 3; ++i)
         many.quests.push_back({0x1000 + i, 0x21, 0, {}, {}});
     CHECK(decodes(many, out) && out.quests.size() == kMaxQuestsPerMessage);
+}
+
+TEST(script_variables_and_line_answers_round_trip_and_check)
+{
+    auto type = [](const Bytes& b, MsgType want, auto& out) {
+        Reader r(b);
+        MsgType t;
+        return r.Type(t) && t == want && Decode(r, out);
+    };
+    ScriptVars vars;
+    CHECK(type(Encode(ScriptVars{}), MsgType::ScriptVars, vars) && vars.vars.empty());   // a friend asks for all
+    ScriptVar number{0x80664, 25, 0x4008000000000000ull}, ref{0x104A39, 1, 0xFEDCBA98ull};
+    CHECK((type(Encode(ScriptVars{{number, ref}}), MsgType::ScriptVars, vars) && vars.vars.size() == 2 &&
+        vars.vars[0] == number && vars.vars[1] == ref));
+    CHECK(!type(Encode(ScriptVars{{{0, 1, 5}}}), MsgType::ScriptVars, vars));
+    LineAnswer answer;
+    CHECK(type(Encode(LineAnswer{7}), MsgType::LineAnswer, answer) && answer.seq == 7);
+    CHECK(!type(Encode(LineAnswer{0}), MsgType::LineAnswer, answer));
+
+    PartyItems held, bear{2, {{0x104A2D, 1}, {0x15169, 40}}, {0x1000, 0x2000}};
+    CHECK(type(Encode(bear), MsgType::PartyItems, held) && held == bear);
+    CHECK(type(Encode(PartyItems{}), MsgType::PartyItems, held) && held == PartyItems{});
+    CHECK(!type(Encode(PartyItems{1, {{0xFF000123, 1}}, {}}), MsgType::PartyItems, held));
+    CHECK(!type(Encode(PartyItems{1, {{0x104A2D, -1}}, {}}), MsgType::PartyItems, held));
+    CHECK(!type(Encode(PartyItems{1, {}, {0}}), MsgType::PartyItems, held));
+
+    PlayerCommand said;
+    said.kind = PlayerCommandKind::LineSaid;
+    said.form = 0x105186;
+    PlayerCommand got;
+    CHECK(type(Encode(said), MsgType::PlayerCommand, got) && got.kind == PlayerCommandKind::LineSaid &&
+        got.form == 0x105186);
+}
+
+TEST(a_friends_conversation_waits_for_the_answer_to_its_last_line)
+{
+    coop::LineAnswers wait;
+    bool late = true;
+    CHECK(!wait.Waiting(1000, late) && !late);
+    uint16_t begin = wait.Sent(1000), end = wait.Sent(1100);
+    CHECK(begin && end && begin != end);
+    CHECK(wait.Waiting(1150, late) && !late);
+    wait.Answered(begin);
+    CHECK(wait.Waiting(1200, late));   // the start's answer isn't the end's
+    wait.Answered(end);
+    CHECK(!wait.Waiting(1201, late) && !late);
+
+    wait.Sent(5000);
+    CHECK(wait.Waiting(5000 + coop::LineAnswers::kMostMs - 1, late) && !late);
+    CHECK(!wait.Waiting(5000 + coop::LineAnswers::kMostMs, late) && late);
+    CHECK(!wait.Waiting(5000 + coop::LineAnswers::kMostMs + 1, late) && !late);   // said once
+    wait.Sent(0xFFFFFFF0u);
+    CHECK(wait.Waiting(0x10, late) && !late);   // the clock starts over
+    wait.Forget();
+    CHECK(!wait.Waiting(0x11, late) && !late);
+    for (int i = 0; i < 70000; ++i)
+        CHECK(wait.Sent(0) != 0);
+}
+
+TEST(what_a_friends_line_took_isnt_counted_again)
+{
+    coop::LineTakings t;
+    t.Said(1, 5, 4);
+    CHECK(t.Left(1, 0x144C3E, 100) == 100);
+    t.Took(1, 5, 0x144C3E, 100);
+    t.Took(1, 0, 0xF, 7);   // no number: nothing to tell it by
+    CHECK(t.Left(1, 0x144C3E, 100) == 0 && t.Left(1, 0xF, 7) == 7 && t.Left(2, 0x144C3E, 100) == 100);
+    t.Said(1, 6, 4);   // it hadn't heard line 5's answer when it counted
+    CHECK(t.Left(1, 0x144C3E, 100) == 0 && t.Left(1, 0x144C3E, 130) == 30);
+    t.Took(1, 6, 0x144C3E, 30);
+    t.Said(1, 7, 5);
+    CHECK(t.Left(1, 0x144C3E, 30) == 0 && t.Left(1, 0x144C3E, 50) == 20);
+    t.Said(1, 8, 7);
+    CHECK(t.Left(1, 0x144C3E, 50) == 50);
+
+    t.Took(1, 0xFFFF, 0xF, 10);   // the numbers start over
+    t.Said(1, 1, 0xFFFE);
+    CHECK(t.Left(1, 0xF, 10) == 0);
+    t.Said(1, 2, 1);
+    CHECK(t.Left(1, 0xF, 10) == 10);
+    t.Took(1, 50, 0xF, 10);
+    t.Said(1, 1, 0);   // left and came back
+    CHECK(t.Left(1, 0xF, 10) == 10);
+    t.Took(2, 3, 0xF, 10);
+    t.Clear();
+    CHECK(t.Left(2, 0xF, 10) == 10);
+
+    coop::LineAnswers wait;
+    CHECK(wait.Heard() == 0);
+    uint16_t begin = wait.Sent(0);
+    wait.Sent(0);
+    wait.Answered(begin);
+    CHECK(wait.Heard() == begin);
+}
+
+TEST(a_partys_quest_item_counts_for_all_and_is_taken_once)
+{
+    using coop::Holder;
+    auto takes = [](int32_t count, int32_t own, std::vector<Holder> others) {
+        std::string out;
+        for (const Holder& h : coop::TakeFromOthers(count, own, others))
+            out += std::to_string(h.player) + ":" + std::to_string(h.count) + " ";
+        return out;
+    };
+    CHECK(coop::MostHeld(0, {}) == 0);
+    CHECK(coop::MostHeld(0, {{1, 1}}) == 1);
+    CHECK(coop::MostHeld(1, {{1, 1}, {2, 1}}) == 1);   // each has one: a line that wants exactly one still fits
+    CHECK(coop::MostHeld(5, {{1, 3}}) == 5);
+    CHECK(takes(1, 0, {{1, 1}}) == "1:1 ");
+    CHECK(takes(1, 1, {{1, 1}}) == "1:1 ");   // each was given one: both go, or it could be handed over twice
+    CHECK(takes(1, 1, {{1, 2}}).empty());   // the one talking has it: the other keeps theirs
+    CHECK(takes(1, 3, {{1, 3}}).empty() && takes(3, 3, {{1, 3}, {2, 1}}) == "1:3 ");
+    CHECK(takes(1, 0, {{0, 1}, {2, 1}}) == "0:1 ");   // from one of them, not both
+    CHECK(takes(5, 2, {{0, 2}, {2, 9}}) == "0:2 2:1 ");
+    CHECK(takes(5, 0, {{1, 2}}) == "1:2 ");
+    CHECK(takes(0, 0, {{1, 2}}).empty() && takes(1, 0, {}).empty() && takes(1, -3, {{1, 4}}) == "1:1 ");
+}
+
+TEST(a_friends_line_is_answered_and_script_variables_and_items_reach_everyone)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    host.SetMyItems(PartyItems{0, {{0x104A2D, 1}}, {}});
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK(b.Join("127.0.0.1", kTestPort, "B"));
+    CHECK(RunUntil({&host, &a, &b}, [&] {
+        return a.GetFriendState() == coop::FriendState::Joined && b.GetFriendState() == coop::FriendState::Joined;
+    }));
+    a.SetMyItems(PartyItems{0, {{0x15169, 3}}, {0x1000}});
+    uint8_t idA = a.MyPlayerId(), idB = b.MyPlayerId();
+    CHECK(RunUntil({&host, &a, &b}, [&] {
+        auto has = [](const coop::Coop& c, uint8_t player, uint32_t form) {
+            auto it = c.PartyItems().find(player);
+            return it != c.PartyItems().end() && !it->second.items.empty() && it->second.items[0].form == form;
+        };
+        return has(a, 0, 0x104A2D) && has(b, 0, 0x104A2D) && has(b, idA, 0x15169) && has(host, idA, 0x15169);
+    }));
+    CHECK(!a.PartyItems().count(idA));
+
+    std::vector<ScriptVar> sent, gotA, gotB;
+    for (uint32_t i = 0; i < 600; ++i)
+        sent.push_back({0x3000 + i, 1, i});
+    a.AskScriptVars();
+    std::vector<uint8_t> asks;
+    CHECK(RunUntil({&host, &a, &b}, [&] {
+        for (uint8_t p : host.TakeScriptVarAsks()) asks.push_back(p);
+        return !asks.empty();
+    }));
+    CHECK(asks == std::vector<uint8_t>{idA});
+    host.SendScriptVars(sent, idA);
+    host.SendScriptVars({{0x80664, 25, 3}});
+    CHECK(RunUntil({&host, &a, &b}, [&] {
+        for (const ScriptVar& v : a.TakeScriptVars()) gotA.push_back(v);
+        for (const ScriptVar& v : b.TakeScriptVars()) gotB.push_back(v);
+        return gotA.size() >= sent.size() + 1 && !gotB.empty();
+    }));
+    CHECK(gotA.size() == sent.size() + 1 && std::equal(sent.begin(), sent.end(), gotA.begin()));
+    CHECK(gotB == (std::vector<ScriptVar>{{0x80664, 25, 3}}));
+
+    // refused (nobody is talking): answered at once, so that nobody waits
+    b.SendDialogueLine({0x10F1A2, true, 0x222222, 9, {{0x104A2D, 1}}});
+    std::vector<uint16_t> answers;
+    CHECK(RunUntil({&host, &a, &b}, [&] {
+        for (uint16_t seq : b.TakeLineAnswers()) answers.push_back(seq);
+        return !answers.empty();
+    }));
+    CHECK(answers == std::vector<uint16_t>{9} && host.TakeDialogueLines().empty());
+    host.AnswerLine(idB, 10);
+    CHECK(RunUntil({&host, &a, &b}, [&] { return b.TakeLineAnswers() == std::vector<uint16_t>{10}; }));
+    CHECK(a.TakeLineAnswers().empty());
+
+    b.Stop();
+    a.Stop();
+    CHECK(RunUntil({&host}, [&] { return host.PartyItems().empty(); }));
+    host.Stop();
 }
 
 TEST(quest_news_says_what_the_game_would_have_shown)
@@ -5451,6 +6838,43 @@ TEST(friend_objects_follow_the_host)
     CHECK(full.Known() == coop::kMaxKnownObjects);
 }
 
+TEST(a_destroyed_flag_our_own_script_sets_back_is_left_to_it)
+{
+    coop::FriendObjects f;
+    int model1 = 0, model2 = 0;
+    coop::LocalObject here{true, false, &model1};
+    auto look = [&](uint32_t) { return here; };
+    auto sets = [&](uint32_t looks) {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < looks; ++i)
+            for (const coop::ObjectAction& a : f.Due(look))
+                n += a.setDestroyed;
+        return n;
+    };
+    f.Heard({0x0E7A16, true});
+    for (uint32_t i = 0; i < coop::kDestroyedTries; ++i)
+    {
+        std::vector<coop::ObjectAction> a = f.Due(look);
+        CHECK(a.size() == 1 && a[0].setDestroyed && a[0].destroyed && a[0].again == (i > 0));
+        CHECK(a.size() == 1 && a[0].leftToUs == (i == coop::kDestroyedTries - 1));
+    }
+    // the host's list comes again every 10 s and changes nothing; one more try each so many looks
+    f.Heard({0x0E7A16, true});
+    CHECK(sets(coop::kDestroyedRetryLooks - 1) == 0);
+    CHECK(sets(1) == 1);
+    CHECK(sets(coop::kDestroyedRetryLooks * 3) == 3);
+    // loaded again, changed by the host, or settled once: tried afresh
+    here.model = &model2;
+    CHECK(sets(10) == coop::kDestroyedTries);
+    here.destroyed = true;
+    CHECK(sets(1) == 0);
+    here.destroyed = false;
+    CHECK(sets(10) == coop::kDestroyedTries);
+    here.destroyed = true;
+    f.Heard({0x0E7A16, false});
+    CHECK(sets(10) == coop::kDestroyedTries);
+}
+
 TEST(object_health_and_hit_messages_check_their_numbers)
 {
     MsgType t;
@@ -5645,6 +7069,9 @@ TEST(quest_command_messages_check_their_values)
     CHECK(decodes(complete, out) && out == complete);
     QuestCommand fromScript{K::SetStage, 0x000F8892, 40, 0, 0x0010A1B2, 0x0016C3D4};
     CHECK(decodes(fromScript, out) && out == fromScript && out.script == 0x0010A1B2 && out.source == 0x0016C3D4);
+    QuestCommand used{K::SetStage, 0x000F8892, 40, 0, 0x0010A1B2, 0x0016C3D4, 1};
+    CHECK(decodes(used, out) && out == used && out.onActivate == 1 && !(out == fromScript));
+    CHECK(!decodes({K::SetStage, 0x000F8892, 40, 0, 0x0010A1B2, 0x0016C3D4, 2}, out));
     CHECK(!decodes({K::SetStage, 0x000F8892, 40, 0, 0xFF000801, 0}, out));
     CHECK(!decodes({K::SetStage, 0, 40, 0}, out));
     CHECK(!decodes({K::SetStage, 0xFF000801, 40, 0}, out));
@@ -5682,6 +7109,295 @@ TEST(script_blocks_are_read_from_compiled_scripts)
     CHECK(!coop::ScriptHasBlock(nullptr, 0, coop::kBlockOnActivate));
 }
 
+TEST(the_host_decides_who_is_hurt_and_dies)
+{
+    coop::HostNpcFacts f;
+    f.hostRuns = f.companion = true;
+    CHECK(coop::HurtHere(f) && coop::DeathEventNow(f));   // the host's own game
+    f.friendGame = true;
+    CHECK(!coop::HurtHere(f) && !coop::DeathEventNow(f));
+    f.byOurPlayer = true;   // the host ignores our hits on companions
+    CHECK(!coop::HurtHere(f));
+    f.companion = false;   // any other NPC: our hit shows at once, its scripts wait for the host
+    CHECK(coop::HurtHere(f) && !coop::DeathEventNow(f));
+    f.byOurPlayer = false;
+    CHECK(!coop::HurtHere(f));
+    f.modsOwn = true;
+    CHECK(coop::HurtHere(f) && !coop::DeathEventNow(f));
+    f.modsOwn = false;
+    f.deadOnHost = true;
+    CHECK(coop::HurtHere(f) && coop::DeathEventNow(f));
+    f.deadOnHost = f.hostRuns = false;   // made or loaded in our game alone
+    CHECK(coop::HurtHere(f) && coop::DeathEventNow(f));
+    f.companion = true;   // a companion the host doesn't share just now
+    CHECK(!coop::HurtHere(f) && !coop::DeathEventNow(f));
+}
+
+TEST(which_block_of_a_script_runs)
+{
+    std::vector<uint8_t> two = {0x1D, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x06, 0x00, 0x0A, 0x00, 1, 2, 3, 4,      // 4: Begin OnDeath
+        0x1C, 0x00, 0x01, 0x00, 0x39, 0x10, 0x01, 0x00, 9,   // 14: on a reference, a command
+        0x11, 0x00, 0x00, 0x00,                              // 23: End
+        0x10, 0x00, 0x06, 0x00, 0x02, 0x00, 1, 2, 3, 4,      // 27: Begin OnActivate
+        0x39, 0x10, 0x01, 0x00, 9,                           // 37: a command
+        0x11, 0x00, 0x00, 0x00};                             // 42: End
+    auto at = [&](size_t offset) { return coop::ScriptBlockAt(two.data(), two.size(), offset); };
+    CHECK(at(22) == 0x0A);
+    CHECK(at(41) == coop::kBlockOnActivate);
+    CHECK(at(2) == -1 && at(24) == -1 && at(two.size()) == -1);
+    CHECK(coop::ScriptBlockAt(nullptr, 0, 0) == -1);
+}
+
+TEST(a_triggers_script_names_the_quests_it_asks_for)
+{
+    // two blocks, on entering (26) and leaving (27) a trigger; the first asks GetQuestRunning <form 16>, twice, and
+    // GetQuestCompleted <form 3>
+    std::vector<uint8_t> asks = {'X', 0x38, 0x10, 5, 0, 1, 0, 'r', 16, 0, 'X', 0x38, 0x10, 5, 0, 1, 0, 'r', 16, 0,
+        'X', 0x22, 0x12, 5, 0, 1, 0, 'r', 3, 0};
+    std::vector<uint8_t> code = {0x1D, 0, 0, 0, 0x10, 0, 6, 0, 26, 0, 0, 0, 0, 0, 0x16, 0,
+        static_cast<uint8_t>(asks.size()), 0};
+    code.insert(code.end(), asks.begin(), asks.end());
+    std::vector<uint8_t> enterOnly = code;
+    std::vector<uint8_t> leave = {0x11, 0, 0, 0, 0x10, 0, 6, 0, 27, 0, 0, 0, 0, 0, 0x11, 0, 0, 0};
+    code.insert(code.end(), leave.begin(), leave.end());
+    CHECK((coop::TriggerQuestTests(code.data(), code.size()) == std::vector<uint16_t>{16, 3}));
+    CHECK(coop::TriggerQuestTests(enterOnly.data(), enterOnly.size()).empty());
+    CHECK(coop::TriggerQuestTests(nullptr, 0).empty());
+    CHECK(coop::IsAreaScript(code.data(), code.size()) && !coop::IsAreaScript(enterOnly.data(), enterOnly.size()));
+    CHECK(!coop::IsAreaScript(nullptr, 0));
+    code[18 + 7] = 'G';   // the first asks for a global instead: the second still names form 16
+    CHECK((coop::TriggerQuestTests(code.data(), code.size()) == std::vector<uint16_t>{16, 3}));
+}
+
+TEST(a_script_names_the_quest_variables_it_sets_for_a_player)
+{
+    using coop::PlayerSet;
+    // a block: its kind, the length of its code, and "player" as form <who> (0: for anyone)
+    auto begin = [](std::vector<uint8_t>& code, uint8_t kind, uint8_t who) {
+        std::vector<uint8_t> b = {0x10, 0, static_cast<uint8_t>(who ? 11 : 8), 0, kind, 0, 0, 0, 0, 0,
+            static_cast<uint8_t>(who ? 1 : 0), 0};
+        if (who)
+            b.insert(b.end(), {'r', who, 0});
+        code.insert(code.end(), b.begin(), b.end());
+    };
+    // set <quest>.<var> to <expression>
+    auto set = [](std::vector<uint8_t>& code, uint8_t quest, uint8_t var, std::vector<uint8_t> to) {
+        code.insert(code.end(), {0x15, 0, static_cast<uint8_t>(8 + to.size()), 0, 'r', quest, 0, 's', var, 0,
+            static_cast<uint8_t>(to.size()), 0});
+        code.insert(code.end(), to.begin(), to.end());
+    };
+    auto end = [](std::vector<uint8_t>& code) { code.insert(code.end(), {0x11, 0, 0, 0}); };
+    auto read = [](const std::vector<uint8_t>& code) { return coop::SetsByPlayer(code.data(), code.size()); };
+
+    std::vector<uint8_t> code = {0x1D, 0, 0, 0};
+    begin(code, 3, 1);   // OnAdd player
+    set(code, 2, 7, {' ', 'r', 2, 0, 's', 7, 0, ' ', '1', ' ', '+'});   // counts
+    set(code, 2, 8, {' ', '1'});
+    end(code);
+    begin(code, 0, 0);   // GameMode: not in answer to anyone
+    set(code, 2, 9, {' ', '1'});
+    end(code);
+    CHECK((read(code) == std::vector<PlayerSet>{{2, 7, 1, false, true}, {2, 8, 1, false, false}}));
+
+    std::vector<uint8_t> area = {0x1D, 0, 0, 0};
+    begin(area, 26, 0);   // OnTriggerEnter, anyone
+    set(area, 3, 4, {' ', '1'});
+    set(area, 3, 5, {' ', '1'});
+    end(area);
+    begin(area, 27, 0);   // and on leaving, one of the two is set back: where the player is
+    set(area, 3, 4, {' ', '0'});
+    end(area);
+    CHECK((read(area) == std::vector<PlayerSet>{{3, 5, 0, true, false}}));
+
+    std::vector<uint8_t> global = {0x1D, 0, 0, 0};
+    begin(global, 26, 1);
+    global.insert(global.end(), {0x15, 0, 7, 0, 'G', 4, 0, 2, 0, ' ', '1'});   // set a global to 1
+    global.insert(global.end(), {0x15, 0, 12, 0, 'G', 5, 0, 7, 0, ' ', 'G', 5, 0, ' ', '1', '+'});   // counts
+    end(global);
+    CHECK((read(global) == std::vector<PlayerSet>{{4, 0, 1, true, false}, {5, 0, 1, true, true}}));
+    CHECK(coop::IsClockGlobal(0x38) && !coop::IsClockGlobal(0x0010C5B4));
+
+    area.pop_back();
+    CHECK(read(area).empty());   // broken off
+    CHECK(coop::SetsByPlayer(nullptr, 0).empty());
+}
+
+TEST(what_a_friend_did_counts_once)
+{
+    CHECK(!coop::AlreadyDone(0, 0, false, false));   // nothing to know it by: it counts each time, as in the game
+    CHECK(!coop::AlreadyDone(1, 0, false, false));
+    CHECK(coop::AlreadyDone(1, 1, false, false));    // our own "do once" is set
+    CHECK(!coop::AlreadyDone(3, 2, false, false));
+    CHECK(!coop::AlreadyDone(0, 0, true, false));
+    CHECK(coop::AlreadyDone(0, 0, true, true));      // it took itself away, here too
+
+    std::vector<std::string> order = {"FalloutNV.esm", "DeadMoney.esm"};
+    CHECK(coop::TakesFriendProgress(0x0011A9F1, order, {}));    // snow globes
+    CHECK(coop::TakesFriendProgress(0x0015BB01, order, {}));    // the ending
+    CHECK(!coop::TakesFriendProgress(0x001411A8, order, {}));   // a disguise's reputations
+    CHECK(!coop::TakesFriendProgress(0x0011F8A2, order, {}));   // the Strip's passers-by
+    CHECK(!coop::TakesFriendProgress(0x01005DCB, order, {}) && coop::TakesFriendProgress(0x00005DCB, order, {}));
+    CHECK(!coop::TakesFriendProgress(0x05000001, order, {}));
+
+    net::QuestProgress p, got;
+    p.script = 0x169538;
+    p.vars = {{0x11A9F1, 7, 0x3FF0000000000000ull}};
+    p.ref = 0x1234;
+    p.gone = true;
+    p.was = {{0x10C5B4, 0, 0}};
+    p.own = {{0x1234, 1, 5}};
+    Bytes b = Encode(p);
+    Reader r(b);
+    MsgType type;
+    CHECK(r.Type(type) && type == MsgType::QuestProgress && Decode(r, got));
+    CHECK(got.script == p.script && got.ref == p.ref && got.gone && got.vars == p.vars && got.was == p.was && got.own == p.own);
+    p.vars.clear();
+    b = Encode(p);
+    Reader none(b);
+    CHECK(none.Type(type) && !Decode(none, got));
+}
+
+TEST(a_friends_visit_doesnt_mark_a_scene_done)
+{
+    std::vector<std::string> order = {"FalloutNV.esm", "LonesomeRoad.esm", "DeadMoney.esm", "HonestHearts.esm",
+        "OldWorldBlues.esm"};
+    static const uint32_t kWait[] = {
+        0x0017B773, 0x001790F7, 0x00173F94, 0x00171B96, 0x0016AEF3, 0x0016AD04, 0x0016A93D, 0x0016A93C, 0x00169E13,
+        0x001690B2, 0x0016475C, 0x00163C1B, 0x001630CC, 0x001628F4, 0x001628F2, 0x001628F1, 0x00161E53, 0x001618C4,
+        0x0016007A, 0x0015D849, 0x0015B7A6, 0x0015977F, 0x00158351, 0x00157EF1, 0x001579A1, 0x00157375, 0x00154239,
+        0x001541E3, 0x0015356A, 0x00151E3B, 0x00148A31, 0x001483FA, 0x00147347, 0x00147345, 0x00145EB9, 0x00144EB4,
+        0x00142A7D, 0x00140C95, 0x00140C94, 0x0013D488, 0x0013A354, 0x001382A0, 0x00135B40, 0x00134FEB, 0x00134FE9,
+        0x00134FD9, 0x00134FD8, 0x00134FD7, 0x001347D0, 0x001347CF, 0x00133F26, 0x00133074, 0x00131F99, 0x001299A8,
+        0x0012937C, 0x0011E65E, 0x00119786, 0x00119505, 0x0010521F, 0x000FF57B, 0x000FD11A, 0x000FB4DE, 0x000FB4DD,
+        0x000F8291, 0x000F6271, 0x000E8D17, 0x000E88BA, 0x000E88B7, 0x000E27E0, 0x000D7F5F, 0x0006919D, 0x02012669,
+        0x0200F226, 0x0200C736, 0x0200130E, 0x03011176, 0x03010A17, 0x0300F30B, 0x0300DD6A, 0x0300A7CC, 0x04013647,
+        0x04013640, 0x0401363D, 0x040038C8, 0x0100DBF2, 0x0100CD49, 0x01009714, 0x01009713, 0x01009712, 0x01009710,
+        0x0100970E, 0x01009235, 0x010087E5, 0x010086BD, 0x01003E27,
+    };
+    CHECK(sizeof(kWait) / sizeof(kWait[0]) == 95);
+    for (uint32_t script : kWait)
+        CHECK(coop::WaitsForHost(script, order));
+    CHECK(!coop::WaitsForHost(0x02142A7D, order) && !coop::WaitsForHost(0x0000130E, order));   // another file's
+    CHECK(!coop::WaitsForHost(0x05142A7D, order));
+    // these do all they do by what they note, or only to whoever is there
+    static const uint32_t kCount[] = {
+        0x00169538,   // snow globes
+        0x001295AA,   // Camp Forlorn Hope's mess hall
+        0x001190A3,   // Benny is seen
+        0x0011750A,   // the Platinum Chip
+        0x0016768B,   // Kimball's visit begins
+        0x0012B03C,   // a disguise is put on
+        0x0200ED54,   // the starlet's tapes
+        0x0100BBE8,   // ED-E's upgrades
+    };
+    for (uint32_t script : kCount)
+        CHECK(!coop::WaitsForHost(script, order));
+}
+
+TEST(a_friends_surgery_on_caesar_counts_in_the_hosts_game)
+{
+    using namespace coop;
+    auto stage = [](uint32_t script, uint32_t number) { return SurgeryOf(script, kSurgeryQuest, true, false, number); };
+    CHECK(stage(kSurgeryMachineScript, 105) == Surgery::Cured && stage(kCaesarScript, 100) == Surgery::Cured);
+    CHECK(stage(kSurgeryMachineScript, 130) == Surgery::KilledByMachine && stage(kCaesarScript, 101) == Surgery::Killed);
+    CHECK(stage(kSurgeryMachineScript, 100) == Surgery::None && stage(kCaesarScript, 255) == Surgery::None);
+    CHECK(SurgeryOf(kSurgeryMachineScript, kSurgeryQuest, false, true, 30) == Surgery::Repaired);
+    CHECK(SurgeryOf(kSurgeryMachineScript, kSurgeryQuest, false, true, 35) == Surgery::None);
+    CHECK(SurgeryOf(kSurgeryMachineScript, 0x000F43DD, true, false, 105) == Surgery::None);
+    CHECK(SurgeryOf(0x00154239, kSurgeryQuest, true, false, 105) == Surgery::None);
+    CHECK(IsSurgeryAnswer(kCaesarScript, kSurgeryQuest, true, 100));
+    CHECK(!IsSurgeryAnswer(kCaesarScript, kSurgeryQuest, true, 255));   // attacked: the host's game says that itself
+}
+
+TEST(the_boat_to_the_fort_takes_whoever_asked_for_it)
+{
+    coop::FortBoat boat;
+    CHECK(boat.Player() == 0);
+    boat.Taken(2, 67987, -91786);   // the friend at the cove, wherever the host is
+    CHECK(boat.Player() == 2 && boat.FromCove());
+    CHECK(boat.GoesAlong(coop::FortBoat::kFerryman, 0));
+    CHECK(boat.GoesAlong(0x00096BEE, 2) && !boat.GoesAlong(0x00096BEE, 0) && !boat.GoesAlong(0x00096BEE, 1));
+    boat.Taken(0, 95948, 38349);    // the host at the Fort's gate
+    CHECK(boat.Player() == 0 && !boat.FromCove());
+    CHECK(boat.GoesAlong(0x00096BEE, 0) && !boat.GoesAlong(0x00096BEE, 2));
+    CHECK(coop::FortBoat::IsEnd(0x00129539) && coop::FortBoat::IsEnd(0x00139B67) && !coop::FortBoat::IsEnd(0x14));
+    constexpr auto fort = coop::FortBoat::SpotOf(coop::FortBoat::kFortEnd), cove = coop::FortBoat::SpotOf(coop::FortBoat::kCoveEnd);
+    CHECK(fort.space == 0x000DA726 && fort.x == 95607 && cove.space == 0x000DA726 && cove.x == 67946);
+}
+
+TEST(the_host_runs_the_areas_a_friend_steps_into)
+{
+    std::vector<std::string> order = {"FalloutNV.esm", "LonesomeRoad.esm", "DeadMoney.esm", "HonestHearts.esm",
+        "OldWorldBlues.esm"};
+    static const uint32_t kRun[] = {
+        0x0017B589, 0x00177740, 0x0014F0EE, 0x00158641, 0x00157F0B, 0x00157EF4, 0x001554E9, 0x00161F0A, 0x0014F083,
+        0x0014E94F, 0x0014E94E, 0x0014E94B, 0x0014C655, 0x0014AE23, 0x0014AE20, 0x0013B152, 0x00148088, 0x00148086,
+        0x0014807E, 0x00140C96, 0x00141148, 0x00154239, 0x0013A354, 0x00137A77, 0x001377A0, 0x0013779F, 0x00133F29, 0x00133F26,
+        0x00133074, 0x00131F99, 0x00117E77, 0x0011C0BA, 0x00116F13, 0x000E27E0, 0x000A418D, 0x000A4190, 0x0014F0EF,
+        0x001298AD, 0x000D7F5F, 0x000FDA84, 0x000FF57B, 0x00174774, 0x0016AD04, 0x00171B96, 0x0010521F, 0x00144EB4,
+        0x00148A31, 0x0013BF55, 0x0006919D, 0x000F8291, 0x000F6271, 0x000FD11A, 0x00173F94, 0x001735C1, 0x00176267,
+        0x00151E7F, 0x001618C4, 0x001628F4, 0x001790F7, 0x00127467, 0x0012084E, 0x00158351, 0x000E8D17, 0x0015EECA,
+        0x001330F9, 0x001330F6, 0x03010A17, 0x0300F8D3, 0x0300DA45, 0x0300B754, 0x0300B6A1, 0x0300B3D7, 0x0300B3D6,
+        0x03009ECB, 0x030099CE, 0x0300A361, 0x030095E6, 0x0300F30B, 0x02012669, 0x0200C736, 0x02013A7A, 0x02013A79,
+        0x04012D5D, 0x0400F083, 0x0100DDD3, 0x0100D911, 0x0100B64B, 0x0100B6AF, 0x0100DC6A, 0x0100DC45, 0x01009380,
+        0x01008997, 0x01008C0A, 0x0100D781, 0x0100D782, 0x0100E109, 0x01003E27, 0x010086BD, 0x0100A90C, 0x01008950,
+        0x0100C830,
+    };
+    CHECK(sizeof(kRun) / sizeof(kRun[0]) == 101);
+    for (uint32_t script : kRun)
+        CHECK(coop::RunsForFriend(script, order));
+    CHECK(!coop::RunsForFriend(0x02131F99, order) && !coop::RunsForFriend(0x05131F99, order));   // another file's
+    // these would happen to the host's player, wherever that is, or follow where one player stands
+    static const uint32_t kNot[] = {
+        0x00142A7D,   // the Legate's gate
+        0x00140C95,   // General Oliver
+        0x001251C0,   // guard duty at the Silver Rush
+        0x000E88BA,   // Vault 11's chair
+        0x00174F37,   // Camp McCarran's north half
+        0x0200130E,   // the Sierra Madre's fountain
+        0x0200ADBB,   // knocked out in the casino's lobby
+        0x0300A7CC,   // the arrival in Zion
+        0x01009235,   // Ulysses' slides
+        0x00169538,   // snow globes
+    };
+    for (uint32_t script : kNot)
+        CHECK(!coop::RunsForFriend(script, order));
+}
+
+TEST(people_who_leave_once_nobody_sees_it)
+{
+    const std::vector<std::string> order = {"FalloutNV.esm", "DeadMoney.esm"};
+    for (uint32_t script : {0x0015D791u, 0x00165AF1u, 0x0017B77Cu})
+        CHECK(coop::WaitsTillAllAreAway(script, order));
+    CHECK(!coop::WaitsTillAllAreAway(0x0115D791, order) && !coop::WaitsTillAllAreAway(0x0015D791, {}));
+    CHECK(!coop::WaitsTillAllAreAway(0x001629AA, order));   // Victor
+}
+
+TEST(area_step_messages_check_their_ids)
+{
+    auto decodes = [](const AreaStep& in, AreaStep& out) {
+        Bytes b = Encode(in);
+        Reader r(b);
+        MsgType t;
+        return r.Type(t) && t == MsgType::AreaStep && Decode(r, out);
+    };
+    AreaStep out;
+    AreaStep in{0x00131F98, 0x00131F99, true}, away{0x00131F98, 0x00131F99, false};
+    CHECK(decodes(in, out) && out == in);
+    CHECK(decodes(away, out) && out == away);
+    CHECK(!decodes({0, 0x00131F99, true}, out));
+    CHECK(!decodes({0x14, 0x00131F99, true}, out));
+    CHECK(!decodes({0xFF000801, 0x00131F99, true}, out));
+    CHECK(!decodes({0x00131F98, 0, true}, out));
+    CHECK(!decodes({0x00131F98, 0xFF000801, true}, out));
+    Bytes b = Encode(in);
+    b.pop_back();
+    Reader r(b);
+    MsgType t;
+    CHECK(r.Type(t) && !Decode(r, out));
+}
+
 TEST(a_friends_scripts_quest_commands_go_to_the_host)
 {
     using coop::QuestCommandHere;
@@ -5694,6 +7410,11 @@ TEST(a_friends_scripts_quest_commands_go_to_the_host)
     f.replaying = true;
     CHECK(coop::ForQuestCommand(f) == QuestCommandHere::NotHere);
     f.replaying = false;
+    f.hostNpcs = true;   // a script on an NPC the host runs: the host's copy of it decides
+    CHECK(coop::ForQuestCommand(f) == QuestCommandHere::NotHere);
+    f.onActivate = true;   // our player used that NPC, which only happens here
+    CHECK(coop::ForQuestCommand(f) == QuestCommandHere::ToHost);
+    f.hostNpcs = f.onActivate = false;
     f.hostQuest = false;
     CHECK(coop::ForQuestCommand(f) == QuestCommandHere::AsUsual);
     f.hostQuest = true;
@@ -5722,6 +7443,9 @@ TEST(the_host_checks_a_friends_quest_command)
     CHECK(coop::RefuseQuestCommand(c) != nullptr);   // the friend isn't near it
     c.nearby = true;
     CHECK(coop::RefuseQuestCommand(c) == nullptr);
+    c.hostNpcs = true;
+    CHECK(coop::RefuseQuestCommand(c) != nullptr);
+    c.hostNpcs = false;
     c.scriptNamesQuest = false;
     CHECK(coop::RefuseQuestCommand(c) != nullptr);
 }
@@ -5841,6 +7565,42 @@ TEST(a_friends_lock_watch_tells_picks_hacks_and_keys_apart)
     w.Used(0x1062AC, false, false, now);
     CHECK(!w.Look(now += coop::kLockWatchMs, false, false, a));
     CHECK(!w.Watching());
+}
+
+TEST(a_friends_picked_pocket_costs_what_the_hosts_would)
+{
+    coop::PickpocketFacts f;
+    f.stealingKarma = -5;
+    coop::PickpocketOutcome out = coop::DecidePickpocket(f);
+    CHECK(out.karma == -5 && !out.crime && !out.warn && !out.attack);
+    f.caught = true;
+    out = coop::DecidePickpocket(f);
+    CHECK(out.karma == -5 && out.crime && out.warn && !out.attack);
+    f.caughtToday = true;
+    f.victimEvil = true;
+    out = coop::DecidePickpocket(f);
+    CHECK(out.karma == 0 && out.crime && !out.warn && out.attack);
+}
+
+TEST(picked_pockets_round_trip_and_checks)
+{
+    auto decodes = [](Bytes b, Pickpocket& out) {
+        Reader r(b);
+        MsgType t;
+        return r.Type(t) && t == MsgType::Pickpocket && Decode(r, out);
+    };
+    Pickpocket out, caught{0, 0x116841, true};
+    CHECK(decodes(Encode(caught), out) && out == caught);
+    Pickpocket planted{0, 0x116841, false, 0x4330};
+    CHECK(decodes(Encode(planted), out) && out == planted);
+    CHECK(!decodes(Encode(Pickpocket{0, 0, true}), out));
+    CHECK(!decodes(Encode(Pickpocket{0, 0x116841, true, 0x4330}), out));
+    Bytes odd = Encode(caught);
+    odd[odd.size() - 5] = 2;
+    CHECK(!decodes(odd, out));
+    odd[odd.size() - 5] = 1;
+    odd.push_back(0);
+    CHECK(!decodes(odd, out));
 }
 
 TEST(lock_actions_round_trip_and_checks)
@@ -6063,10 +7823,22 @@ TEST(dialogue_messages_round_trip_and_checks)
     };
     DialogueLine l;
     CHECK(line({0x10F1A2, true, 0xFF000801}, l) && l.info == 0x10F1A2 && l.onEnd && l.speaker == 0xFF000801);
+    CHECK((line({0x10F1A2, true, 0x104C0C, 513, {{0x104A2D, 1}, {0xF, 0}}}, l) && l.seq == 513 && l.held.size() == 2 &&
+        l.held[0] == HeldItem{0x104A2D, 1} && l.held[1] == HeldItem{0xF, 0}));
     CHECK(!line({0, false, 0x104C0C}, l));
     CHECK(!line({0xFF000123, false, 0x104C0C}, l));
     CHECK(!line({0x10F1A2, false, 0}, l));
+    CHECK(line({0x10F1A2, true, 0x104C0C, 7, {{0x144C3E, 100}}, 6}, l) && l.seq == 7 && l.heard == 6 &&
+        l.held.size() == 1);
     CHECK(!line({0x10F1A2, false, 0x14}, l));
+    {
+        DialogueLine asked{0x10F1A2, true, 0x104C0C, 8, {{0x31DD8, 1}}, 7};   // a perk the script names, and stats
+        asked.stats.tagged = 0x2010;
+        asked.stats.special[2] = 9;
+        CHECK(line(asked, l) && l.stats == asked.stats && l.held == asked.held);
+        asked.stats.tagged = 1 << TalkerStats::kSkills;
+        CHECK(!line(asked, l));   // no such skill
+    }
 }
 
 TEST(one_conversation_at_a_time_and_only_the_talkers_lines_reach_the_host)
@@ -6361,6 +8133,10 @@ TEST(the_host_runs_the_quests_of_the_mods_it_lists)
     CHECK(!coop::IsPerPlayerQuest(0x01000FBF, dlc) && coop::HostRunsQuestsOf(0x01000FBF, dlc, {}));
     CHECK(!coop::IsPerPlayerQuest(0x00006E93, dlc));
     CHECK(coop::IsPerPlayerQuest(0x000CE959, dlc) && !coop::HostRunsQuestsOf(0x000CE959, dlc, {}));
+    CHECK(coop::HostRunsQuestsOf(0x001411A8, dlc, {}) && !coop::SharesVariablesOf(0x001411A8, dlc, {}));
+    CHECK(coop::SharesVariablesOf(0x0010F1A2, dlc, {}) && !coop::SharesVariablesOf(0x000CE959, dlc, {}));
+    for (uint32_t own : {0x00161869u, 0x0014B0C8u, 0x0016511Cu})   // they end an effect on one player's screen
+        CHECK(coop::IsPerPlayerQuest(own, dlc) && !coop::HostRunsQuestsOf(own, dlc, {}));
 
     Bytes b = Encode(Welcome{1, "Host", {"Quest Mod.esp", "Other.esm"}});
     Reader r(b);
@@ -6447,6 +8223,168 @@ TEST(bad_wait_and_clock_messages_are_rejected)
     MsgType t;
     WaitResult m;
     CHECK(r.Type(t) && !Decode(r, m));
+}
+
+TEST(a_scene_for_everyone_starts_only_with_everyone_there)
+{
+    using G = coop::BothGate;
+    using R = net::GateReady;
+    using W = net::GateWhere;
+    using P = net::GatePhase;
+    using Y = net::GateWhy;
+    G g;
+    auto begin = [&](W other) {
+        g.Forget();
+        CHECK(g.Start(0, 1, {0, 1}, 0) && !g.Start(0, 0, {0, 1}, 0));
+        CHECK(!g.Check(10) && g.Now() == P::Waiting);   // nobody has said how they are
+        g.Status(1, R::Busy, W::There, 10);             // our own box is open: not busy
+        g.Status(0, R::Free, other, 10);
+    };
+    CHECK(!g.Start(coop::kGateCount, 0, {0, 1}, 0));
+    begin(W::Near);   // near: no question
+    CHECK(g.Check(20) && g.Now() == P::Bringing && !g.Check(30));
+    g.Status(0, R::Free, W::There, 40);
+    CHECK(g.Check(50) && g.Now() == P::Started && !g.IsOpen() && !g.Check(60));
+    begin(W::Far);
+    CHECK(g.Check(20) && g.Now() == P::Asking);
+    g.Answer(1, true);   // the asker's own yes isn't one
+    CHECK(!g.Check(30));
+    g.Status(0, R::Busy, W::Far, 40);   // the question is a menu
+    CHECK(!g.Check(50));
+    g.Answer(0, true);
+    CHECK(g.Check(60) && g.Now() == P::Bringing);
+    g.Status(0, R::Loading, W::Far, 70);   // on the way
+    CHECK(!g.Check(80) && !g.Check(4900));
+    g.Status(1, R::Free, W::There, 20000);
+    CHECK(!g.Check(20001));   // the other says nothing: still loading
+    g.Status(0, R::Free, W::There, 20010);
+    CHECK(g.Check(20020) && g.Now() == P::Started);
+
+    auto stops = [&](Y why, uint8_t who) { return g.Check(100) && g.Now() == P::Stopped && g.Reason() == why && g.Who() == who; };
+    begin(W::Far);
+    g.Check(20);
+    g.Answer(0, false);
+    CHECK(stops(Y::SaidNo, 0));
+    begin(W::Far);
+    g.Check(20);
+    g.CallOff(0);   // only the one at the gate can
+    CHECK(!g.Check(30));
+    g.CallOff(1);
+    CHECK(stops(Y::CalledOff, 1));
+    for (auto [ready, why] : {std::pair{R::Fighting, Y::Fighting}, {R::Down, Y::Down}, {R::Loading, Y::Loading},
+        {R::NoPlace, Y::NoPlace}})
+    {
+        begin(W::Far);
+        g.Status(0, ready, W::Far, 50);
+        CHECK(stops(why, 0));
+    }
+    begin(W::Near);
+    g.Check(20);
+    g.Status(1, R::Free, W::Near, 50);   // walks off
+    CHECK(stops(Y::CalledOff, 1));
+    begin(W::Far);
+    g.Left(1);
+    CHECK(stops(Y::Left, 1));
+    begin(W::Far);
+    g.Left(0);   // the last other one: nobody to wait for
+    CHECK(g.Check(100) && g.Now() == P::Bringing);
+    begin(W::Far);
+    CHECK(g.Check(G::kSilentMs + 1000) && g.Reason() == Y::Loading);
+
+    auto keep = [&](R ready, uint32_t from, uint32_t to) {
+        for (uint32_t t = from; t < to; t += 1000)
+        {
+            g.Status(0, ready, W::Far, t);
+            g.Status(1, R::Busy, W::There, t);
+            if (g.Check(t) && g.Now() == P::Stopped)
+                return t;
+        }
+        return 0u;
+    };
+    begin(W::Far);
+    uint32_t at = keep(R::Busy, 1000, 200000);
+    CHECK(at > G::kBusyMs && at < G::kBusyMs + 2000 && g.Reason() == Y::WaitedTooLong && g.Who() == 0);
+    begin(W::Far);
+    CHECK(keep(R::Busy, 1000, 5000) == 0 && g.Now() == P::Waiting && g.Who() == 0);
+    at = keep(R::Free, 5000, 200000);   // the talk ends: then the question, without an answer
+    CHECK(at > G::kAnswerMs && at < G::kAnswerMs + 7000 && g.Reason() == Y::NoAnswer && g.Who() == 0);
+    begin(W::Far);
+    g.Check(20);
+    g.Answer(0, true);
+    at = keep(R::Free, 1000, 200000);
+    CHECK(at > G::kBringMs && g.Reason() == Y::NotThere && g.Who() == 0);
+}
+
+TEST(orris_is_hired_for_everyone)
+{
+    int walks = 0;
+    for (const coop::GateId& g : coop::kGates)
+    {
+        CHECK((g.line != 0) == (g.kind == coop::GateKind::Walk));
+        if (g.line)
+        {
+            ++walks;
+            CHECK(g.ref == coop::kOrris && g.line == coop::kOrrisHireLine && g.caps == -coop::kOrrisPrice && !g.waits);
+            CHECK(coop::GuardLineOf(g.line).ref == 0);   // not a guard who follows one player
+        }
+    }
+    CHECK(walks == 1);
+}
+
+TEST(gate_messages_survive_the_trip)
+{
+    auto say = [](GateSay in) {
+        Bytes b = Encode(in);
+        Reader r(b);
+        MsgType t;
+        GateSay out;
+        return r.Type(t) && t == MsgType::GateSay && Decode(r, out) && out.word == in.word && out.ready == in.ready &&
+            out.where == in.where && out.spot == in.spot;
+    };
+    CHECK(say({GateWord::Ask, 0, GateReady::Free, GateWhere::There, {0x01000001, 1, 2, 3, 0.5f}}));
+    CHECK(say({GateWord::Status, 0, GateReady::NoPlace, GateWhere::Near, {}}));
+    CHECK(!say({GateWord::Ask, 0, GateReady::Free, GateWhere::There, {}}));   // nowhere
+    CHECK(!say({static_cast<GateWord>(9), 0, GateReady::Free, GateWhere::There, {}}));
+    GateState in{true, 3, GatePhase::Stopped, GateWhy::Loading, 0, 1, 0, {5, 1, 2, 3, 4}};
+    Bytes b = Encode(in);
+    Reader r(b);
+    MsgType t;
+    GateState out;
+    CHECK(r.Type(t) && t == MsgType::GateState && Decode(r, out) && out == in);
+}
+
+TEST(a_friend_at_a_gate_waits_for_the_host_and_the_host_can_say_no)
+{
+    coop::Coop host, a;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "A"));
+    CHECK(RunUntil({&host, &a}, [&] { return a.GetFriendState() == coop::FriendState::Joined; }));
+    GateSay ask{GateWord::Ask, 0, GateReady::Free, GateWhere::There, {0x3C, 10, 20, 30, 0}};
+    CHECK(!a.Gate().on);
+    host.SetGatesOn(true);
+    CHECK(RunUntil({&host, &a}, [&] { return a.Gate().on; }));
+    auto status = [&](GateWhere hosts) {
+        host.SayAtGate({GateWord::Status, 0, GateReady::Free, hosts, {}});
+        a.SayAtGate({GateWord::Status, 0, GateReady::Busy, GateWhere::There, {}});
+    };
+    a.SayAtGate(ask);
+    CHECK(RunUntil({&host, &a}, [&] { status(GateWhere::Far); return a.Gate().phase == GatePhase::Asking; }));
+    CHECK(a.Gate().by == a.MyPlayerId() && a.Gate().spot == ask.spot);
+    host.SayAtGate({GateWord::No, 0, GateReady::Free, GateWhere::Far, {}});
+    CHECK(RunUntil({&host, &a}, [&] { return a.Gate().phase == GatePhase::Stopped; }));
+    CHECK(a.Gate().why == GateWhy::SaidNo && a.Gate().who == host.MyPlayerId());
+    uint8_t run = a.Gate().run;
+    a.SayAtGate(ask);
+    CHECK(RunUntil({&host, &a}, [&] { status(GateWhere::Far); return a.Gate().phase == GatePhase::Asking; }));
+    CHECK(a.Gate().run != run);
+    host.SayAtGate({GateWord::Yes, 0, GateReady::Free, GateWhere::Far, {}});
+    CHECK(RunUntil({&host, &a}, [&] { return a.Gate().phase == GatePhase::Bringing; }));
+    coop::Pose to;
+    uint8_t leader = 0;
+    CHECK(host.TakeTravel(to, leader) && leader == a.MyPlayerId() && to.space == 0x3C && to.x == 10);
+    CHECK(RunUntil({&host, &a}, [&] { status(GateWhere::There); return a.Gate().phase == GatePhase::Started; }));
+    a.Stop();
+    host.Stop();
 }
 
 TEST(a_wait_vote_reaches_everyone_and_everyone_waits)
@@ -6671,6 +8609,40 @@ TEST(enemies_go_for_the_biggest_threat)
     CHECK(t.Pick(0x1234, both, 1000) == -1);
 }
 
+TEST(enemies_leave_a_player_who_is_down)
+{
+    using P = coop::ThreatTable::Player;
+    for (uint8_t down : {uint8_t(0), uint8_t(1)})
+    {
+        uint8_t up = 1 - down;
+        coop::ThreatTable t;
+        t.Fights(7, 1000);   // nobody has hurt it
+        CHECK((t.Pick(7, std::vector<P>{{down, 100, true}, {up, 2000, false}}, 1000) == up));
+        CHECK((t.Pick(7, std::vector<P>{{down, 100, true}, {up, 9000, true}}, 1500) == -1));
+        t.Hurt(7, down, 30, 9000);   // revived, and shooting it
+        CHECK((t.Pick(7, std::vector<P>{{down, 700, false}, {up, 1500, false}}, 9000) == down));
+        CHECK(t.Stale(28000).empty() && t.Stale(29500).size() == 1);
+
+        coop::ThreatTable away;
+        away.Fights(7, 1000);
+        CHECK((away.Pick(7, std::vector<P>{{down, 100, true}, {up, 9000, false}}, 1000) == -1));   // not in this fight: the game's choice
+        away.Hurt(7, up, 5, 1000);
+        CHECK((away.Pick(7, std::vector<P>{{down, 100, true}, {up, 9000, false}}, 1000) == up));
+    }
+}
+
+TEST(enemies_leave_a_player_in_their_own_armour)
+{
+    using P = coop::ThreatTable::Player;
+    coop::ThreatTable t;
+    t.Fights(7, 1000);
+    CHECK((t.Pick(7, std::vector<P>{{0, 100, true}, {1, 200, false, true}}, 1000) == -1));   // the host is down
+    t.Hurt(7, 0, 5, 1500);
+    CHECK((t.Pick(7, std::vector<P>{{0, 2900, false}, {1, 100, false, true}}, 9400) == 0));   // nearer, but one of theirs
+    t.Hurt(7, 1, 40, 9500);   // who then shoots it
+    CHECK((t.Pick(7, std::vector<P>{{0, 2900, false}, {1, 100, false, true}}, 9500) == 1));
+}
+
 TEST(supplies_are_scarcer)
 {
     CHECK(coop::ScarceChanceNone(0, 0.5f) == 50);
@@ -6781,6 +8753,19 @@ TEST(players_looks_reach_everyone)
     CHECK(host.Looks().at(ann) == hers && a.Looks().at(coop::kHostPlayerId).race == 0x42);
     CHECK(host.NameOf(ann) == "Veronica");
     CHECK(a.NameOf(coop::kHostPlayerId) == "Host");
+    // a mark hides both names: the log used the first one until the second came
+    auto saw = [](const coop::Coop& c, uint8_t id, const char* name) {
+        const auto& seen = c.NamesSeen();
+        return std::find(seen.begin(), seen.end(), std::pair<uint8_t, std::string>(id, name)) != seen.end();
+    };
+    CHECK(saw(host, ann, "Ann") && saw(host, ann, "Veronica") && saw(a, coop::kHostPlayerId, "Host"));
+    CHECK(a.MyCharactersName() == "Veronica");
+    coop::Coop left;
+    CHECK(left.Join("127.0.0.1", kTestPort, "Zed") && RunUntil({&host, &a, &left}, [&] {
+        return left.InGame() && saw(left, coop::kHostPlayerId, "Host");   // the name comes after the welcome
+    }));
+    left.Stop();
+    CHECK(saw(left, coop::kHostPlayerId, "Host"));
     net::PlayerLooks his;
     his.race = 0x77;
     CHECK(b2.Join("127.0.0.1", kTestPort, "Bob"));
@@ -6982,6 +8967,8 @@ namespace
         CHECK(c.TakeTeleports().empty());
         CHECK(c.TakeSubtitles().empty());
         CHECK(c.TakeDialogueLines().empty());
+        CHECK(c.TakeLineAnswers().empty() && c.TakeScriptVars().empty() && c.TakeScriptVarAsks().empty());
+        CHECK(c.PartyItems().empty());
         CHECK(c.TakeSaveOrders().empty());
         CHECK(c.TakeSaveAsks().empty());
         CHECK(c.TakeWaitEvents().empty());
@@ -7578,6 +9565,26 @@ TEST(a_replayed_use_leaves_the_other_player_alone)
     CHECK(coop::ForUse(moved) == UseCommand::NotHere);
 }
 
+TEST(where_only_a_friend_is_a_script_leaves_the_host_alone)
+{
+    using coop::UseCommand;
+    coop::UseCommandFacts f;
+    f.friendsPlace = true;
+    CHECK(coop::ForUse(f) == UseCommand::AsUsual);
+    f.onOurPlayer = true;                 // gifts and what it takes go on as before
+    CHECK(coop::ForUse(f) == UseCommand::AsUsual);
+    f.kills = true;
+    CHECK(coop::ForUse(f) == UseCommand::NotHere);
+    coop::UseCommandFacts screen;
+    screen.friendsPlace = screen.screenOrControls = true;
+    CHECK(coop::ForUse(screen) == UseCommand::TheirsAlone);
+    screen.replaying = true;              // the friend's own use: their game did it already
+    CHECK(coop::ForUse(screen) == UseCommand::NotHere);
+    coop::UseCommandFacts message;
+    message.friendsPlace = message.opensScreen = true;
+    CHECK(coop::ForUse(message) == UseCommand::NotHere);
+}
+
 TEST(a_use_scripts_conversation_is_the_users)
 {
     using coop::UseCommand;
@@ -7585,6 +9592,25 @@ TEST(a_use_scripts_conversation_is_the_users)
     CHECK(coop::ForUseConversation(true, true) == UseCommand::NotHere);
     CHECK(coop::ForUseConversation(false, true) == UseCommand::OursAlone);
     CHECK(coop::ForUseConversation(false, false) == UseCommand::AsUsual);
+}
+
+TEST(a_friends_line_uses_things_in_the_friends_game)
+{
+    using coop::LineActivate;
+    auto f = [](bool line, bool them, bool script, bool activator) {
+        return coop::ForLineActivate({line, them, script, activator});
+    };
+    CHECK(f(true, true, false, false) == LineActivate::InTheirGame);   // let through a door
+    CHECK(f(true, true, true, false) == LineActivate::ScriptHere);     // a door's script: the world's, so the host's
+    CHECK(f(true, true, true, true) == LineActivate::ScriptHere);      // a searching trigger
+    CHECK(f(true, true, false, true) == LineActivate::AsUsual);
+    CHECK(f(true, false, false, false) == LineActivate::AsUsual);      // the guard uses it, not the friend
+    CHECK(f(false, true, false, false) == LineActivate::AsUsual);      // no friend's line running
+
+    CHECK(coop::OwnTopic(0x159A1D, true) == 0x159A1D);
+    CHECK(coop::OwnTopic(coop::kGreetingTopic, true) == 0);
+    CHECK(coop::OwnTopic(0x159A1D, false) == 0);
+    CHECK(coop::OwnTopic(0, false) == 0);
 }
 
 TEST(an_npcs_greeting_goes_to_the_closest_player)
@@ -7617,6 +9643,10 @@ TEST(the_host_hands_out_each_greeting_once)
     coop::Greetings h;
     CHECK(h.HostGreeted(monroe, 0, 1, now) == 1);
     CHECK(!h.FriendAsks(monroe, 1, 1, false, now + 50));
+    coop::Greetings t;   // talking to player 1 already: not theirs a second time, and not held back afterwards
+    CHECK(t.HostGreeted(monroe, 0, 1, now, 1) == coop::Greetings::kNobody);
+    CHECK(t.HostGreeted(monroe, 0, 0, now, 1) == coop::Greetings::kNobody);
+    CHECK(t.HostGreeted(monroe, 0, 0, now, 0) == 0 && t.HostGreeted(monroe, 0, 1, now + 1) == 1);
     coop::Greetings k;
     CHECK(!k.FriendAsks(monroe, 1, 0, false, now));
     CHECK(!k.FriendAsks(monroe, 1, 1, true, now));
@@ -7635,7 +9665,13 @@ TEST(a_greet_message_carries_one_npc_from_the_game_files)
     Reader r(b);
     MsgType type;
     Greet g;
-    CHECK(r.Type(type) && type == MsgType::Greet && Decode(r, g) && g.npc == 0x10C6DE);
+    CHECK(r.Type(type) && type == MsgType::Greet && Decode(r, g) && g.npc == 0x10C6DE && g.topic == 0);
+    Bytes talk = Encode(Greet{0x0F3BD5, 0x125427});
+    Reader rt(talk);
+    CHECK(rt.Type(type) && Decode(rt, g) && g.npc == 0x0F3BD5 && g.topic == 0x125427);
+    Bytes made = Encode(Greet{0x0F3BD5, 0xFF000801});
+    Reader rm(made);
+    CHECK(rm.Type(type) && !Decode(rm, g));
     for (uint32_t bad : {0u, 0x14u, 0xFF000801u})
     {
         Bytes x = Encode(Greet{bad});
@@ -7859,15 +9895,147 @@ TEST(npcs_the_host_doesnt_share_are_held)
     CHECK(holds.Look(many, false).start.size() == coop::Holds::kMaxHolds);
 }
 
-TEST(far_cells_keep_a_ring_from_the_grid)
+TEST(far_cells_leave_out_the_hosts_grid_only)
 {
-    CHECK(coop::NearGrid(-3, -8, -3, -8, 2));
-    CHECK(coop::NearGrid(-1, -10, -3, -8, 2));
-    CHECK(coop::NearGrid(0, -10, -3, -8, 2));
-    CHECK(coop::NearGrid(-6, -5, -3, -8, 2));
-    CHECK(!coop::NearGrid(1, -10, -3, -8, 2));
-    CHECK(!coop::NearGrid(-3, -12, -3, -8, 2));
-    CHECK(coop::NearGrid(-3, -4, -3, -8, 3));
+    CHECK(coop::InHostGrid(-3, -8, -3, -8, 2));
+    CHECK(coop::InHostGrid(-1, -10, -3, -8, 2));
+    CHECK(!coop::InHostGrid(0, -10, -3, -8, 2));
+    CHECK(!coop::InHostGrid(-3, -5, -3, -8, 2));
+    CHECK(coop::InHostGrid(-3, -5, -3, -8, 3));
+    CHECK(!coop::InHostGrid(-3, -8, -3, -8, coop::kNoGrid));
+    // a friend three cells from the host (the Boomer gate, 2026-12-21: the host in 7, 34, the guard in 8, 31): every
+    // cell around them that isn't the host's own is run for them
+    std::set<coop::Cell> ours;
+    for (int i = 0; i < 20; ++i)
+        if (coop::FarPlan p = coop::PlanFarCells(ours, {{1, 8, 31}}, 7, 34, 2, coop::Room::Some); !p.attach.empty())
+            ours.insert(p.attach[0]);
+    CHECK(ours.size() == 6 && ours.count({8, 31}) && ours.count({7, 30}) && !ours.count({8, 32}));
+}
+
+TEST(far_areas_no_one_is_in_go_first_when_memory_is_short)
+{
+    const coop::Room full = coop::Room::None;
+    // a cell two from the friend is kept in case they turn back, but not while a new one is refused for memory
+    std::set<coop::Cell> ours{{18, 20}, {20, 20}};
+    coop::FarPlan p = coop::PlanFarCells(ours, {{1, 20, 20}}, 0, 0, 2, coop::Room::Some);
+    CHECK(p.detach.empty() && p.attach.size() == 1 && !p.memoryFull);
+    p = coop::PlanFarCells(ours, {{1, 20, 20}}, 0, 0, 2, full);
+    CHECK(p.detach == std::vector<coop::Cell>(1, coop::Cell(18, 20)) && p.attach.empty() && p.memoryFull);
+    // nothing new wanted: nothing is let go early
+    std::set<coop::Cell> all{{18, 20}};
+    for (int x = 19; x <= 21; ++x)
+        for (int y = 19; y <= 21; ++y)
+            all.insert({x, y});
+    p = coop::PlanFarCells(all, {{1, 20, 20}}, 0, 0, 2, full);
+    CHECK(p.detach.empty() && !p.memoryFull);
+    // the same for an interior a friend left a moment ago
+    std::map<uint32_t, uint32_t> inside{{0x106185, 1000}, {0x103DF9, 1000}};
+    coop::InteriorPlan q = coop::PlanFarInteriors(inside, {{1, 0x103DF9}}, 0, full, 1500);
+    CHECK(q.detach.empty() && !q.memoryFull);
+    q = coop::PlanFarInteriors(inside, {{1, 0x103DF9}}, 0, full, 1500, true);   // a far cell was refused
+    CHECK(q.detach == std::vector<uint32_t>{0x106185} && !q.memoryFull);
+    q = coop::PlanFarInteriors(inside, {{1, 0x153159}}, 0, full, 1500);
+    CHECK(q.detach.size() == 2 && q.attach.empty() && q.memoryFull);
+}
+
+TEST(other_outdoor_worlds_are_found_by_plugin_and_step)
+{
+    const std::vector<std::string> order{"FalloutNV.esm", "HonestHearts.esm", "deadmoney.esm", "Some mod.esp"};
+    CHECK(coop::FindOtherWorld(0x0010BEEA, order, 1) && coop::FindOtherWorld(0x0013B308, order, 1));
+    CHECK(!coop::FindOtherWorld(0x0010BEEA, order, 0));
+    CHECK(!coop::FindOtherWorld(0x0012D94D, order, 1) && coop::FindOtherWorld(0x0012D94D, order, 2));
+    CHECK(coop::FindOtherWorld(0x00148C05, order, 2) && coop::FindOtherWorld(0x0012A914, order, 2));   // McCarran, the greenhouses
+    CHECK(!coop::FindOtherWorld(0x0100683B, order, 2));   // Zion: with the scenes that take both players
+    CHECK(coop::FindOtherWorld(0x0100683B, order, 3) && !coop::FindOtherWorld(0x0200683B, order, 3));
+    CHECK(!coop::FindOtherWorld(0x02000BAC, order, 2));   // the Villa: with the scenes that take both players
+    CHECK(coop::FindOtherWorld(0x02000BAC, order, 3) != nullptr);     // whatever the file's name is spelled like
+    CHECK(!coop::FindOtherWorld(0x03000BAC, order, 3) && !coop::FindOtherWorld(0x04000BAC, order, 3));
+    CHECK(!coop::FindOtherWorld(0x0016D714, order, 3) && !coop::FindOtherWorld(0, order, 3));   // the Lucky 38; none
+}
+
+TEST(second_outdoor_world_is_chosen_and_let_go)
+{
+    constexpr uint32_t kMojave = 0xDA726, kFreeside = 0x10BEEA, kStrip = 0x13B308;
+    auto memory = [](uint32_t freeMb, uint32_t largest = 900) { return coop::FarMemory{true, 1, freeMb, largest, 400}; };
+    const std::vector<coop::FriendAway> freeside{{1, kFreeside, 0, 0}}, strip{{1, kStrip, 2, 1}}, nobody;
+    {
+        coop::OtherWorldRule r;
+        CHECK(r.Look(nobody, kMojave, memory(1500), false, 0).space == 0u);
+        CHECK(r.Look(freeside, kMojave, {}, false, 0).space == 0u);   // memory not looked at yet
+        CHECK(!r.Look(freeside, kMojave, {}, false, 0).memoryFull);
+        CHECK(r.Look(freeside, kMojave, memory(1500), false, 0).space == kFreeside);
+        CHECK(r.Look(freeside, kMojave, memory(450), false, 500).space == kFreeside);   // running: goes on until there is no room
+        CHECK(r.Look(nobody, kMojave, memory(1500), false, 9000).space == kFreeside);   // indoors a moment
+        CHECK(r.Look(freeside, kMojave, memory(1500), false, 9500).space == kFreeside);
+        CHECK(r.Look(nobody, kMojave, memory(1500), false, 19000).space == kFreeside);
+        CHECK(r.Look(nobody, kMojave, memory(1500), false, 19500).space == 0u);
+    }
+    {   // the friend goes on to the Strip: the old one first, then the new one
+        coop::OtherWorldRule r;
+        r.Look(freeside, kMojave, memory(1500), false, 0);
+        CHECK(r.Look(strip, kMojave, memory(1500), false, 500).space == 0u);
+        CHECK(r.Look(strip, kMojave, memory(1500), false, 1000).space == kStrip);
+        CHECK(r.Look(strip, kStrip, memory(1500), false, 1500).space == 0u);   // our player comes in
+        CHECK(r.Look(strip, kStrip, memory(1500), false, 2000).space == 0u);
+    }
+    {   // memory: not started under 650 MB, gone at Room::None, then a minute's rest; first to go for far cells
+        coop::OtherWorldRule r;
+        CHECK(r.Look(freeside, kMojave, memory(640), false, 0).memoryFull);
+        CHECK(r.Look(freeside, kMojave, memory(660), false, 500).space == kFreeside);
+        coop::OtherWorldRule::Plan p = r.Look(freeside, kMojave, memory(340), false, 1000);
+        CHECK(p.space == 0 && p.memoryFull);
+        CHECK(r.Look(freeside, kMojave, memory(1500), false, 60000).memoryFull);
+        CHECK(r.Look(freeside, kMojave, memory(1500), false, 61000).space == kFreeside);
+        CHECK(r.Look(freeside, kMojave, memory(1500), true, 61500).space == 0u);
+    }
+    // no grid of our player's there: the friend's own cell and those round it, wherever our player's grid is
+    std::vector<coop::FriendCell> at{{1, 0, 0}};
+    std::set<coop::Cell> ours;
+    for (int i = 0; i < 40; ++i)
+        for (const coop::Cell& c : coop::PlanFarCells(ours, at, 0, 0, coop::kOtherWorld, coop::Room::Some).attach)
+            ours.insert(c);
+    CHECK(ours.size() == size_t{9});
+}
+
+TEST(far_areas_need_room_to_allocate)
+{
+    using coop::Room;
+    auto room = [](uint32_t free, uint32_t largest, uint32_t reserved) {
+        return coop::RoomForMore({true, 1, free, largest, reserved});
+    };
+    CHECK(coop::RoomForMore({}) == Room::None);   // not looked at yet
+    CHECK(room(1940, 1711, 969) == Room::Plenty && room(1316, 1267, 1406) == Room::Plenty);   // measured in the lab
+    CHECK(room(700, 600, 900) == Room::Some);     // 3395 MB "used": refused before
+    CHECK(room(349, 300, 1400) == Room::None);    // textures can't use what the heap has set aside
+    CHECK(room(900, 100, 900) == Room::None);     // in pieces
+    CHECK(room(460, 300, 300) == Room::None);
+    CHECK(room(1500, 300, 900) == Room::Some);
+}
+
+TEST(far_block_is_wider_with_plenty_of_memory)
+{
+    using coop::Room;
+    std::set<coop::Cell> ours;
+    auto grow = [&](Room r) {
+        for (int i = 0; i < 40; ++i)
+        {
+            coop::FarPlan p = coop::PlanFarCells(ours, {{1, 20, 20}}, 0, 0, 2, r);
+            for (const auto& c : p.detach)
+                ours.erase(c);
+            for (const auto& c : p.attach)
+                ours.insert(c);
+        }
+        return ours.size();
+    };
+    CHECK(grow(Room::Some) == 9);
+    CHECK(grow(Room::Plenty) == 25);
+    CHECK(grow(Room::Some) == 25);   // what is there stays: no going back and forth at the edge
+    CHECK(grow(Room::None) == 25);   // and nothing the friend needs is missing
+    coop::FarPlan p = coop::PlanFarCells(ours, {{1, 21, 20}}, 0, 0, 2, Room::None);
+    CHECK(!p.memoryFull);            // the inner nine around the friend are all there after one step
+    ours.erase({21, 21});
+    p = coop::PlanFarCells(ours, {{1, 20, 20}}, 0, 0, 2, Room::None);
+    CHECK(p.memoryFull && p.detach.size() == 16);   // short of one it needs: the outer ring goes
 }
 
 TEST(far_cells_follow_friends)
@@ -7877,38 +10045,66 @@ TEST(far_cells_follow_friends)
     std::vector<coop::FriendCell> friends{{1, 1, -10}};
     for (int i = 0; i < 9; ++i)
     {
-        coop::FarPlan p = coop::PlanFarCells(ours, friends, -5, -8, 2, 1800);
+        coop::FarPlan p = coop::PlanFarCells(ours, friends, -5, -8, 2, coop::Room::Some);
         CHECK(p.attach.size() == 1 && p.detach.empty());
         ours.insert(p.attach[0]);
     }
     CHECK(ours.size() == 9 && ours.count({0, -11}) && ours.count({2, -9}));
-    CHECK(coop::PlanFarCells(ours, friends, -5, -8, 2, 1800).attach.empty());
+    CHECK(coop::PlanFarCells(ours, friends, -5, -8, 2, coop::Room::Some).attach.empty());
     friends[0].x = 2;
-    coop::FarPlan p = coop::PlanFarCells(ours, friends, -5, -8, 2, 1800);
+    coop::FarPlan p = coop::PlanFarCells(ours, friends, -5, -8, 2, coop::Room::Some);
     CHECK(p.detach.empty() && p.attach.size() == 1 && p.attach[0].first == 3);
     friends[0].x = 3;
-    p = coop::PlanFarCells(ours, friends, -5, -8, 2, 1800);
+    p = coop::PlanFarCells(ours, friends, -5, -8, 2, coop::Room::Some);
     CHECK(p.detach.size() == 3 && p.detach[0].first == 0);
-    p = coop::PlanFarCells(ours, friends, -2, -9, 2, 1800);
+    p = coop::PlanFarCells(ours, friends, -2, -9, 2, coop::Room::Some);
     for (const Cell& c : p.detach)
-        CHECK(coop::NearGrid(c.first, c.second, -2, -9, 2) || c.first == 0);
-    CHECK(p.detach.size() >= 6);
+        CHECK(coop::InHostGrid(c.first, c.second, -2, -9, 2) || c.first == 0);
+    CHECK(p.detach.size() == 3);   // the cells next to the grid (x 1) stay ours
     std::set<Cell> none;
-    p = coop::PlanFarCells(none, friends, -5, -8, 2, 3400);
+    p = coop::PlanFarCells(none, friends, -5, -8, 2, coop::Room::None);
     CHECK(p.attach.empty() && p.memoryFull);
-    p = coop::PlanFarCells(ours, {{1, 1, -10}}, -5, -8, 2, 3400);
+    p = coop::PlanFarCells(ours, {{1, 1, -10}}, -5, -8, 2, coop::Room::None);
     CHECK(p.detach.empty());
-    CHECK(coop::PlanFarCells(none, {{1, -5, -8}}, -5, -8, 2, 1800).attach.empty());
+    CHECK(coop::PlanFarCells(none, {{1, -5, -8}}, -5, -8, 2, coop::Room::Some).attach.empty());
     std::vector<coop::FriendCell> four{{4, 20, 20}, {1, 10, 10}, {3, -20, -20}, {2, 15, -15}};
     std::set<Cell> got;
     for (int i = 0; i < 40; ++i)
     {
-        coop::FarPlan q = coop::PlanFarCells(got, four, -5, -8, 2, 1800);
+        coop::FarPlan q = coop::PlanFarCells(got, four, -5, -8, 2, coop::Room::Some);
         if (q.attach.empty())
             break;
         got.insert(q.attach[0]);
     }
     CHECK(got.size() == 27 && !got.count({20, 20}) && got.count({-20, -20}));
+}
+
+TEST(textures_are_in_video_memory_only_in_our_borderless_window)
+{
+    using V = coop::VideoTextures;
+    CHECK(coop::KeepInVideoMemory(V::Auto, true, true));
+    CHECK(!coop::KeepInVideoMemory(V::Auto, true, false));   // full screen though a window was asked for
+    CHECK(!coop::KeepInVideoMemory(V::Auto, false, true) && !coop::KeepInVideoMemory(V::Auto, false, false));
+    CHECK(coop::KeepInVideoMemory(V::On, false, false) && !coop::KeepInVideoMemory(V::Off, true, true));   // the player's word
+}
+
+TEST(a_graphics_card_short_of_memory_gets_no_more_textures_until_there_is_room)
+{
+    coop::VideoRoom r;
+    CHECK(r.Look(1500, 1244) && !r.Look(1500, 1245) && !r.Look(1500, 989));   // under 256 left; not again before 512
+    CHECK(r.Look(1500, 988) && r.Look(1500, 1200) && !r.Look(900, 1200));     // another program took some
+}
+
+TEST(a_spell_without_far_areas_is_told_at_its_start_and_end)
+{
+    using Say = coop::RefusedSpell::Say;
+    coop::RefusedSpell s;
+    CHECK(s.Look(false, 1000) == Say::Nothing);
+    CHECK(s.Look(true, 2000) == Say::Off && s.Look(true, 2500) == Say::Nothing);
+    CHECK(s.Look(false, 3000) == Say::Nothing);   // a swing around the limit is one spell
+    CHECK(s.Look(true, 4000) == Say::Nothing && s.Look(false, 6999) == Say::Nothing);
+    CHECK(s.Look(false, 7000) == Say::OnAgain && s.LastedMs() == 2000 && s.Look(false, 20000) == Say::Nothing);
+    CHECK(s.Look(true, 30000) == Say::Off);
 }
 
 TEST(far_cells_stay_out_of_the_cell_buffer)
@@ -7922,6 +10118,23 @@ TEST(far_cells_stay_out_of_the_cell_buffer)
     int* full[3] = {&a, &b, &c};
     CHECK(coop::TakeOutOfList(full, 3, &c) && full[2] == nullptr && full[1] == &b);
     CHECK(!coop::TakeOutOfList<int*>(nullptr, 3, &a) && !coop::TakeOutOfList(full, 3, static_cast<int*>(nullptr)));
+}
+
+TEST(a_grid_cell_is_never_the_one_pushed_out_of_the_cell_buffer)
+{
+    int grid[3], spare[2];
+    auto stays = [&](int* c) { return c >= grid && c < grid + 3; };
+    int* slid[5] = {&grid[0], &spare[0], &grid[1], &spare[1], &grid[2]};
+    CHECK(coop::FreeTheLastPlace(slid, 5, stays));
+    CHECK(slid[0] == &grid[0] && slid[1] == &spare[0] && slid[2] == &grid[1] && slid[3] == &grid[2] && slid[4] == &spare[1]);
+    CHECK(coop::FreeTheLastPlace(slid, 5, stays) && slid[4] == &spare[1]);   // an unused one is last: nothing moves
+    int* room[4] = {&grid[0], &grid[1], &grid[2], nullptr};
+    CHECK(coop::FreeTheLastPlace(room, 4, stays) && room[2] == &grid[2] && !room[3]);
+    int* hole[3] = {&grid[0], nullptr, &grid[1]};
+    CHECK(coop::FreeTheLastPlace(hole, 3, stays) && hole[1] == &grid[1] && !hole[2]);
+    int* full[3] = {&grid[0], &grid[1], &grid[2]};
+    CHECK(!coop::FreeTheLastPlace(full, 3, stays) && full[2] == &grid[2]);
+    CHECK(coop::FreeTheLastPlace<int*>(nullptr, 3, stays));
 }
 
 TEST(far_cells_load_land_only_when_it_isnt_ready)
@@ -7968,6 +10181,26 @@ TEST(far_cells_put_back_an_actor_the_game_set_down_next_to_the_host)
     CHECK(!coop::JumpedOntoPlayer(byFriend, at(world, -60000, 13564), false, host));
     // next to the host in another space
     CHECK(!coop::JumpedOntoPlayer(byFriend, at(0x12345, -75182, 13564), false, host));
+}
+
+TEST(second_world_physics_wait_when_the_speed_changed_within_the_frame)
+{
+    const float step = 1 / 60.0f;
+    CHECK(coop::PhysicsStepFits(step, step, 1));
+    CHECK(coop::PhysicsStepFits(3 * step, step, 1));
+    CHECK(!coop::PhysicsStepFits(step, step, 0.0001f));                // slowed down after the frame's time was set
+    CHECK(coop::PhysicsStepFits(3 * step * 0.0001f, step, 0.0001f));   // the next frame
+    CHECK(!coop::PhysicsStepFits(0, step, 1) && !coop::PhysicsStepFits(step, step, 0));
+}
+
+TEST(an_npc_the_game_keeps_moving_to_the_host_stays_there)
+{
+    coop::PutBacks p;
+    for (int i = 0; i < coop::kPutBackMost; ++i)
+        CHECK(coop::MayPutBack(p, 50000 + i * 40));
+    CHECK(!coop::MayPutBack(p, 50300));
+    CHECK(!coop::MayPutBack(p, 60000));   // still at it
+    CHECK(coop::MayPutBack(p, 70000));    // a later journey
 }
 
 TEST(far_cells_look_at_their_land_again_after_1_and_5_seconds)
@@ -8036,32 +10269,32 @@ TEST(far_interiors_follow_friends_in_other_interiors)
 {
     std::map<uint32_t, uint32_t> ours;
     const uint32_t saloon = 0x106185, doc = 0x103DF9, cave = 0x153159, den = 0x153680;
-    coop::InteriorPlan p = coop::PlanFarInteriors(ours, {{1, saloon}}, 0, 1800, 1000);
+    coop::InteriorPlan p = coop::PlanFarInteriors(ours, {{1, saloon}}, 0, coop::Room::Some, 1000);
     CHECK(p.attach == std::vector<uint32_t>{saloon} && p.detach.empty());
     ours[saloon] = 1000;
-    CHECK(coop::PlanFarInteriors(ours, {{1, saloon}}, 0, 1800, 1500).attach.empty());
-    CHECK(coop::PlanFarInteriors(ours, {{2, 0}}, 0, 1800, 1500).attach.empty());
-    CHECK(coop::PlanFarInteriors(ours, {{2, doc}}, doc, 1800, 1500).attach.empty());
-    p = coop::PlanFarInteriors(ours, {{3, cave}, {2, doc}, {1, saloon}}, 0, 1800, 2000);
+    CHECK(coop::PlanFarInteriors(ours, {{1, saloon}}, 0, coop::Room::Some, 1500).attach.empty());
+    CHECK(coop::PlanFarInteriors(ours, {{2, 0}}, 0, coop::Room::Some, 1500).attach.empty());
+    CHECK(coop::PlanFarInteriors(ours, {{2, doc}}, doc, coop::Room::Some, 1500).attach.empty());
+    p = coop::PlanFarInteriors(ours, {{3, cave}, {2, doc}, {1, saloon}}, 0, coop::Room::Some, 2000);
     CHECK(p.attach == std::vector<uint32_t>{doc});
     ours[doc] = 2000;
-    p = coop::PlanFarInteriors(ours, {{3, cave}, {2, doc}, {1, saloon}}, 0, 1800, 2500);
+    p = coop::PlanFarInteriors(ours, {{3, cave}, {2, doc}, {1, saloon}}, 0, coop::Room::Some, 2500);
     CHECK(p.attach == std::vector<uint32_t>{cave});
     ours[cave] = 2500;
-    p = coop::PlanFarInteriors(ours, {{1, saloon}, {2, doc}, {3, cave}, {4, den}}, 0, 1800, 3000);
+    p = coop::PlanFarInteriors(ours, {{1, saloon}, {2, doc}, {3, cave}, {4, den}}, 0, coop::Room::Some, 3000);
     CHECK(p.attach.empty() && p.detach.empty());
-    p = coop::PlanFarInteriors(ours, {{2, doc}, {3, cave}}, 0, 1800, 3000 + coop::kFarInteriorKeepMs - 1);
+    p = coop::PlanFarInteriors(ours, {{2, doc}, {3, cave}}, 0, coop::Room::Some, 3000 + coop::kFarInteriorKeepMs - 1);
     CHECK(p.detach.empty());
-    p = coop::PlanFarInteriors(ours, {{2, doc}, {3, cave}}, 0, 1800, 3000 + coop::kFarInteriorKeepMs);
+    p = coop::PlanFarInteriors(ours, {{2, doc}, {3, cave}}, 0, coop::Room::Some, 3000 + coop::kFarInteriorKeepMs);
     CHECK(p.detach == std::vector<uint32_t>{saloon});
     ours.erase(saloon);
-    p = coop::PlanFarInteriors(ours, {{2, doc}, {3, cave}}, cave, 1800, 14000);
+    p = coop::PlanFarInteriors(ours, {{2, doc}, {3, cave}}, cave, coop::Room::Some, 14000);
     CHECK(p.detach == std::vector<uint32_t>{cave} && p.attach.empty());
     ours.erase(cave);
-    p = coop::PlanFarInteriors(ours, {{2, doc}, {4, den}}, 0, coop::kFarMemoryLimitMb + 1, 15000);
+    p = coop::PlanFarInteriors(ours, {{2, doc}, {4, den}}, 0, coop::Room::None, 15000);
     CHECK(p.attach.empty() && p.memoryFull);
     std::map<uint32_t, uint32_t> wrap{{saloon, 0xFFFFFFF0u}};
-    CHECK(coop::PlanFarInteriors(wrap, {}, 0, 1800, 100).detach.empty());
+    CHECK(coop::PlanFarInteriors(wrap, {}, 0, coop::Room::Some, 100).detach.empty());
 }
 
 TEST(host_npcs_in_two_places_reach_friends_with_their_place)
@@ -8180,11 +10413,11 @@ TEST(far_cells_around_a_friend_while_the_host_is_indoors)
     using coop::Cell;
     std::set<Cell> ours;
     std::vector<coop::FriendCell> friends{{1, -18, 0}};
-    CHECK(coop::PlanFarCells(ours, friends, -18, 0, 2, 1800).attach.empty());
-    CHECK(!coop::NearGrid(-18, 0, 0, 0, coop::kNoGrid) && !coop::NearGrid(0, 0, 0, 0, coop::kNoGrid));
+    CHECK(coop::PlanFarCells(ours, friends, -18, 0, 2, coop::Room::Some).attach.empty());
+    CHECK(!coop::InHostGrid(-18, 0, 0, 0, coop::kNoGrid) && !coop::InHostGrid(0, 0, 0, 0, coop::kNoGrid));
     for (int i = 0; i < 25; ++i)
     {
-        coop::FarPlan p = coop::PlanFarCells(ours, friends, 0, 0, coop::kNoGrid, 1800);
+        coop::FarPlan p = coop::PlanFarCells(ours, friends, 0, 0, coop::kNoGrid, coop::Room::Some);
         CHECK(p.attach.size() == 1 && p.detach.empty());
         if (i == 0)
             CHECK(p.attach[0] == Cell(-18, 0));
@@ -8193,13 +10426,13 @@ TEST(far_cells_around_a_friend_while_the_host_is_indoors)
         ours.insert(p.attach[0]);
     }
     CHECK(ours.size() == 25 && ours.count({-20, -2}) && ours.count({-16, 2}));
-    CHECK(coop::PlanFarCells(ours, friends, 0, 0, coop::kNoGrid, 1800).attach.empty());
+    CHECK(coop::PlanFarCells(ours, friends, 0, 0, coop::kNoGrid, coop::Room::Some).attach.empty());
     friends[0].x = -16;
-    CHECK(coop::PlanFarCells(ours, friends, 0, 0, coop::kNoGrid, 1800).detach.size() == 5);
+    CHECK(coop::PlanFarCells(ours, friends, 0, 0, coop::kNoGrid, coop::Room::Some).detach.size() == 5);
     std::set<Cell> outside;
     std::vector<coop::FriendCell> away{{1, 1, -10}};
     for (int i = 0; i < 20; ++i)
-        if (coop::FarPlan p = coop::PlanFarCells(outside, away, -5, -8, 2, 1800); !p.attach.empty())
+        if (coop::FarPlan p = coop::PlanFarCells(outside, away, -5, -8, 2, coop::Room::Some); !p.attach.empty())
             outside.insert(p.attach[0]);
     CHECK(outside.size() == 9);
 }
@@ -8220,11 +10453,23 @@ TEST(a_friend_asks_where_held_npcs_are_and_the_host_answers)
     CHECK(refused(Encode(NpcSpotAsk{{0x14}}), ask));
     CHECK(refused(Encode(NpcSpotAsk{}), ask));
     NpcSpots spots;
-    Bytes sb = Encode(NpcSpots{{{0x1073E8, true, 0xDA726, -62254, 12785, 10264}, {0x104F03, false}}});
+    Bytes sb = Encode(NpcSpots{{{0x1073E8, true, 0xDA726, -62254, 12785, 10264, net::kSpotExists | net::kSpotOff}, {0x104F03, false}}});
     Reader sr(sb);
     CHECK(sr.Type(t) && t == MsgType::NpcSpots && Decode(sr, spots) && spots.spots.size() == 2 &&
-          spots.spots[0].known && spots.spots[0].space == 0xDA726 && spots.spots[0].y == 12785 && !spots.spots[1].known);
-    CHECK(refused(Encode(NpcSpots{{{0x1073E8, true, 0xDA726, 1, 2, 3}, {0x1073E8, false}}}), spots));
+          spots.spots[0].known && spots.spots[0].space == 0xDA726 && spots.spots[0].y == 12785 && !spots.spots[1].known &&
+          spots.spots[0].state == (net::kSpotExists | net::kSpotOff) && spots.spots[1].state == 0);
+    CHECK(refused(Encode(NpcSpots{{{0x1073E8, true, 0xDA726, 1, 2, 3, net::kSpotExists}, {0x1073E8, false}}}), spots));
+    CHECK(refused(Encode(NpcSpots{{{0x1073E8, true, 0xDA726, 1, 2, 3, 0}}}), spots));
+    CHECK(refused(Encode(NpcSpots{{{0x1073E8, false, 0, 0, 0, 0, net::kSpotOff}}}), spots));
+    CHECK(refused(Encode(NpcSpots{{{0x1073E8, false, 0, 0, 0, 0, 0x80}}}), spots));
+    CHECK(coop::GoneForHost({1, true, 1, 0, 0, 0, net::kSpotExists | net::kSpotOff | net::kSpotLoaded}));
+    CHECK(coop::GoneForHost({1, true, 1, 0, 0, 0, net::kSpotExists | net::kSpotDead}));
+    CHECK(!coop::GoneForHost({1, true, 1, 0, 0, 0, net::kSpotExists | net::kSpotDead | net::kSpotLoaded}));
+    CHECK(!coop::GoneForHost({1, true, 1, 0, 0, 0, net::kSpotExists}) && !coop::GoneForHost({1, false}));
+    CHECK(coop::SpotText({0x1073E8, false}) == "not loaded there (its cell isn't)");
+    CHECK(coop::SpotText({0x1073E8, true, 1, 0, 0, 0, net::kSpotExists | net::kSpotOff}) == "switched off, no 3D, not run there");
+    CHECK(coop::SpotText({0x1073E8, true, 1, 0, 0, 0, net::kSpotExists | net::kSpotDead | net::kSpotLoaded |
+        net::kSpotRun}) == "dead, loaded, run there");
 
     coop::Coop host, a;
     CHECK(host.Host(kTestPort, "Host"));
@@ -8234,12 +10479,34 @@ TEST(a_friend_asks_where_held_npcs_are_and_the_host_answers)
     std::vector<coop::Coop::SpotAskFrom> asks;
     CHECK(RunUntil({&host, &a}, [&] { asks = host.TakeNpcSpotAsks(); return !asks.empty(); }));
     CHECK(asks.size() == 1 && asks[0].playerId == a.MyPlayerId() && asks[0].ask.refs.size() == 2);
-    host.AnswerNpcSpots(asks[0].playerId, {{0x1073E8, true, 0xDA726, -62254, 12785, 10264}, {0x104F03, false}});
+    host.AnswerNpcSpots(asks[0].playerId, {{0x1073E8, true, 0xDA726, -62254, 12785, 10264, net::kSpotExists | net::kSpotOff}, {0x104F03, false}}, false);
     std::vector<NpcSpot> got;
     CHECK(RunUntil({&host, &a}, [&] { got = a.TakeNpcSpots(); return !got.empty(); }));
     CHECK(got.size() == 2 && got[0].known && got[0].x == -62254 && !got[1].known);
+    CHECK(a.TakeMyPlaceRun() == std::optional<bool>(false) && !a.TakeMyPlaceRun());
     a.Stop();
     host.Stop();
+}
+
+TEST(a_friend_is_told_when_the_host_doesnt_run_their_area)
+{
+    using Say = coop::AwayNotice::Say;
+    coop::AwayNotice n;
+    CHECK(n.Heard(false, 1000, 1) == Say::Nothing);   // just arrived: the host's game may still be loading it
+    CHECK(n.Heard(false, 11000, 1) == Say::NotRun);
+    CHECK(n.Heard(false, 21000, 1) == Say::Nothing);   // once is enough for two minutes
+    CHECK(n.Heard(false, 131000, 1) == Say::NotRun);
+    CHECK(n.Heard(true, 141000, 1) == Say::RunAgain && n.Heard(true, 151000, 1) == Say::Nothing);
+    CHECK(n.Heard(false, 161000, 1) == Say::Nothing && n.Heard(true, 162000, 1) == Say::Nothing);   // a gap no one saw
+    CHECK(n.Heard(false, 171000, 1) == Say::Nothing && n.Heard(false, 181000, 1) == Say::NotRun);
+    n.Quiet(200000);
+    CHECK(n.Heard(false, 201000, 1) == Say::Nothing);
+    n.Quiet(230000);   // no answers any more: forgotten, and said anew at the next place
+    CHECK(n.Heard(false, 231000, 1) == Say::Nothing && n.Heard(false, 241000, 1) == Say::NotRun);
+    CHECK(n.Heard(false, 241500, 2) == Say::Nothing);   // from one such place to another: sure again, then said there too
+    CHECK(n.Heard(false, 251500, 2) == Say::NotRun);
+    CHECK(n.Heard(false, 252000, 1) == Say::Nothing && n.Heard(false, 262000, 1) == Say::Nothing);   // back: said a moment ago
+    CHECK(n.Heard(false, 262500, 3) == Say::Nothing && n.Heard(true, 264000, 3) == Say::Nothing);   // never said here
 }
 
 TEST(chat_history_keeps_the_newest_200_lines)
@@ -8633,6 +10900,537 @@ TEST(rtm_ini_read_as_real_time_menus_reads_it)
     CHECK(coop::RtmMenusInWords({"bPausePipBoy", "bPauseBarter", "bPauseVATS"}) == "the Pip-Boy, trading and VATS");
 }
 
+// ---- "mark this"
+
+namespace
+{
+    // One player's marks, joined to the others by hand-carried messages: 0 is the host.
+    struct MarkSide
+    {
+        coop::Marks marks;
+        uint8_t id = 0;
+        bool inGame = true;
+        std::vector<uint8_t> others;
+        std::vector<std::string> notices;
+        std::vector<coop::MarkSave> saves;
+        std::vector<coop::MarkNote> notes;
+        coop::Marks::Around At(uint32_t now) const
+        {
+            static const char* const kNames[] = {"Hal", "Ann", "Bob"};
+            return {now, id == 0, inGame, id, others, [](uint8_t p) { return std::string(kNames[p]); }};
+        }
+        bool Said(const std::string& part) const
+        {
+            for (const std::string& n : notices)
+                if (n.find(part) != std::string::npos)
+                    return true;
+            return false;
+        }
+    };
+
+    void MarkTick(std::vector<MarkSide*> sides, uint32_t now, bool carry = true, bool write = true)
+    {
+        for (MarkSide* s : sides)
+            s->marks.Update(s->At(now));
+        for (int round = 0; carry && round < 3; ++round)
+            for (MarkSide* from : sides)
+                for (net::Mark m : from->marks.TakeMessages())
+                    for (MarkSide* to : sides)
+                        if (to != from && (from->id == 0 || to->id == 0 || m.kind == net::MarkKind::Saved ||
+                                m.kind == net::MarkKind::Note))
+                            to->marks.Heard(to->At(now), m);
+        for (MarkSide* s : sides)
+        {
+            for (auto& n : s->marks.TakeNotices()) s->notices.push_back(n);
+            for (auto& n : s->marks.TakeNotes()) s->notes.push_back(n);
+            for (auto& save : s->marks.TakeSaves())
+            {
+                s->saves.push_back(save);
+                if (write)
+                    s->marks.Saved(s->At(now), save.id, true, "");
+            }
+        }
+    }
+
+    void MarkRun(std::vector<MarkSide*> sides, uint32_t from, uint32_t to)
+    {
+        for (uint32_t t = from; t <= to; t += 250)
+            MarkTick(sides, t);
+    }
+}
+
+TEST(mark_message_round_trips_and_rejects_bad_values)
+{
+    net::Mark good{net::MarkKind::Start, 1, 0xABCD1234, 0x55, 7, 1500, true, "a <note>"};
+    auto decode = [](const Bytes& b, net::Mark& out) {
+        Reader r(b);
+        MsgType t;
+        return r.Type(t) && t == MsgType::Mark && Decode(r, out);
+    };
+    net::Mark m;
+    CHECK(decode(Encode(good), m));
+    CHECK(m.kind == good.kind && m.player == 1 && m.id == good.id && m.press == 0x55 && m.number == 7 && m.agoMs == 1500 &&
+        m.ok && m.text == "a (note)");
+    net::Mark bad = good;
+    bad.id = 0;
+    CHECK(!decode(Encode(bad), m));
+    bad = good;
+    bad.press = 0;
+    CHECK(!decode(Encode(bad), m));
+    bad = good;
+    bad.kind = static_cast<net::MarkKind>(9);
+    CHECK(!decode(Encode(bad), m));
+    bad = good;
+    bad.kind = net::MarkKind::Note;
+    bad.text = " ";
+    CHECK(!decode(Encode(bad), m));
+    Bytes cut = Encode(good);
+    cut.pop_back();
+    CHECK(!decode(cut, m));
+    bad = good;
+    bad.agoMs = 0xFFFFFFFF;
+    CHECK(decode(Encode(bad), m) && m.agoMs == net::kMaxMarkAgoMs);
+}
+
+TEST(mark_by_either_player_is_on_both_pcs)
+{
+    MarkSide host, ann;
+    host.others = {1};
+    ann.id = 1;
+    ann.others = {0};
+    std::vector<MarkSide*> all{&host, &ann};
+    ann.marks.Press(ann.At(1000000), 400, 0xA1);
+    MarkRun(all, 1000000, 1000500);
+    CHECK(host.Said("Ann marked 1: saving the last 3 minutes on both PCs"));
+    CHECK(ann.Said("Marked 1: saving the last 3 minutes on both PCs"));
+    CHECK(host.saves.empty());
+    MarkRun(all, 1000750, 1021000);
+    CHECK(host.saves.size() == 1 && ann.saves.size() == 1 && host.saves[0].id == 0xA1 && ann.saves[0].id == 0xA1);
+    CHECK(host.saves[0].by == 1 && !host.saves[0].alone && host.saves[0].at == 1000000 - 400);
+    CHECK(host.saves[0].from == host.saves[0].at - coop::kMarkKeepBeforeMs && host.saves[0].to == host.saves[0].at + coop::kMarkKeepAfterMs);
+    CHECK(host.Said("Mark 1 saved") && ann.Said("Mark 1 saved") && !host.Said("saved here"));
+
+    host.marks.Press(host.At(1030000), 0, 0xB2);
+    MarkRun(all, 1030000, 1052000);
+    CHECK(host.Said("Marked 2:") && ann.Said("Hal marked 2:") && ann.saves.size() == 2 && ann.saves[1].id == 0xB2);
+}
+
+TEST(mark_pressed_again_joins_the_running_one)
+{
+    MarkSide host, ann;
+    host.others = {1};
+    ann.id = 1;
+    ann.others = {0};
+    std::vector<MarkSide*> all{&host, &ann};
+    host.marks.Press(host.At(1000), 0, 0xA1);
+    host.marks.Press(host.At(1200), 0, 0xA2);   // a bounce: nothing
+    MarkRun(all, 1250, 10000);
+    ann.marks.Press(ann.At(10100), 0, 0xA3);
+    MarkRun(all, 10250, 22000);
+    CHECK(host.saves.empty() && ann.saves.empty());   // the second press keeps 20 s after itself
+    CHECK(host.Said("Ann pressed it too: mark 1 is still saving") && ann.Said("Mark 1 is still saving"));
+    MarkRun(all, 22250, 31000);
+    CHECK(host.saves.size() == 1 && ann.saves.size() == 1 && host.saves[0].presses.size() == 2 && ann.saves[0].presses.size() == 2);
+    CHECK(host.marks.LastNumber() == 1 && ann.marks.LastNumber() == 1);
+
+    for (uint32_t t = 100000; t < 170000; t += 5000)   // never past the longest a mark gets
+    {
+        host.marks.Press(host.At(t), 0, 0x1000 + t);
+        MarkRun(all, t, t + 4750);
+    }
+    CHECK(host.saves.size() == 2 && host.saves[1].to == 100000 + coop::kMarkLongestMs && ann.saves[1].to == host.saves[1].to);
+}
+
+TEST(mark_alone_when_the_other_pc_cannot_be_reached)
+{
+    MarkSide alone;
+    alone.inGame = false;
+    alone.id = 0;
+    alone.marks.SetLastNumber(4);
+    alone.marks.Press(alone.At(50000), 0, 0xC1);
+    MarkRun({&alone}, 50000, 71000);
+    CHECK(alone.Said("Marked 5: saving the last 3 minutes on this PC") && alone.Said("Mark 5 saved on this PC"));
+    CHECK(alone.saves.size() == 1 && alone.saves[0].alone && alone.marks.TakeMessages().empty());
+
+    // the host's game stands still (loading): the friend marks alone, and it's shared once the host answers
+    MarkSide host, ann;
+    host.others = {1};
+    host.marks.SetLastNumber(8);
+    ann.id = 1;
+    ann.others = {0};
+    ann.marks.Press(ann.At(100000), 0, 0xC2);
+    std::vector<net::Mark> waiting = ann.marks.TakeMessages();
+    CHECK(waiting.size() == 1 && waiting[0].kind == net::MarkKind::Press);
+    for (uint32_t t = 100000; t <= 106000; t += 250)
+        MarkTick({&ann}, t, false);
+    CHECK(ann.Said("Marked 1 on this PC only: no answer from Hal's PC") && ann.marks.Running());
+    host.marks.Heard(host.At(107000), waiting[0]);
+    MarkRun({&host, &ann}, 107000, 128000);
+    CHECK(ann.Said("Mark 9 is on both PCs after all") && host.saves.size() == 1 && host.saves[0].id == 0xC2);
+    CHECK(ann.saves.size() == 1 && ann.saves[0].id == 0xC2 && ann.saves[0].number == 9 && !ann.saves[0].alone);
+    CHECK(ann.Said("Mark 9 saved") && host.Said("Mark 9 saved"));
+}
+
+TEST(mark_says_plainly_what_failed)
+{
+    MarkSide host, ann;
+    host.others = {1};
+    ann.id = 1;
+    ann.others = {0};
+    host.marks.Press(host.At(1000), 0, 0xD1);
+    for (uint32_t t = 1000; t <= 21250; t += 250)
+        MarkTick({&host, &ann}, t, true, false);
+    CHECK(host.saves.size() == 1 && ann.saves.size() == 1);
+    host.marks.Saved(host.At(21500), 0xD1, true, "");
+    ann.marks.Saved(ann.At(21500), 0xD1, false, "the disk is full, error 112");
+    MarkRun({&host, &ann}, 21500, 22000);
+    CHECK(host.Said("Mark 1 saved here, but not on Ann's PC (the disk is full, error 112)"));
+    CHECK(ann.Said("Mark 1 NOT saved here (the disk is full, error 112)"));
+
+    // no answer at all, then a late one
+    host.marks.Press(host.At(60000), 0, 0xD2);
+    for (uint32_t t = 60000; t <= 101000; t += 250)
+        MarkTick({&host}, t, false);
+    CHECK(host.Said("Mark 2 saved here; no answer from Ann's PC"));
+    host.marks.Heard(host.At(102000), {net::MarkKind::Saved, 1, 0xD2, 0xD2, 2, 0, true, ""});
+    MarkTick({&host}, 102000, false);
+    CHECK(host.Said("Mark 2 is saved on Ann's PC too"));
+}
+
+TEST(mark_notes_go_to_both_pcs_and_are_never_needed)
+{
+    MarkSide host, ann;
+    host.others = {1};
+    ann.id = 1;
+    ann.others = {0};
+    std::vector<MarkSide*> all{&host, &ann};
+    CHECK(ann.marks.NoteFor(1000) == 0);
+    ann.marks.Press(ann.At(1000), 0, 0xE1);
+    MarkRun(all, 1000, 2000);
+    CHECK(ann.marks.NoteFor(2000) == 1 && host.marks.NoteFor(2000) == 0);   // the one who pressed is asked
+    ann.marks.AddNote(ann.At(2000), "he said it <twice>");
+    MarkRun(all, 2250, 2500);
+    CHECK(ann.notes.size() == 1 && host.notes.size() == 1 && host.notes[0].player == 1 && host.notes[0].id == 0xE1 &&
+        host.notes[0].number == 1 && host.notes[0].text == "he said it (twice)");
+    CHECK(ann.marks.NoteFor(2500) == 0);   // the next line is chat again
+    MarkRun(all, 2750, 30000);
+    ann.marks.Press(ann.At(30000), 0, 0xE2);
+    MarkRun(all, 30000, 31000);
+    CHECK(ann.marks.NoteFor(31000) == 2);
+    ann.marks.SkipNote();
+    CHECK(ann.marks.NoteFor(31000) == 0);
+    host.marks.Press(host.At(60000), 0, 0xE3);
+    CHECK(host.marks.NoteFor(60000 + coop::kMarkNoteMs + 1) == 0);
+}
+
+TEST(marks_the_game_makes_itself_are_quiet_until_someone_presses)
+{
+    MarkSide host, ann;
+    host.others = {1};
+    ann.id = 1;
+    ann.others = {0};
+    std::vector<MarkSide*> all{&host, &ann};
+    CHECK(ann.marks.Auto(ann.At(200000), "sync", 0, 0xF1));
+    MarkRun(all, 200000, 222000);
+    CHECK(host.notices.empty() && ann.notices.empty());
+    CHECK(host.saves.size() == 1 && ann.saves.size() == 1 && host.saves[0].id == 0xF1 && ann.saves[0].id == 0xF1);
+    CHECK(host.saves[0].number == 0 && host.saves[0].reason == "sync" && ann.saves[0].reason == "sync" && !ann.saves[0].alone);
+    CHECK(ann.marks.LastNumber() == 0 && ann.marks.NoteFor(210000) == 0);
+    CHECK(!ann.marks.Auto(ann.At(230000), "sync", 0, 0xF2));   // too soon after the last
+
+    CHECK(host.marks.Auto(host.At(400000), "sync", 0, 0xF3));
+    MarkRun(all, 400000, 405000);
+    CHECK(host.notices.empty() && ann.notices.empty());
+    ann.marks.Press(ann.At(405000), 0, 0xF4);   // the same moment, by a player: a real mark, on both
+    MarkRun(all, 405000, 427000);
+    CHECK(ann.Said("Marked 1: saving") && host.Said("Ann marked 1: saving") && ann.Said("Mark 1 saved") && host.Said("Mark 1 saved"));
+    CHECK(host.saves.size() == 2 && ann.saves.size() == 2 && ann.saves[1].id == 0xF3 && ann.saves[1].number == 1 &&
+        ann.saves[1].reason.empty() && host.saves[1].reason.empty() && ann.saves[1].to == ann.saves[1].at + 5000 + coop::kMarkKeepAfterMs);
+
+    int made = 0;
+    for (uint32_t t = 1000000; t < 5000000; t += 130000)   // one sitting makes only so many
+    {
+        made += host.marks.Auto(host.At(t), "sync", 0, 0x100 + t);
+        MarkRun(all, t, t + 21000);
+    }
+    CHECK(made == coop::kMaxAutoMarks - 1);
+
+    MarkSide lone;   // no answer: kept here, still quiet
+    lone.id = 1;
+    lone.others = {0};
+    CHECK(lone.marks.Auto(lone.At(1000), "freeze", 500, 0xF5));
+    for (uint32_t t = 1000; t < 30000; t += 250)
+        MarkTick({&lone}, t, false);
+    CHECK(lone.notices.empty() && lone.saves.size() == 1 && lone.saves[0].alone && lone.saves[0].reason == "freeze" && lone.saves[0].at == 500);
+}
+
+TEST(marks_and_the_clock_go_through_the_session)
+{
+    coop::Coop host, a, b;
+    CHECK(host.Host(kTestPort, "Host"));
+    CHECK(a.Join("127.0.0.1", kTestPort, "Ann"));
+    CHECK(b.Join("127.0.0.1", kTestPort, "Bob"));
+    CHECK(RunUntil({&host, &a, &b}, [&] {
+        return a.GetFriendState() == coop::FriendState::Joined && b.GetFriendState() == coop::FriendState::Joined &&
+            a.Clock().Known();
+    }));
+    CHECK(std::llabs(a.Clock().OffsetMs()) < 100 && !host.Clock().Known());
+    std::vector<net::Mark> atHost, atAnn, atBob;
+    auto drain = [&] {
+        for (auto& m : host.TakeMarkMessages()) atHost.push_back(m);
+        for (auto& m : a.TakeMarkMessages()) atAnn.push_back(m);
+        for (auto& m : b.TakeMarkMessages()) atBob.push_back(m);
+    };
+    a.SendMark({net::MarkKind::Start, 0, 1, 1, 1, 0, false, ""});   // not a friend's to say
+    a.SendMark({net::MarkKind::Press, 77, 5, 5, 0, 10, false, ""});
+    a.SendMark({net::MarkKind::Note, 77, 5, 5, 1, 0, false, "look"});
+    CHECK(RunUntil({&host, &a, &b}, [&] { drain(); return atHost.size() >= 2 && !atBob.empty(); }));
+    CHECK(atHost.size() == 2 && atHost[0].kind == net::MarkKind::Press && atHost[0].player == a.MyPlayerId());
+    CHECK(atBob.size() == 1 && atBob[0].kind == net::MarkKind::Note && atBob[0].player == a.MyPlayerId() && atBob[0].text == "look");
+    host.SendMark({net::MarkKind::Start, a.MyPlayerId(), 5, 5, 1, 10, false, ""});
+    CHECK(RunUntil({&host, &a, &b}, [&] { drain(); return !atAnn.empty() && atBob.size() == 2; }));
+    CHECK(atAnn[0].kind == net::MarkKind::Start && atAnn[0].number == 1);
+}
+
+TEST(shared_clock_trusts_the_shortest_trip)
+{
+    coop::SharedClock c;
+    CHECK(!c.Known() && c.OffsetMs() == 0);
+    CHECK(c.Add(1000000, 1000000 - 52800 + 200, 1000300));   // a slow answer: 150 ms out
+    CHECK(c.Known() && c.OffsetMs() == -52750 && c.TripMs() == 300);
+    CHECK(c.Add(2000000, 2000000 - 52800 + 5, 2000010));
+    CHECK(c.OffsetMs() == -52800 && c.TripMs() == 10);
+    CHECK(!c.Add(500, 400, 100));   // answered before it was asked
+    for (int i = 0; i < 8; ++i)   // a clock that was set: the old measures are forgotten
+        c.Add(3000000 + i, 3000000 + i + 20, 3000040 + i);
+    CHECK(c.OffsetMs() == 0);
+}
+
+TEST(mark_lines_keep_no_names_chat_or_addresses)
+{
+    using coop::ScrubLine;
+    const coop::ScrubNames names{{"Ann", "player 1"}, {"Big Hal", "host"}, {"Player", "host"}, {"X", "host"}};
+    CHECK(ScrubLine("21:03:55.120 INFO  Chat: Ann says \"my secret\"\n", names) == "21:03:55.120 INFO  Chat: (a line, not kept)\n");
+    CHECK(ScrubLine("21:03:55.120 INFO  Chat: we say \"it's \"quoted\"\"\n", names).find("quoted") == std::string::npos);
+    CHECK(ScrubLine("21:03:55.120 INFO  Chat: typing goes through the game's window", names).find("typing") != std::string::npos);
+    CHECK(ScrubLine("Ann hit Annie, Big Hal's dog", names) == "player 1 hit Annie, host's dog");
+    CHECK(ScrubLine("Player at X", names) == "Player at X");
+    CHECK(ScrubLine("from 192.168.1.20:27960 to 10.0.0.1, 0.1.13, 12.5", {}) == "from (address) to (address), 0.1.13, 12.5");
+    CHECK(ScrubLine("steam:76561198000000001 at 76561198", {}) == "steam:(address) at 76561198");
+    CHECK(ScrubLine("saved C:\\Users\\someone\\Documents\\x.fos", {}) == "saved C:\\Users\\(user)\\Documents\\x.fos");
+}
+
+TEST(mark_files_hold_the_right_minutes)
+{
+    CHECK(coop::LogLineTime("21:03:55.120 INFO  x") == ((21 * 60 + 3) * 60 + 55) * 1000 + 120);
+    CHECK(coop::LogLineTime("Stack: 21:03") == -1 && coop::LogLineTime("") == -1);
+    constexpr int64_t kDay = 24 * 3600 * 1000;
+    CHECK(coop::InSpan(500, kDay - 1000, 1000) && coop::InSpan(kDay - 500, kDay - 1000, 1000) && !coop::InSpan(2000, kDay - 1000, 1000));
+
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "nvcoop-mark-test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    coop::MarkInfo info;
+    info.id = 0xA1B2C3D4;
+    info.number = 3;
+    info.by = "player 1";
+    info.role = "host";
+    info.at = coop::WallMs();
+    info.from = info.at - coop::kMarkKeepBeforeMs;
+    info.to = info.at + 1000;
+    info.presses = {{"player 1", info.at}};
+    info.clockKnown = true;
+    info.clockOffsetMs = -52800;
+    info.names = {{"Ann", "player 1"}};
+    auto stamp = [](uint64_t wall) {
+        FILETIME f;
+        ULARGE_INTEGER t;
+        t.QuadPart = wall * 10000 + 116444736000000000ull;
+        f = {t.LowPart, t.HighPart};
+        SYSTEMTIME s, l;
+        FileTimeToSystemTime(&f, &s);
+        SystemTimeToTzSpecificLocalTime(nullptr, &s, &l);
+        char text[32];
+        std::snprintf(text, sizeof(text), "%02d:%02d:%02d.%03d INFO  ", l.wHour, l.wMinute, l.wSecond, l.wMilliseconds);
+        return std::string(text);
+    };
+    std::string log = (dir / "NVCoop.log").string();
+    std::FILE* f = _fsopen(log.c_str(), "wb", _SH_DENYNO);
+    std::fputs((stamp(info.from - 5000) + "too old\n").c_str(), f);
+    std::fputs((stamp(info.from + 5000) + "Ann did it\nand a second row\n").c_str(), f);
+    std::fputs((stamp(info.to + 5000) + "too new\n").c_str(), f);
+    std::fclose(f);
+
+    std::string root = (dir / "marks").string(), why;
+    CHECK(coop::LastMarkNumber(root) == 0);
+    std::string folder = coop::WriteMark(root, info, log, why);
+    CHECK(!folder.empty() && why.empty() && folder.find("-mark-003-a1b2c3d4") != std::string::npos);
+    CHECK(coop::LastMarkNumber(root) == 3);
+    auto read = [](const std::string& path) {
+        std::string text(4096, 0);
+        std::FILE* in = _fsopen(path.c_str(), "rb", _SH_DENYNO);
+        text.resize(in ? std::fread(text.data(), 1, text.size(), in) : 0);
+        if (in)
+            std::fclose(in);
+        return text;
+    };
+    std::string kept = read(folder + "\\log.txt"), json = read(folder + "\\mark.json");
+    CHECK(kept.find("player 1 did it\nand a second row\n") != std::string::npos && kept.find("too") == std::string::npos);
+    CHECK(json.find("\"id\": \"a1b2c3d4\"") != std::string::npos && json.find("\"add_for_host_ms\": -52800") != std::string::npos &&
+        json.find("Ann") == std::string::npos);
+    CHECK(coop::AddMarkNote(folder, "player 1", "twice") && read(folder + "\\notes.txt") == "player 1: twice\r\n");
+    CHECK(coop::WriteMark(root, info, (dir / "none.log").string(), why).empty() && !why.empty());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(marks_the_game_made_are_thinned_out_and_a_players_stay)
+{
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "nvcoop-prune-test";
+    std::filesystem::remove_all(dir);
+    auto make = [&](const std::string& name) {
+        std::filesystem::create_directories(dir / name);
+        std::ofstream(dir / name / "mark.json") << "{}";
+    };
+    make("20261222-010000-mark-001-00000001");
+    make("20261222-010100-sync-000-00000002");
+    make("20261222-010200-freeze-000-00000003");
+    make("20261222-010300-crash-000-00000004");
+    make("20261222-010400-crash-002-00000005");   // a player's mark that a crash cut short
+    CHECK(coop::PruneAutoMarks(dir.string(), 3) == 0 && coop::PruneAutoMarks(dir.string(), 1) == 2);
+    CHECK(std::filesystem::exists(dir / "20261222-010000-mark-001-00000001") &&
+        !std::filesystem::exists(dir / "20261222-010100-sync-000-00000002") &&
+        !std::filesystem::exists(dir / "20261222-010200-freeze-000-00000003") &&
+        std::filesystem::exists(dir / "20261222-010300-crash-000-00000004") &&
+        std::filesystem::exists(dir / "20261222-010400-crash-002-00000005"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(recorder_rows_are_json_and_keep_only_the_last_minutes)
+{
+    rec::Fields f;
+    f.Id("ref", 0x10A2B3).Text("name", "Doc \"M\"").Real("hp", 12.34).Num("n", -5).Yes("dead", true).Real("bad", NAN);
+    CHECK(rec::RowText(1000, "npc", f) ==
+        "{\"t\":1000,\"k\":\"npc\",\"ref\":\"0010A2B3\",\"name\":\"Doc \\\"M\\\"\",\"hp\":12.3,\"n\":-5,\"dead\":1,\"bad\":null}\n");
+    CHECK(rec::RowText(1000, "x", {}) == "{\"t\":1000,\"k\":\"x\"}\n");
+    CHECK(rec::RowTime("{\"t\":1000,\"k\":\"x\"}") == 1000 && rec::RowTime("junk") == -1);
+
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "nvcoop-rows-test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::string rows = dir.string();
+    auto piece = [&](uint64_t start, const std::string& text) {
+        char name[48];
+        std::snprintf(name, sizeof(name), "rows-%013llu.jsonl", static_cast<unsigned long long>(start));
+        std::ofstream(dir / name, std::ios::binary) << text;
+    };
+    const uint64_t t = 1766380000000;
+    piece(t, rec::RowText(t + 1, "old", {}));
+    piece(t + 15000, rec::RowText(t + 15001, "a", {}) + rec::RowText(t + 20000, "b", rec::Fields().Text("who", "Ann")));
+    piece(t + 30000, rec::RowText(t + 30001, "c", {}) + "{\"t\":" + std::to_string(t + 30002) + ",\"k\":\"cut");
+    CHECK(rec::PiecesIn(rows).size() == 3);
+    coop::MarkInfo info;
+    info.from = t + 15000;
+    info.to = t + 30002;
+    info.names = {{"Ann", "player 1"}};
+    std::string out = (dir / "out.jsonl").string();
+    CHECK(rec::CopyRows(rows, out, info));
+    std::ifstream in(out, std::ios::binary);
+    std::string kept((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    CHECK(kept.find("\"old\"") == std::string::npos && kept.find("cut") == std::string::npos && kept.find("Ann") == std::string::npos);
+    CHECK(kept.find("\"a\"") != std::string::npos && kept.find("player 1") != std::string::npos && kept.find("\"c\"") != std::string::npos);
+    rec::RemoveOld(rows, t + 15000 + rec::kKeepMs);
+    CHECK(rec::PiecesIn(rows).size() == 3);
+    rec::RemoveOld(rows, t + 15001 + rec::kKeepMs);
+    CHECK(rec::PiecesIn(rows).size() == 2);
+    rec::RemoveOld(rows, t * 2);   // never the one being written
+    CHECK(rec::PiecesIn(rows).size() == 1);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(recorder_writes_from_many_threads_and_while_crashing)
+{
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "nvcoop-rows-live";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::string rows = dir.string();
+    auto count = [&] {
+        size_t n = 0;
+        for (const std::string& p : rec::PiecesIn(rows))
+        {
+            std::ifstream in(p, std::ios::binary);
+            for (std::string line; std::getline(in, line);)
+                n += rec::RowTime(line.c_str()) > 0 && line.back() == '}';
+        }
+        return n;
+    };
+    rec::Row("early", {});   // not open: nothing, and no harm
+    CHECK(rec::Open(rows));
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i)
+        threads.emplace_back([i] {
+            for (int n = 0; n < 200; ++n)
+                rec::Row("n", rec::Fields().Num("i", i).Num("n", n));
+        });
+    for (auto& t : threads)
+        t.join();
+    rec::Flush();
+    CHECK(count() + rec::Dropped() == 800 && rec::Dropped() == 0);
+    std::string big(60 * 1024, 'x');
+    for (int i = 0; i < 8; ++i)   // more than the buffer takes at once: some are dropped, and counted
+        rec::Row("big", rec::Fields().Text("x", big));
+    rec::Close();
+    CHECK(count() + rec::Dropped() == 808 && count() > 800);
+    rec::Row("late", {});
+    CHECK(count() + rec::Dropped() == 808);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(recorder_leftovers_of_a_crash_become_a_mark)
+{
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "nvcoop-rows-left";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    std::string rows = dir.string(), log = (dir / "NVCoop.previous.log").string(), state = rows + "\\state.txt";
+    coop::MarkInfo now, got;
+    now.role = "player 1";
+    now.clockKnown = true;
+    now.clockOffsetMs = -52800;
+    now.clockTripMs = 12;
+    now.version = "Courier Party 1.0";
+    now.protocol = 91;
+    now.names = {{"Big Hal", "host"}, {"Ann", "player 1"}};
+    CHECK(!rec::TakeLeftover(rows, log, got));
+    const uint64_t t = 1766380000000;
+    std::ofstream(dir / "rows-1766380000000.jsonl", std::ios::binary) << rec::RowText(t + 200000, "npc", {}) << "{\"t\":17";
+    CHECK(!rec::TakeLeftover(rows, log, got));   // closed properly: no state
+    CHECK(rec::SaveState(state, now) && rec::SaveState(state, now));
+    std::ofstream(log, std::ios::binary) << "21:03:55.120 INFO  fine\n21:03:55.121 ERROR CRASH: access violation\n";
+    CHECK(rec::TakeLeftover(rows, log, got));
+    CHECK(got.reason == "crash" && got.ended == "crash" && got.by == "player 1" && got.at == t + 200000 && got.from == t + 20000 && got.to >= got.at);
+    CHECK(got.clockKnown && got.clockOffsetMs == -52800 && got.clockTripMs == 12 && got.names == now.names && got.protocol == 91 &&
+        got.version == now.version && got.alone);
+
+    now.id = 0xABCD;   // one was running: it keeps its number and start
+    now.number = 4;
+    now.by = "host";
+    now.at = t + 195000;
+    now.from = t + 15000;
+    now.to = t + 215000;
+    now.presses = {{"host", now.at}};
+    std::ofstream(log, std::ios::binary) << "21:03:55.120 INFO  fine\n";
+    CHECK(rec::SaveState(state, now) && rec::TakeLeftover(rows, log, got));
+    CHECK(got.reason == "mark" && got.ended == "stopped" && got.id == 0xABCD && got.number == 4 && got.from == now.from &&
+        got.at == now.at && got.to == t + 202000 && got.presses == now.presses && !got.alone);
+    now.alone = true;   // and one pressed with nobody else there stays this PC's
+    CHECK(rec::SaveState(state, now) && rec::TakeLeftover(rows, log, got) && got.alone);
+    std::ofstream(state, std::ios::binary) << "mark 1\nid 5\n";   // cut short
+    CHECK(!rec::TakeLeftover(rows, log, got));
+    rec::ClearLeftover(rows);
+    CHECK(rec::PiecesIn(rows).empty() && !std::filesystem::exists(state));
+    std::filesystem::remove_all(dir);
+}
+
 // The feed line that crashed the game at FalloutNV.exe+6AA60A: 304 bytes with nothing for the game's squeeze to drop,
 // so the game's closing zero went one byte past its 304-byte buffer.
 static std::string FeedLineXml(int slot)
@@ -8641,6 +11439,19 @@ static std::string FeedLineXml(int slot)
         "<filename>interface\\shared\\line\\glow_tip_line_horizontal.dds</filename>"
         "<x>0</x><y>0</y><depth>4</depth><width>616</width><height>8</height><zoom>-1</zoom><alpha>0</alpha>"
         "<brightness>-1</brightness><red>255</red><green>255</green><blue>255</blue></image>";
+}
+
+TEST(health_bar_follows_a_players_health)
+{
+    CHECK(!coop::HealthBarFor(0, 0).show);      // not heard yet
+    CHECK(!coop::HealthBarFor(0, 200).show);    // down
+    CHECK(!coop::HealthBarFor(-5, 200).show);
+    CHECK((coop::HealthBarFor(200, 200) == coop::HealthBar{true, 100, false}));
+    CHECK((coop::HealthBarFor(250, 200) == coop::HealthBar{true, 100, false}));   // over the maximum
+    CHECK((coop::HealthBarFor(100, 200) == coop::HealthBar{true, 50, false}));
+    CHECK((coop::HealthBarFor(50, 200) == coop::HealthBar{true, 25, false}));
+    CHECK((coop::HealthBarFor(48, 200) == coop::HealthBar{true, 24, true}));
+    CHECK((coop::HealthBarFor(0.1f, 200) == coop::HealthBar{true, 1, true}));     // alive always shows something
 }
 
 TEST(ui_xml_squeeze_matches_the_game)
@@ -8673,6 +11484,101 @@ TEST(ui_xml_leaves_room_for_the_games_zero)
     }
 }
 
+TEST(video_pieces_say_when_they_are)
+{
+    coop::VideoPiece p{1766380000000ull, 10021}, back;
+    CHECK(coop::VideoPieceName(p) == "1766380000000-10021.mp4");
+    CHECK(coop::ParseVideoPiece(coop::VideoPieceName(p), back) && back.start == p.start && back.length == p.length);
+    for (const char* bad : {"1766380000000.part", "1766380000000-.mp4", "1766380000000-12x.mp4", "x766380000000-1.mp4",
+             "1766380000000-10021.mp4.mp4", "", "-1.mp4", "1766380000000-1234567890.mp4"})
+        CHECK(!coop::ParseVideoPiece(bad, back));
+    CHECK(coop::Overlaps(p, p.start + 10021, p.start + 20000) && !coop::Overlaps(p, p.start + 10022, p.start + 20000));
+    CHECK(coop::Overlaps(p, 0, p.start) && !coop::Overlaps(p, 0, p.start - 1));
+}
+
+TEST(video_keeps_the_windows_shape)
+{
+    auto is = [](coop::VideoSize s, uint32_t w, uint32_t h) { return s.width == w && s.height == h; };
+    CHECK(is(coop::FitVideo(2560, 1440), 1280, 720) && is(coop::FitVideo(1920, 1200), 1152, 720));
+    CHECK(is(coop::FitVideo(634, 331), 634, 332) || is(coop::FitVideo(634, 331), 634, 330));
+    CHECK(is(coop::FitVideo(3440, 1440), 1280, 536) && is(coop::FitVideo(0, 100), 0, 0));
+}
+
+TEST(video_goes_with_its_mark)
+{
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "nvcoop-video-test", pieces = dir / "pieces", mark = dir / "marks" / "m1",
+        later = dir / "marks" / "m2";
+    fs::remove_all(dir);
+    for (const fs::path& d : {pieces, mark, later})
+        fs::create_directories(d);
+    const uint64_t t = 1766380000000ull;
+    auto file = [&](uint64_t start) { return coop::VideoPieceName({start, 10000}); };
+    for (uint64_t start : {t, t + 10000, t + 20000, t + 30000})
+        std::ofstream(pieces / file(start)) << "12345";
+    std::ofstream(pieces / "1766380040000.part") << "not whole";
+    size_t kept = 0;
+    CHECK(coop::KeepVideo(pieces.string(), mark.string(), t + 12000, t + 25000, kept) && kept == 2);
+    CHECK(coop::KeepVideo(pieces.string(), mark.string(), t + 12000, t + 32000, kept) && kept == 3);   // the late one too
+    CHECK(coop::KeptVideoBytes((dir / "marks").string()) == 15);
+    CHECK(coop::PruneVideoPieces(pieces.string(), t + 30000) == 2);
+    CHECK(coop::PruneVideoPieces(pieces.string(), ~0ull) == 2 && fs::exists(pieces / "1766380040000.part"));
+    CHECK(fs::exists(mark / "video" / file(t + 10000)));   // the mark's stay
+    coop::MoveVideo(mark.string(), later.string());
+    CHECK(!fs::exists(mark / "video" / file(t + 10000)) && fs::exists(later / "video" / file(t + 10000)));
+    std::ofstream(later / "video" / "mine.txt") << "someone's own";
+    coop::RemoveVideo(later.string());
+    CHECK(coop::KeptVideoBytes((dir / "marks").string()) == 0 && fs::exists(later / "video" / "mine.txt"));
+    fs::remove_all(dir);
+}
+
+TEST(a_treatment_is_the_last_speakers)
+{
+    constexpr uint8_t kHost = coop::DoctorPatients::kHost;
+    coop::DoctorPatients p;
+    CHECK(p.PatientOf(0x115C5F) == kHost);
+    p.Said(0x115C5F, 0x124B09, 2);
+    CHECK(p.PatientOf(0x115C5F) == 2 && p.PatientOf(0x124B09) == 2);   // by the doctor and by the doctor's script
+    CHECK(p.PatientOf(0xED4DD) == kHost);
+    p.Said(0x115C5F, 0x124B09, 1);
+    CHECK(p.PatientOf(0x124B09) == 1);
+    p.Said(0x115C5F, 0x124B09, kHost);   // our own line there: our treatment
+    CHECK(p.PatientOf(0x115C5F) == kHost && p.PatientOf(0x124B09) == kHost);
+    p.Said(0xED4DD, 0, 3);   // no script: nothing kept under 0
+    CHECK(p.PatientOf(0) == kHost);
+    p.Clear();
+    CHECK(p.PatientOf(0xED4DD) == kHost);
+    CHECK(coop::IsCureQuest(coop::kDoctorsQuest) && !coop::IsCureQuest(coop::kClinicTimerQuest));
+    CHECK(coop::CurableValue(16) && coop::CurableValue(54) && !coop::CurableValue(5) && !coop::CurableValue(-1));
+}
+
+TEST(a_bodyguard_is_hired_and_sent_off_by_its_lines)
+{
+    for (const coop::Bodyguard& g : coop::kBodyguards)
+    {
+        CHECK(coop::GuardLineOf(g.hireLine).ref == g.ref && coop::GuardLineOf(g.hireLine).hired);
+        CHECK(coop::GuardLineOf(g.sendOffLine).ref == g.ref && !coop::GuardLineOf(g.sendOffLine).hired);
+    }
+    CHECK(coop::GuardLineOf(0).ref == 0 && coop::GuardLineOf(0x00115C2C).ref == 0);   // Orris has a quest of his own
+    // Freeside's three worlds and any building; not the Mojave
+    CHECK(coop::GuardStays(0x0012D94D, false) && coop::GuardStays(0x0010BEEA, false) && coop::GuardStays(0x0012D94E, false));
+    CHECK(coop::GuardStays(0x0001234, true) && !coop::GuardStays(0x000DA726, false));
+}
+
+TEST(implants_are_counted_from_the_perks)
+{
+    std::array<bool, coop::kImplants.size()> has{};
+    CHECK(coop::CountImplants(has, 5).count == 0 && !coop::CountImplants(has, 5).full);
+    has[0] = has[7] = true;
+    CHECK(coop::CountImplants(has, 3).count == 2 && !coop::CountImplants(has, 3).full);
+    CHECK(coop::CountImplants(has, 2).full && coop::CountImplants(has, 1).full);
+    // the clinic's own variables only: its donation and what the doctor mentioned stay shared
+    CHECK(coop::IsOwnImplantVar(coop::kClinicQuest, 2) && coop::IsOwnImplantVar(coop::kClinicQuest, 13));
+    CHECK(!coop::IsOwnImplantVar(coop::kClinicQuest, 1) && !coop::IsOwnImplantVar(coop::kClinicQuest, 9) &&
+        !coop::IsOwnImplantVar(coop::kClinicQuest, 10));
+    CHECK(!coop::IsOwnImplantVar(coop::kDoctorsQuest, 2));
+}
+
 TEST(call_scan_finds_the_one_call)
 {
     // at 0x1000: push; call 0x2000; nop; call 0x3000; ret
@@ -8691,4 +11597,361 @@ TEST(call_scan_refuses_two_calls)
     // call 0x2000 twice: not what we expect, so nothing is patched
     const uint8_t code[] = {0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xE8, 0xF6, 0x0F, 0x00, 0x00};
     CHECK(coop::FindOnlyCall(code, sizeof(code), 0x1000, 0x2000) == -1);
+}
+
+TEST(a_rerolled_original_that_comes_back_on_is_switched_off_again_then_made_harmless)
+{
+    using coop::KeepOff;
+    const uint32_t raider = 0x6041610;
+    coop::KeptOff k;
+    CHECK(k.Look(raider, 1000, false) == KeepOff::Nothing);
+    CHECK(k.Look(raider, 1000, true) == KeepOff::Nothing);
+    CHECK(k.Look(raider, 1000 + coop::kKeepOffRetryMs - 1, true) == KeepOff::Nothing);
+    CHECK(k.Look(raider, 1000 + coop::kKeepOffRetryMs, true) == KeepOff::SwitchOff);
+    CHECK(k.Look(raider, 1000 + coop::kKeepOffRetryMs + 10, true) == KeepOff::Nothing);
+    CHECK(k.Look(raider, 1000 + 2 * coop::kKeepOffRetryMs, true) == KeepOff::SwitchOff);
+    CHECK(!k.IsFrozen(raider));
+    CHECK(k.Look(raider, 1000 + coop::kKeepOffFreezeMs, true) == KeepOff::Freeze);
+    CHECK(k.IsFrozen(raider) && k.FrozenCount() == 1);
+    CHECK(k.Look(raider, 1000 + coop::kKeepOffFreezeMs + 5000, true) == KeepOff::Nothing);
+    k.NoteGhost(raider, true);
+    coop::KeptOff::Gone gone = k.Forget(raider);
+    CHECK(gone.frozen && gone.wasGhost);
+    CHECK(!k.IsFrozen(raider) && k.FrozenCount() == 0);
+    CHECK(!k.Forget(raider).frozen);
+}
+
+TEST(a_rerolled_original_that_stays_off_is_left_alone)
+{
+    using coop::KeepOff;
+    const uint32_t trooper = 0x14633D;
+    coop::KeptOff k;
+    CHECK(k.Look(trooper, 1000, true) == KeepOff::Nothing);
+    CHECK(k.Look(trooper, 1200, false) == KeepOff::Nothing);
+    for (uint32_t t = 1500; t < 20000; t += 500)
+        CHECK(k.Look(trooper, t, false) == KeepOff::Nothing);
+    CHECK(k.Look(trooper, 20000, true) == KeepOff::Nothing);
+    CHECK(k.Look(trooper, 20000 + coop::kKeepOffRetryMs, true) == KeepOff::SwitchOff);
+    CHECK(k.Look(trooper, 20000 + coop::kKeepOffRetryMs + 100, false) == KeepOff::Nothing);
+    CHECK(k.Look(trooper, 30000, true) == KeepOff::Nothing);
+    CHECK(!k.IsFrozen(trooper));
+    k.Clear();
+    CHECK(k.FrozenCount() == 0 && !k.Forget(trooper).frozen);
+}
+
+TEST(an_original_comes_back_on_only_with_its_enable_parent)
+{
+    CHECK(coop::RestoreOn(false, false, false));
+    CHECK(coop::RestoreOn(false, true, false));
+    CHECK(coop::RestoreOn(true, true, false));
+    CHECK(!coop::RestoreOn(true, false, false));
+    CHECK(coop::RestoreOn(true, false, true));   // the opposite of its parent
+    CHECK(!coop::RestoreOn(true, true, true));
+}
+
+TEST(our_npc_made_while_playing_is_never_the_hosts_same_numbered_one)
+{
+    const uint32_t wastelander = 0xFF002DA0, settler = 0x104F0A;
+    coop::HostSide s = coop::WhoRuns(wastelander, true, true, false);
+    CHECK(!s.shared && !s.ourCopy);
+    s = coop::WhoRuns(wastelander, true, false, true);
+    CHECK(!s.shared && s.ourCopy);
+    s = coop::WhoRuns(wastelander, false, false, false);
+    CHECK(!s.shared && !s.ourCopy);
+
+    s = coop::WhoRuns(settler, true, false, false);
+    CHECK(s.shared && !s.ourCopy);
+    s = coop::WhoRuns(settler, true, true, false);
+    CHECK(s.shared && s.ourCopy);
+    s = coop::WhoRuns(settler, false, false, false);
+    CHECK(!s.shared && !s.ourCopy);
+
+    coop::LocalActor own;
+    own.ref = wastelander;
+    s = coop::WhoRuns(own.ref, true, true, false);
+    own.ourCopy = s.ourCopy;
+    own.sharedByHost = s.shared;
+    CHECK(coop::ShouldHold(own, false));
+}
+
+namespace
+{
+    // the game's relations between the factions the tests use: everyone the party is at war with hates PlayerFaction
+    int TestPair(int soFar, uint32_t a, uint32_t b)
+    {
+        constexpr uint32_t kPlayers = coop::kDisguisePlayerFaction, kNcr = coop::kDisguiseNcrFaction;
+        auto is = [&](uint32_t x, uint32_t y) { return (a == x && b == y) || (a == y && b == x); };
+        int pair = coop::kReactNeutral;
+        if (is(kPlayers, kNcr) || is(0x00134B49, kNcr) || is(0x00134B4A, kNcr) || is(0x00134B47, 0x0001D3FE))
+            pair = coop::kReactEnemy;
+        if (is(kPlayers, 0x00134B6C))
+            pair = coop::kReactAlly;   // our player wears NCR armour
+        return coop::FoldReaction(soFar, pair);
+    }
+
+    int TestReaction(std::initializer_list<uint32_t> npc, uint32_t disguise, bool seenThrough = false)
+    {
+        int reaction = coop::kReactNeutral;
+        for (uint32_t f : npc)
+            reaction = coop::DisguisedPair(reaction, f, coop::kDisguisePlayerFaction, disguise, seenThrough, TestPair);
+        return reaction;
+    }
+}
+
+TEST(disguise_is_what_the_friend_wears)
+{
+    auto script = [](uint32_t item) -> uint32_t { return item == 1 ? 0x0012B03C : item == 2 ? 0x001264EB :
+        item >= 0x00100000 ? 0x00163116 : 0; };
+    using Worn = std::vector<uint32_t>;
+    CHECK(coop::DisguiseOf(Worn{}, script) == 0);
+    CHECK(coop::DisguiseOf(Worn{5, 1}, script) == coop::kDisguiseNcr);
+    CHECK(coop::DisguiseOf(Worn{2}, script) == coop::kDisguiseLegion);
+    CHECK(coop::DisguiseOf(Worn{coop::kWhiteGloveMask}, script) == 0);
+    CHECK(coop::DisguiseOf(Worn{coop::kWhiteGloveFormal}, script) == 0);
+    CHECK(coop::DisguiseOf(Worn{coop::kWhiteGloveFormal, coop::kWhiteGloveMask}, script) == coop::kDisguiseWhiteGlove);
+}
+
+TEST(disguise_covers_only_who_wears_it)
+{
+    constexpr uint32_t kNcr = coop::kDisguiseNcrFaction, kFooled = 0x00134B6C;
+    // at war with the NCR, and our own player is in NCR armour: that mustn't cover a friend without it
+    CHECK(TestReaction({kNcr, kFooled}, 0) == coop::kReactEnemy);
+    CHECK(TestReaction({kFooled, kNcr}, 0) == coop::kReactEnemy);
+    CHECK(TestReaction({kNcr, kFooled}, coop::kDisguiseNcr) == coop::kReactAlly);
+    CHECK(TestReaction({kFooled, kNcr}, coop::kDisguiseNcr) == coop::kReactAlly);
+    // someone of the NCR who isn't fooled by it
+    CHECK(TestReaction({kNcr}, coop::kDisguiseNcr) == coop::kReactEnemy);
+    // Legion armour makes the NCR an enemy; nobody else
+    CHECK(TestReaction({kNcr, kFooled}, coop::kDisguiseLegion) == coop::kReactEnemy);
+    CHECK(TestReaction({0x00001234}, coop::kDisguiseLegion) == coop::kReactNeutral);
+    // the pair the other way round is the same
+    CHECK(coop::DisguisedPair(0, coop::kDisguisePlayerFaction, kFooled, coop::kDisguiseNcr, false, TestPair) ==
+        coop::kReactAlly);
+    CHECK(coop::DisguisedPair(0, coop::kDisguisePlayerFaction, kFooled, 0, false, TestPair) == coop::kReactNeutral);
+    // pairs without the player's faction are the game's
+    CHECK(coop::DisguisedPair(0, kNcr, 0x00134B49, 0, false, TestPair) == coop::kReactEnemy);
+}
+
+TEST(officers_and_dogs_see_through_a_disguise)
+{
+    constexpr uint32_t kNcr = coop::kDisguiseNcrFaction, kFooled = 0x00134B6C, kRangers = 0x0012676F;
+    CHECK(coop::SeesThroughDisguises(kRangers) && coop::SeesThroughDisguises(0x001252C7));
+    CHECK(!coop::SeesThroughDisguises(kNcr) && !coop::SeesThroughDisguises(kFooled) && !coop::SeesThroughDisguises(0));
+    // a ranger, before and after the friend came close
+    CHECK(TestReaction({kNcr, kFooled, kRangers}, coop::kDisguiseNcr) == coop::kReactAlly);
+    CHECK(TestReaction({kNcr, kFooled, kRangers}, coop::kDisguiseNcr, true) == coop::kReactEnemy);
+    // the armour still makes its enemies hate the wearer
+    CHECK(TestReaction({0x0001D3FE}, coop::kDisguiseNcr, true) == coop::kReactEnemy);
+}
+
+TEST(disguise_follows_the_truces)
+{
+    using namespace coop;
+    CHECK(WithTruces(kDisguiseNcr, false, false) == kDisguiseNcr);
+    CHECK(WithTruces(kDisguiseNcr, true, false) == (kDisguiseNcr | kDisguiseBrotherhood));
+    CHECK(WithTruces(kDisguiseNcr, true, true) == (kDisguiseNcr | kDisguiseBrotherhood | kDisguiseKhans));
+    CHECK(WithTruces(kDisguiseKhans, true, true) == (kDisguiseNcr | kDisguiseKhans));
+    CHECK(WithTruces(kDisguiseLegion, true, true) == kDisguiseLegion);
+    CHECK(WithTruces(0, true, true) == 0);
+    // Brotherhood armour with a truce: an NCR soldier the disguise doesn't fool isn't an enemy for it any more
+    CHECK(TestReaction({0x0001D3FE}, kDisguiseNcr) == kReactEnemy);
+    CHECK(TestReaction({0x0001D3FE}, kDisguiseNcr | kDisguiseBrotherhood) == kReactAlly);
+}
+
+TEST(reactions_fold_as_the_games_do)
+{
+    using namespace coop;
+    CHECK(FoldReaction(kReactNeutral, kReactEnemy) == kReactEnemy);
+    CHECK(FoldReaction(kReactEnemy, kReactNeutral) == kReactEnemy);
+    CHECK(FoldReaction(kReactEnemy, kReactFriend) == kReactFriend);
+    CHECK(FoldReaction(kReactFriend, kReactEnemy) == kReactFriend);
+    CHECK(FoldReaction(kReactFriend, kReactAlly) == kReactAlly);
+    CHECK(FoldReaction(kReactAlly, kReactEnemy) == kReactAlly);
+}
+
+namespace
+{
+    using TestFn = int(__cdecl*)(int);
+    TestFn g_testOriginal = nullptr;
+    std::atomic<int> g_testNoOriginal{0};
+
+    int __cdecl TestHook(int x)
+    {
+        TestFn original = g_testOriginal;
+        if (!original)
+            return ++g_testNoOriginal, x;
+        return original(x) + 1000;
+    }
+
+    // Other threads call `code` all the time while `hook` changes it: each call must be the old one or the whole new one
+    int WrongWhileHooked(uint8_t* code, const std::function<bool()>& hook)
+    {
+        g_testOriginal = nullptr;
+        std::atomic<bool> stop{false};
+        std::atomic<int> running{0}, wrong{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 3; ++i)
+            threads.emplace_back([&] {
+                ++running;
+                while (!stop)
+                {
+                    int got = reinterpret_cast<TestFn>(code)(7);
+                    wrong += got != 7 && got != 1007;
+                }
+            });
+        while (running < 3)
+            std::this_thread::yield();
+        wrong += !hook();
+        wrong += reinterpret_cast<TestFn>(code)(7) != 1007;
+        stop = true;
+        for (std::thread& t : threads)
+            t.join();
+        return wrong;
+    }
+}
+
+namespace
+{
+    // nop; again: cmp [ecx], dl; je again; ret. A thread waits between the first instructions until [ecx] changes
+    const uint8_t kWaits[] = {0x90, 0x38, 0x11, 0x74, 0xFC, 0xC3, 0x90, 0x90, 0x90};
+    using WaitsFn = void(__fastcall*)(volatile char* go, int zero);
+    std::atomic<int> g_waitsHooked{0};
+    void __fastcall WaitsHook(volatile char*, int) { ++g_waitsHooked; }
+
+    struct WaitsPage
+    {
+        uint8_t* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        volatile char go = 0;
+        WaitsFn original = nullptr;
+        std::atomic<bool> in{false};
+        std::thread inside;
+
+        WaitsPage()
+        {
+            std::memcpy(code, kWaits, sizeof(kWaits));
+            inside = std::thread([this] {
+                in = true;
+                reinterpret_cast<WaitsFn>(code)(&go, 0);
+            });
+            while (!in)
+                std::this_thread::yield();
+            Sleep(20);
+        }
+        ~WaitsPage()
+        {
+            go = 1;
+            if (inside.joinable())
+                inside.join();
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+        bool Hook()
+        {
+            return game::HookStart(reinterpret_cast<uintptr_t>(code), kWaits, 5,
+                reinterpret_cast<const void*>(&WaitsHook), original);
+        }
+    };
+}
+
+TEST(a_hook_waits_for_a_thread_that_stands_where_its_jump_goes)
+{
+    // The hook gives up after a second, and each of its tries stops this thread too: on a busy PC the 150 ms can last
+    // longer than that, and then this try says nothing.
+    for (int tries = 0; tries < 20; ++tries)
+    {
+        g_waitsHooked = 0;
+        WaitsPage p;
+        std::atomic<int> result{-1};
+        const DWORD began = GetTickCount();
+        std::thread hooking([&] { result = p.Hook(); });
+        Sleep(150);
+        const int then = result;
+        const DWORD took = GetTickCount() - began;
+        if (took > 700)
+        {
+            std::printf("  a try took %lu ms, hook said %d: again\n", took, then);
+            hooking.join();
+            continue;
+        }
+        CHECK(then == -1);
+        CHECK(std::memcmp(p.code, kWaits, sizeof(kWaits)) == 0);   // nothing written under it
+        p.go = 1;
+        hooking.join();
+        p.inside.join();
+        CHECK(result == 1);
+        CHECK(g_waitsHooked == 0);   // it went on in the old code
+        reinterpret_cast<WaitsFn>(p.code)(&p.go, 0);
+        CHECK(g_waitsHooked == 1);
+        p.original(&p.go, 0);
+        CHECK(g_waitsHooked == 1);
+        return;
+    }
+    CHECK(false);   // never quick enough to tell
+}
+
+TEST(a_hook_gives_up_on_a_thread_that_stays_where_its_jump_goes)
+{
+    WaitsPage p;
+    CHECK(!p.Hook());
+    CHECK(std::memcmp(p.code, kWaits, sizeof(kWaits)) == 0);
+}
+
+TEST(a_hook_holds_threads_that_allocate_start_others_and_hook_themselves)
+{
+    static const uint8_t kFunction[] = {0xB8, 0, 0, 0, 0, 0x03, 0x44, 0x24, 0x04, 0xC3};
+    std::atomic<bool> stop{false};
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 3; ++i)
+        threads.emplace_back([&] {
+            while (!stop)
+                delete[] new char[100 + rand() % 5000];
+        });
+    threads.emplace_back([&] {
+        while (!stop)
+            std::thread([] { LoadLibraryA("version.dll"); }).join();
+    });
+    auto hookMany = [&] {
+        for (int i = 0; i < 100; ++i)
+        {
+            auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            std::memcpy(page, kFunction, sizeof(kFunction));
+            TestFn original = nullptr;
+            wrong += !game::HookStart(reinterpret_cast<uintptr_t>(page), kFunction, 5,
+                reinterpret_cast<const void*>(&WaitsHook), original) || !original || original(7) != 7;
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    };
+    std::thread other(hookMany);
+    hookMany();
+    other.join();
+    stop = true;
+    for (std::thread& t : threads)
+        t.join();
+    CHECK(wrong == 0);
+}
+
+TEST(a_hook_has_its_original_before_the_first_call)
+{
+    // mov eax, 0; add eax, [esp+4]; ret
+    static const uint8_t kFunction[] = {0xB8, 0, 0, 0, 0, 0x03, 0x44, 0x24, 0x04, 0xC3};
+    // push [esp+4]; call <the function, 64 bytes back>; add esp, 4; ret
+    static const uint8_t kCaller[] = {0xFF, 0x74, 0x24, 0x04, 0xE8, 0xB7, 0xFF, 0xFF, 0xFF, 0x83, 0xC4, 0x04, 0xC3};
+    g_testNoOriginal = 0;
+    int wrong = 0;
+    for (int i = 0; i < 200; ++i)
+    {
+        auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        std::memcpy(page, kFunction, sizeof(kFunction));
+        std::memcpy(page + 64, kCaller, sizeof(kCaller));
+        const uintptr_t function = reinterpret_cast<uintptr_t>(page), call = function + 64 + 4;
+        const void* hook = reinterpret_cast<const void*>(&TestHook);
+        wrong += WrongWhileHooked(page + 64, [&] { return game::HookCall(call, hook, g_testOriginal) == function; });
+        std::memcpy(page + 64, kCaller, sizeof(kCaller));
+        wrong += WrongWhileHooked(page, [&] { return game::HookStart(function, kFunction, 5, hook, g_testOriginal); });
+        TestFn before = g_testOriginal;
+        wrong += game::HookStart(function, kFunction, 5, hook, g_testOriginal) || g_testOriginal != before;   // not as expected
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+    CHECK(wrong == 0);
+    CHECK(g_testNoOriginal == 0);
 }

@@ -24,6 +24,7 @@
 #include <intrin.h>
 #include "coop/attack_versions.h"
 #include "coop/clock.h"
+#include "coop/far_area.h"
 #include "coop/shot_counter.h"
 #include "game/addresses.h"
 #include "game/mover.h"
@@ -39,51 +40,6 @@
 
 namespace game
 {
-        uint8_t* HookStart(uintptr_t function, const uint8_t* expect, size_t length, const void* to)
-        {
-            auto* at = reinterpret_cast<uint8_t*>(function);
-            if (length < 5 || length > 16 || std::memcmp(at, expect, length) != 0)
-                return nullptr;
-            auto* back = static_cast<uint8_t*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE));
-            if (!back)
-                return nullptr;
-            std::memcpy(back, at, length);
-            back[length] = 0xE9;
-            int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(at + length) -
-                reinterpret_cast<uintptr_t>(back + length + 5));
-            std::memcpy(back + length + 1, &rel, 4);
-            DWORD old;
-            if (!VirtualProtect(at, length, PAGE_EXECUTE_READWRITE, &old))
-                return nullptr;
-            at[0] = 0xE9;
-            rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(to) - reinterpret_cast<uintptr_t>(at + 5));
-            std::memcpy(at + 1, &rel, 4);
-            for (size_t k = 5; k < length; ++k)
-                at[k] = 0x90;
-            VirtualProtect(at, length, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), at, length);
-            return back;
-        }
-
-        uintptr_t HookCall(uintptr_t site, const void* to)
-        {
-            auto* at = reinterpret_cast<uint8_t*>(site);
-            if (at[0] != 0xE8)
-                return 0;
-            int32_t rel;
-            std::memcpy(&rel, at + 1, 4);
-            uintptr_t was = site + 5 + rel;
-            DWORD old;
-            if (!VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old))
-                return 0;
-            rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(to) - (site + 5));
-            std::memcpy(at + 1, &rel, 4);
-            VirtualProtect(at, 5, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), at, 5);
-            return was;
-        }
-
     namespace
     {
         void __fastcall SkipTimeChange(void*, void*, float, bool) {}
@@ -113,8 +69,8 @@ namespace game
         if (!g_setSpeed)
         {
             static const uint8_t kStart[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
-            g_setSpeed = HookStart(addr::kSetTimeMultiplier, kStart, sizeof(kStart),
-                reinterpret_cast<const void*>(&WatchedSpeedChange));
+            HookStart(addr::kSetTimeMultiplier, kStart, sizeof(kStart),
+                reinterpret_cast<const void*>(&WatchedSpeedChange), g_setSpeed);
         }
         return g_setSpeed != nullptr;
     }
@@ -123,6 +79,11 @@ namespace game
     {
         using Fn = void(__thiscall*)(void*, float, bool);
         reinterpret_cast<Fn>(addr::kSetTimeMultiplier)(reinterpret_cast<void*>(addr::kTimeGlobal), speed, true);
+        // The frame's physics time was set at the old speed. A script that has the player sleep (the boat to the Fort)
+        // steps the physics again before it is set anew: hundreds of thousands of tiny steps, and the game hung.
+        auto* marker = reinterpret_cast<float*>(layout::kPhysicsMarker);
+        if (*marker > 0 && !coop::PhysicsStepFits(*marker, *reinterpret_cast<const float*>(layout::kPhysicsStep), speed))
+            *marker = *reinterpret_cast<float*>(layout::kPhysicsDelta) = 0;
     }
 
     int KeepVatsAtFullSpeed()
@@ -195,7 +156,7 @@ namespace game
         static int s_done = -1;
         if (s_done >= 0)
             return s_done != 0;
-        g_shotStage = HookCall(addr::kVatsMeleeShotStageCall, reinterpret_cast<const void*>(&MeleeShotStage));
+        HookCall(addr::kVatsMeleeShotStageCall, reinterpret_cast<const void*>(&MeleeShotStage), g_shotStage);
         if (!g_shotStage)
         {
             LOG_ERROR("VATS: the melee check's call isn't there (%08X); the game's playback camera stays",
@@ -206,9 +167,9 @@ namespace game
         if (g_shotStage != addr::kVatsShotStage)
             LOG_INFO("VATS: another plugin is at %08X too (%08X); co-op calls it when there's a shot",
                 static_cast<unsigned>(addr::kVatsMeleeShotStageCall), static_cast<unsigned>(g_shotStage));
-        uintptr_t was = HookCall(addr::kVatsPickCameraPathCall, reinterpret_cast<const void*>(&NoVatsCameraPath));
+        uintptr_t was = HookCall(addr::kVatsPickCameraPathCall, reinterpret_cast<const void*>(&NoVatsCameraPath),
+            g_pickCameraPath);
         s_done = was != 0;
-        g_pickCameraPath = was;
         if (was && was != addr::kVatsPickCameraPath)
             LOG_INFO("VATS: another plugin picks the playback camera at %08X too (%08X); co-op skips it",
                 static_cast<unsigned>(addr::kVatsPickCameraPathCall), static_cast<unsigned>(was));
@@ -246,8 +207,7 @@ namespace game
         static int s_done = -1;
         if (s_done >= 0)
             return s_done != 0;
-        g_deathPlayback =
-            HookCall(addr::kPlayerUpdateDeathPlaybackCall, reinterpret_cast<const void*>(&DeathPlaybackUnlessDowned));
+        HookCall(addr::kPlayerUpdateDeathPlaybackCall, reinterpret_cast<const void*>(&DeathPlaybackUnlessDowned), g_deathPlayback);
         s_done = g_deathPlayback != 0;
         if (g_deathPlayback && g_deathPlayback != addr::kVatsPlayerDeathPlayback)
             LOG_INFO("Downed: another plugin starts the player's death playback at %08X too (%08X); co-op passes on "

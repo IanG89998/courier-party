@@ -64,6 +64,7 @@
 #include <utility>
 #include <vector>
 #include "plugin.h"
+#include "mark_key.h"
 
     coop::ChatHistory g_chatHistory;
     coop::EventFeed g_eventFeed;
@@ -135,10 +136,26 @@ namespace
         if (!on && game::ChatTyping())
             game::CancelChat();
         bool key = on && !game::ChatTyping() && game::IsKeyPressed(g_config.chatKey);
+        static bool s_note = false;   // the open chat line is a note for a mark
         if (s_keyWas && !key && on && !game::ChatTyping())
-            game::OpenChat();
+        {
+            uint16_t mark = MarkToNote();
+            s_note = mark && game::OpenChat("Note for mark " + std::to_string(mark) + ": ");
+            if (!mark)
+                game::OpenChat();
+        }
+        bool noteOver = s_note && !game::ChatTyping();
         s_keyWas = key;
         std::vector<std::string> typed = game::UpdateChat();
+        if (noteOver)
+        {
+            for (const std::string& text : typed)
+                NoteMark(text);
+            if (typed.empty())   // Esc: the next line is chat again
+                SkipMarkNote();
+            typed.clear();
+            s_note = false;
+        }
         for (std::string& t : g_labChat)
             typed.push_back(std::move(t));
         g_labChat.clear();
@@ -194,11 +211,12 @@ namespace
             else if (dragged)
                 s_downedSince[id] += step;
             TESObjectREFR* who = g_standIns.Character(id);
-            if (!who || g_cutscene || (!g_config.friendMarkers && !remote.Downed()))
+            if (!who || g_cutscene || (!g_config.friendMarkers && !g_config.friendHealth && !remote.Downed()))
                 continue;
             if (!remote.Downed())
             {
-                friends.push_back({who, g_coop.NameOf(id), false});
+                friends.push_back({who, g_config.friendMarkers ? g_coop.NameOf(id) : std::string(), false,
+                    g_config.friendHealth ? coop::HealthBarFor(remote.health, remote.maxHealth) : coop::HealthBar()});
                 continue;
             }
             uint32_t gone = now - s_downedSince[id];

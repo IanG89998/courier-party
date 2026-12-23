@@ -4,12 +4,15 @@
 
 #include "coop/coop.h"
 #include "coop/greetings.h"
+#include "coop/line_answers.h"
 #include "coop/talk_log.h"
 #include "game/game.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 class TESObjectREFR;
 
@@ -17,12 +20,14 @@ namespace game
 {
     class Npcs;
     class Progress;
+    class Quests;
     class StandIns;
 
     class Dialogue
     {
     public:
-        void Install(coop::Coop& coop, const Npcs& npcs, Progress& progress, const StandIns& standIns);
+        void Install(coop::Coop& coop, const Npcs& npcs, Progress& progress, const StandIns& standIns,
+            Quests& quests);
         void Update(uint32_t now);
         uint32_t TakeCompanionAsk() { uint32_t r = m_companionAsk; m_companionAsk = 0; return r; }
         void AllowTalk(uint32_t hostRef, uint32_t until) { m_talkAllowed = hostRef; m_talkAllowedUntil = until; }
@@ -49,6 +54,8 @@ namespace game
         // the lab: our player says the line <info> to <speaker>, as if picked in the conversation screen
         static bool LabOwnLine(uint32_t info, bool onEnd, TESObjectREFR* speaker);
         void Line(void* info, uint32_t onEnd, TESObjectREFR* speaker);
+        // the conversation screen's own turn comes now: whether it keeps its next options back for the host's answer
+        bool HoldOptions(const void* menu);
 
     private:
         void RunForFriend(uint8_t player, const net::DialogueLine& line);
@@ -65,13 +72,25 @@ namespace game
         uint8_t m_greetTo = 0;
         bool m_handingOff = false;
         uint32_t m_hostGreet = 0, m_hostGreetUntil = 0;
-        uint32_t m_ownTalk = 0;
+        uint32_t m_ownTalk = 0, m_ownTalkTopic = 0;
         uint32_t m_ownTalkUntil = 0;
-        uint32_t m_pendingGreet = 0, m_pendingGreetUntil = 0;
+        uint32_t m_pendingGreet = 0, m_pendingGreetTopic = 0, m_pendingGreetUntil = 0;
+        // a guard who greeted us before the host's game ran them
+        uint32_t m_heldGreet = 0, m_heldGreetTopic = 0, m_heldGreetUntil = 0;
         coop::Coop* m_coop = nullptr;
         const Npcs* m_npcs = nullptr;
         Progress* m_progress = nullptr;
         const StandIns* m_standIns = nullptr;
+        Quests* m_quests = nullptr;
+        void RunAndShare(void* info, bool onEnd, TESObjectREFR* speaker, const std::function<void()>& run);
+        void RunHostsOwn(void* info, uint32_t onEnd, TESObjectREFR* speaker);
+        void TakeFromParty();
+        void ShareSaid(void* info);
+        coop::LineTakings m_takings;
+        std::vector<std::pair<uint8_t, uint16_t>> m_answers;   // the host: friends' lines run, not answered yet
+        coop::LineAnswers m_wait;   // a friend: for the host's answer
+        const void* m_lineStarted = nullptr;   // this conversation's latest line
+        const void* m_endedEarly = nullptr;   // a line whose end was sent before the screen got to it
         std::map<uint8_t, std::pair<uint64_t, uint32_t>> m_friendLinesRun;
         uint32_t m_thread = 0;
         bool m_replaying = false;
@@ -88,6 +107,8 @@ namespace game
         bool m_reportedTalking = false;
         uint32_t m_reportedNpc = 0;
         uintptr_t m_lastSpoken = 0;
+        uint32_t m_lastSpokenInfo = 0;
+        int m_lastSpokenResponse = 0;
         uint32_t m_replyInfo = 0;
         int m_replyResponse = 0;
         coop::TalkLog m_talkLog;

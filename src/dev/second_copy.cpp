@@ -246,7 +246,7 @@ namespace
         return 0;
     }
 
-    void* PatchImport(const char* dll, const char* function, void* replacement)
+    void* PatchImport(const char* dll, const char* function, void* replacement, void** original = nullptr)
     {
         auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleA(nullptr));
         auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -266,6 +266,8 @@ namespace
                     continue;
                 DWORD old;
                 VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+                if (original)
+                    *original = target;   // first: another thread can call the replacement at once
                 thunk->u1.Function = reinterpret_cast<uintptr_t>(replacement);
                 VirtualProtect(&thunk->u1.Function, sizeof(void*), old, &old);
                 return target;
@@ -293,13 +295,20 @@ void AllowSecondCopy(bool waitForDebugger)
     if (HANDLE t = CreateThread(nullptr, 0, Heartbeat, nullptr, 0, nullptr))
         CloseHandle(t);
 
-    g_createMutex = static_cast<CreateMutexA_t>(PatchImport("kernel32.dll", "CreateMutexA", reinterpret_cast<void*>(&CreateMutexHook)));
-    g_openMutex = static_cast<OpenMutexA_t>(PatchImport("kernel32.dll", "OpenMutexA", reinterpret_cast<void*>(&OpenMutexHook)));
-    g_findWindow = static_cast<FindWindowA_t>(PatchImport("user32.dll", "FindWindowA", reinterpret_cast<void*>(&FindWindowHook)));
-    g_exitProcess = static_cast<ExitProcess_t>(PatchImport("kernel32.dll", "ExitProcess", reinterpret_cast<void*>(&ExitProcessHook)));
-    g_postQuit = static_cast<PostQuitMessage_t>(PatchImport("user32.dll", "PostQuitMessage", reinterpret_cast<void*>(&PostQuitMessageHook)));
-    g_terminate = static_cast<TerminateProcess_t>(PatchImport("kernel32.dll", "TerminateProcess", reinterpret_cast<void*>(&TerminateProcessHook)));
-    g_steamInit = static_cast<SteamAPI_Init_t>(PatchImport("steam_api.dll", "SteamAPI_Init", reinterpret_cast<void*>(&SteamInitHook)));
+    PatchImport("kernel32.dll", "CreateMutexA", reinterpret_cast<void*>(&CreateMutexHook),
+        reinterpret_cast<void**>(&g_createMutex));
+    PatchImport("kernel32.dll", "OpenMutexA", reinterpret_cast<void*>(&OpenMutexHook),
+        reinterpret_cast<void**>(&g_openMutex));
+    PatchImport("user32.dll", "FindWindowA", reinterpret_cast<void*>(&FindWindowHook),
+        reinterpret_cast<void**>(&g_findWindow));
+    PatchImport("kernel32.dll", "ExitProcess", reinterpret_cast<void*>(&ExitProcessHook),
+        reinterpret_cast<void**>(&g_exitProcess));
+    PatchImport("user32.dll", "PostQuitMessage", reinterpret_cast<void*>(&PostQuitMessageHook),
+        reinterpret_cast<void**>(&g_postQuit));
+    PatchImport("kernel32.dll", "TerminateProcess", reinterpret_cast<void*>(&TerminateProcessHook),
+        reinterpret_cast<void**>(&g_terminate));
+    PatchImport("steam_api.dll", "SteamAPI_Init", reinterpret_cast<void*>(&SteamInitHook),
+        reinterpret_cast<void**>(&g_steamInit));
     LOG_DEBUG("Exit tracing: TerminateProcess %s, SteamAPI_Init %s", g_terminate ? "on" : "not found", g_steamInit ? "on" : "not found");
     LOG_DEBUG("Exit tracing: ExitProcess %s, PostQuitMessage %s", g_exitProcess ? "on" : "not found", g_postQuit ? "on" : "not found");
     if ((g_createMutex || g_openMutex) && g_findWindow)

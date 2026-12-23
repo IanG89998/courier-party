@@ -1,13 +1,23 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/game.h"
+#include "game/far_cells.h"
+#include "game/gates.h"
 #include "game/level_up.h"
 #include "game/locks.h"
 #include "game/perk_menu.h"
 #include "coop/gear_lockers.h"
+#include "coop/searches.h"
+#include "game/script_vars.h"
 #include "coop/activator_uses.h"
+#include "coop/host_npcs.h"
+#include "coop/trigger_quests.h"
 #include "coop/chat.h"
+#include "coop/fort_boat.h"
+#include "coop/surgery.h"
 #include "coop/quests.h"
+#include "coop/doctors.h"
+#include "coop/player_scenes.h"
 #include "coop/talk_log.h"
 #include "coop/vats_feel.h"
 #include "coop/balance.h"
@@ -37,6 +47,8 @@
 #include <set>
 #include <string>
 #include "game/internal.h"
+#include "game/party_items.h"
+#include "game/script_vars.h"
 
 namespace game
 {
@@ -75,6 +87,7 @@ namespace game
             Cmd_Execute original = nullptr;
             bool kill = false;
             bool popup = false;
+            bool weather = false;
             uint32_t params = 0;
         };
         bool g_skipPopups = false;
@@ -93,7 +106,10 @@ namespace game
             {"DisablePlayerControls", Kind::DisableControls}, {"EnablePlayerControls", Kind::EnableControls},
             {"CastImmediateOnSelf", Kind::CastOnSelf}, {"AddScriptPackage", Kind::AddPlayerPackage},
             {"RemoveScriptPackage", Kind::RemovePlayerPackage}, {"Kill", Kind::AddItem, nullptr, true},
-            {"KillActor", Kind::AddItem, nullptr, true}, {"ShowMessage", Kind::AddItem, nullptr, false, true}};
+            {"KillActor", Kind::AddItem, nullptr, true}, {"ShowMessage", Kind::AddItem, nullptr, false, true},
+            {"SetWeather", Kind::AddItem, nullptr, false, false, true},
+            {"ForceWeather", Kind::AddItem, nullptr, false, false, true},
+            {"ReleaseWeatherOverride", Kind::AddItem, nullptr, false, false, true}};
 
         uint32_t FormIdOf(const TESForm* f) { return f ? f->refID : 0; }
 
@@ -102,6 +118,16 @@ namespace game
             return k == Kind::AddImageSpaceModifier || k == Kind::RemoveImageSpaceModifier || k == Kind::DisableControls ||
                 k == Kind::EnableControls ||
                 ((k == Kind::AddPlayerPackage || k == Kind::RemovePlayerPackage) && on && on == Player());
+        }
+        // A screen effect that belongs to one player, in every game: a magic effect on them (Cateye, venom), a quest
+        // that runs for each player, an area that starts and ends it as they step in and out
+        bool IsOwnScreenEffect(Kind k, const Script* script)
+        {
+            if ((k != Kind::AddImageSpaceModifier && k != Kind::RemoveImageSpaceModifier) || !script)
+                return false;
+            return script->info.type == Script::eType_Magic || g_ownQuestScripts.count(script) ||
+                (script->info.type == Script::eType_Object && script->data &&
+                    coop::IsAreaScript(static_cast<const uint8_t*>(script->data), script->info.dataLength));
         }
         bool TakesAway(Kind k)
         {
@@ -114,6 +140,11 @@ namespace game
         }
 
         bool g_replayingLine = false;
+        TESObjectREFR* g_lineStandIn = nullptr;
+        bool IsLineSpeaker(const TESObjectREFR* ref)
+        {
+            return ref && (ref == Player() || (g_lineStandIn && ref == g_lineStandIn));
+        }
         std::vector<net::PlayerCommand> g_replayGiveBacks;
         constexpr size_t kMaxReplayGiveBacks = 8;
 
@@ -134,12 +165,13 @@ namespace game
             TESObjectREFR* player = Player();
             auto* target = reinterpret_cast<TESObjectREFR*>(v[0]);
             c = net::PlayerCommand{};
-            if (thisObj && thisObj == player && IsContainerRef(target))
+            if (thisObj && (thisObj == player || (g_replayingLine && IsLineSpeaker(thisObj))) && IsContainerRef(target))
             {
                 c.kind = w.kind;
                 c.ref = RefId(target);
             }
-            else if (target && target == player && IsContainerRef(thisObj))
+            else if (target && (target == player || (g_replayingLine && IsLineSpeaker(target))) &&
+                IsContainerRef(thisObj))
             {
                 c.kind = typed ? Kind::GiveAllTypedItems : Kind::GiveAllItems;
                 c.ref = RefId(thisObj);
@@ -290,17 +322,136 @@ namespace game
         }
 
         int g_holdPlayerEffects = 0;
+        bool g_friendsPlace = false;
+        // once per script and command: a script can ask every frame
+        void SayTheirs(const char* command, const Script* script, const char* what)
+        {
+            static std::set<std::pair<uint32_t, std::string>> s_said;
+            uint32_t id = script ? script->refID : 0;
+            if (s_said.size() < 256 && s_said.insert({id, command}).second)
+                LOG_INFO("Friend's place: %s from script %08X not done to us (only a friend is there)%s", command, id, what);
+        }
         const TESObjectREFR* g_ownUseRef = nullptr;
+        const ScriptEventList* g_ownAnswerOf = nullptr;   // a friend's: the script that read our answer to a box this frame
+        coop::Searches g_searches;   // the host's game
+        coop::OwnSearch g_ownSearch;   // a friend's
+        uint8_t g_replayPlayer = 0;   // whose use or line runs here now
+        std::vector<PlayerCommandFor> g_searchCommands;
+        uint8_t g_timedDoorUser = coop::kSearchHost;   // whom the timer lets through
+        uint32_t DoorOrBoxScript(const TESObjectREFR* used)   // of its base: a door or an activator, else 0
+        {
+            const TESForm* base = used ? used->baseForm : nullptr;
+            const Script* script = nullptr;
+            if (base && base->typeID == kFormType_TESObjectDOOR)
+                script = static_cast<const TESObjectDOOR*>(base)->scriptForm.script;
+            else if (base && base->typeID == kFormType_TESObjectACTI)
+                script = static_cast<const TESObjectACTI*>(base)->scriptable.script;
+            return script ? script->refID : 0;
+        }
+        uint64_t ReadSearchVar(const coop::SearchVar& v)
+        {
+            std::vector<net::ScriptVar> vars;
+            ReadScriptVars(LookupForm(v.form), vars);
+            for (const net::ScriptVar& s : vars)
+                if (s.var == v.var)
+                    return s.bits;
+            return 0;
+        }
+        void WriteSearchVar(const coop::SearchVar& v, uint64_t bits)
+        {
+            if (!WriteScriptVar(LookupForm(v.form), v.var, bits) && bits)
+                LOG_WARN("Gear: no variable %u of %08X here to set", v.var, v.form);
+        }
         coop::OwnUseLock g_ownUseLock;
         std::map<const TESObjectREFR*, uint32_t> g_sentByReplay;
         constexpr uint32_t kSentByReplayMs = 60000;
         std::map<const TESObjectREFR*, uint32_t> g_ownUseTalkers;
         constexpr uint32_t kOwnUseTalkerMs = 15000;
         TESObjectREFR* g_ownUseTalkNow = nullptr;
+        std::vector<FriendsTalk> g_friendsTalks;
+        uint32_t g_ownUseTalkTopic = 0;
+        uint32_t g_sceneTalkAt = 0;   // when a scene that holds our player had someone talk to them; 0: none
 
-        TESObjectREFR* g_lineStandIn = nullptr;
+        uint8_t g_linePlayer = coop::DoctorPatients::kHost;   // whose line is run here
+        coop::DoctorPatients g_patients;
+        std::vector<PatientCommand> g_patientCommands;
+        constexpr size_t kMaxPatientCommands = 32;
+
+        // a script that treats a player: a doctor's, the clinic's timer, or the line that starts one
+        bool TreatsPlayers(const Script* script)
+        {
+            if (!g_mirroring || !script || g_ourScripts.count(script))
+                return false;
+            for (auto* node = script->refList.Head(); node; node = node->next)
+                if (node->data && node->data->form && coop::IsTreatmentQuest(node->data->form->refID))
+                    return true;
+            return false;
+        }
+
+        uint8_t PatientHere(const Script* script, const TESObjectREFR* on)
+        {
+            if (g_replayingLine)
+                return g_linePlayer;
+            if (g_inLine)
+                return coop::DoctorPatients::kHost;
+            return g_patients.PatientOf(on && on != Player() && on != g_lineStandIn ? on->refID : script->refID);
+        }
+
+        void ForPatient(uint8_t player, const net::PlayerCommand& c)
+        {
+            if (g_patientCommands.size() < kMaxPatientCommands)
+                g_patientCommands.push_back({player, c});
+        }
+
+        // the line running here starts one of the scenes that are its speaker's
+        void SceneStarts(const Script* line)
+        {
+            for (auto* node = line->refList.Head(); node; node = node->next)
+                if (uint32_t scene = node->data && node->data->form ? coop::SceneStartedBy(node->data->form->refID) : 0)
+                {
+                    uint8_t player = g_replayingLine ? g_linePlayer : coop::DoctorPatients::kHost;
+                    if (g_patients.PatientOf(scene) != player)
+                        LOG_INFO("Scenes: script %08X is %s's now", scene,
+                            player == coop::DoctorPatients::kHost ? "our player" : "a friend");
+                    g_patients.Said(0, scene, player);
+                }
+        }
+
+        enum class SceneDo { AsUsual, HereOnly, Theirs, Nothing };
+        // What a script does to our player's gear and place, when it's one player's scene. player: whose, for Theirs.
+        SceneDo ForScene(const Script* script, const TESObjectREFR* on, bool gear, uint8_t& player)
+        {
+            if (!script || g_inLine || g_ourScripts.count(script) || !(g_mirroring || g_screenFromHost))
+                return SceneDo::AsUsual;
+            coop::SceneOf of = coop::SceneOfScript(script->refID);
+            if (of == coop::SceneOf::OwnGame)
+                return gear ? SceneDo::HereOnly : SceneDo::AsUsual;
+            if (of == coop::SceneOf::Everyone || !g_mirroring || !on || on != Player())
+                return SceneDo::AsUsual;
+            player = g_patients.PatientOf(script->refID);
+            if (of == coop::SceneOf::SpeakerHere)
+                return !gear ? SceneDo::AsUsual :
+                    player == coop::DoctorPatients::kHost ? SceneDo::HereOnly : SceneDo::Nothing;
+            return player == coop::DoctorPatients::kHost ? SceneDo::HereOnly : SceneDo::Theirs;
+        }
+
         std::vector<net::PlayerCommand> g_lineCommands;
         constexpr size_t kMaxLineCommands = 32;
+        void ToTheirGame(const net::PlayerCommand& c)
+        {
+            if (g_lineCommands.size() < kMaxLineCommands)
+                g_lineCommands.push_back(c);
+        }
+        // what another player's line has activated, innermost last, and whether it was that player who did
+        std::vector<std::pair<const TESObjectREFR*, bool>> g_lineActivated;
+        struct LineUse
+        {
+            net::PlayerCommand command;
+            uint32_t until = 0;
+        };
+        std::vector<LineUse> g_lineUses;
+        constexpr size_t kMaxLineUses = 8;
+        constexpr uint32_t kLineUseMs = 60000;
 
         // In a friend's line the host's game runs, "player" is the friend's stand-in (or still our player, in a
         // quest stage's script the line sets): what it does to that player is done in the friend's game instead.
@@ -308,6 +459,7 @@ namespace game
             Script* scriptObj, ScriptEventList* eventList, UInt32* opcodeOffsetPtr)
         {
             if (!g_replayingLine || !thisObj || !scriptObj || g_ourScripts.count(scriptObj) || w.kill || w.popup ||
+                w.weather ||
                 !(thisObj == Player() || (g_lineStandIn && thisObj == g_lineStandIn)))
                 return false;
             net::PlayerCommand c;
@@ -348,6 +500,14 @@ namespace game
             c.form = FormIdOf(form);
             if (!c.form || net::IsMadeWhilePlaying(c.form) || c.n[0] < 0 || c.n[0] > net::kMaxPlayerCommandNumber)
                 return false;
+            if (w.kind == Kind::RemoveItem && c.n[0] > 0)
+            {
+                c.n[0] = SpeakersShare(form, c.n[0]);
+                if (c.n[0] < 1)
+                    return true;   // another player has it and gives it
+            }
+            else if (w.kind == Kind::RemoveNote)
+                SpeakersShare(form, 1);
             if (g_lineCommands.size() < kMaxLineCommands)
                 g_lineCommands.push_back(c);
             LOG_INFO("Dialogue: %s %08X x%d on %s in another player's line: done in their game, not here", w.name,
@@ -364,16 +524,110 @@ namespace game
                 *result = 0;
                 return true;
             }
+            if ((w.kind == Kind::RemoveItem || w.kind == Kind::RemoveNote) && g_mirroring && g_inLine &&
+                !g_replayingLine && thisObj && thisObj == Player() && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                // our own line takes it: what we don't have comes from a player who does
+                UInt32 offset = *opcodeOffsetPtr, count = 1, silent = 0;
+                TESForm* form = nullptr;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &form, &count,
+                    &silent) && form)
+                    SpeakersShare(form, w.kind == Kind::RemoveNote ? 1 : static_cast<int32_t>(count));
+            }
+            if (IsScreenOrControls(w.kind, thisObj) && w.kind != Kind::AddPlayerPackage &&
+                w.kind != Kind::RemovePlayerPackage && TreatsPlayers(scriptObj) &&
+                !(g_friendsPlace && PatientHere(scriptObj, thisObj) == coop::DoctorPatients::kHost))   // we aren't there
+            {
+                // the fade and the held controls of a treatment: for the one treated, not for everybody
+                uint8_t patient = PatientHere(scriptObj, thisObj);
+                if (g_inLine)
+                    g_patients.Said(0, coop::kClinicTimerScript, patient);   // the line starts the clinic's timer
+                net::PlayerCommand c;
+                if (patient == coop::DoctorPatients::kHost || !Note(w, paramInfo, scriptData, thisObj, scriptObj,
+                    eventList, opcodeOffsetPtr, c))
+                    return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                        opcodeOffsetPtr);
+                ForPatient(patient, c);
+                *result = 0;
+                return true;
+            }
+            if (g_mirroring && g_inLine && scriptObj && !g_ourScripts.count(scriptObj))
+                SceneStarts(scriptObj);
+            bool gear = w.kind == Kind::RemoveAllItems || w.kind == Kind::RemoveAllTypedItems;
+            if (gear || w.kind == Kind::AddItem || w.kind == Kind::EquipItem)
+            {
+                uint8_t whose = coop::DoctorPatients::kHost;
+                net::PlayerCommand c;
+                switch (ForScene(scriptObj, thisObj, gear, whose))
+                {
+                case SceneDo::AsUsual:
+                    break;
+                case SceneDo::HereOnly:
+                    LOG_INFO("Scenes: %s from script %08X is our player's alone", w.name, scriptObj->refID);
+                    return w.original(PASS_COMMAND_ARGS);
+                case SceneDo::Theirs:
+                    if (!Note(w, paramInfo, scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr, c))
+                        LOG_WARN("Scenes: %s from script %08X couldn't be sent to a friend", w.name, scriptObj->refID);
+                    else
+                        ForPatient(whose, c);
+                    [[fallthrough]];
+                case SceneDo::Nothing:
+                    LOG_INFO("Scenes: %s from script %08X is a friend's, not our player's", w.name, scriptObj->refID);
+                    *result = 0;
+                    return true;
+                }
+            }
+            if (g_replayingLine && w.kind == Kind::DisableControls && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                // whoever talks is held, not everybody: the script that lets go may run in their game alone
+                net::PlayerCommand c;
+                if (Note(w, paramInfo, scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr, c))
+                    ToTheirGame(c);
+                LOG_INFO("Dialogue: another player's line holds their controls: in their game, not here");
+                *result = 0;
+                return true;
+            }
             coop::UseCommandFacts facts;
             facts.replaying = g_holdPlayerEffects != 0;
-            facts.onOurPlayer = !w.popup && thisObj && thisObj == Player();
-            facts.screenOrControls = !w.kill && !w.popup && IsScreenOrControls(w.kind, thisObj);
+            facts.onOurPlayer = !w.popup && !w.weather && thisObj && thisObj == Player();
+            facts.screenOrControls = w.weather || (!w.kill && !w.popup && IsScreenOrControls(w.kind, thisObj));
             facts.controls = facts.screenOrControls && (w.kind == Kind::DisableControls || w.kind == Kind::EnableControls);
             facts.opensScreen = w.popup;
             facts.ownUse = g_ownUseRef && thisObj == g_ownUseRef && scriptObj && !g_ourScripts.count(scriptObj) &&
                 !g_inLine;
             facts.friendGame = g_screenFromHost;
+            facts.kills = w.kill;
+            facts.friendsPlace = g_friendsPlace && !w.weather && scriptObj && !g_ourScripts.count(scriptObj) &&
+                !IsOwnScreenEffect(w.kind, scriptObj);
             coop::UseCommand use = coop::ForUse(facts);
+            if (facts.friendsPlace && !facts.replaying && use != coop::UseCommand::AsUsual)
+            {
+                net::PlayerCommand c;
+                bool send = use == coop::UseCommand::TheirsAlone &&
+                    Note(w, paramInfo, scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr, c);
+                if (send)
+                    Relay(w, c);
+                SayTheirs(w.name, scriptObj, send ? ": sent to them" : "");
+                *result = 0;
+                return true;
+            }
+            if (w.popup && g_screenFromHost && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                // yes starts the final battle: the host's to answer
+                UInt32 offset = *opcodeOffsetPtr;
+                TESForm* message = nullptr;
+                float v[9] = {};
+                if (w.params <= 10 && g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList,
+                        &message, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) && message &&
+                    std::find(std::begin(ids::kFinalBattleMessages), std::end(ids::kFinalBattleMessages),
+                        message->refID) != std::end(ids::kFinalBattleMessages))
+                {
+                    LOG_INFO("Scripted: the final battle's question %08X not asked here (the host starts it)",
+                        message->refID);
+                    *result = 0;
+                    return true;
+                }
+            }
             if (use == coop::UseCommand::NotHere)
             {
                 LOG_INFO("Activations: %s%s not done (another player's use, replayed here)", w.name,
@@ -381,6 +635,9 @@ namespace game
                 *result = 0;
                 return true;
             }
+            if (w.weather || IsOwnScreenEffect(w.kind, scriptObj))
+                return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                    opcodeOffsetPtr);
             if (g_holdPlayerEffects && w.kind == Kind::AddPlayerPackage && thisObj && thisObj != Player() &&
                 IsActor(thisObj) && g_sentByReplay.size() < 64)
                 g_sentByReplay[thisObj] = GetTickCount() + kSentByReplayMs;
@@ -473,10 +730,29 @@ namespace game
                 return true;
             }
             net::PlayerCommand c;
+            if (g_mirroring && WholeInventoryCommand(g_watched[I], paramInfo, scriptData, thisObj, scriptObj,
+                    eventList, opcodeOffsetPtr, c) && coop::SearchPlaceOfLocker(c.ref) >= 0)
+            {
+                // a search, or its end: the one searched, not every player
+                int place = coop::SearchPlaceOfLocker(c.ref);
+                bool take = net::IsTakeKind(c.kind);
+                uint8_t whose = g_holdPlayerEffects || g_replayingLine ? g_replayPlayer : g_searches.Whose(place);
+                LOG_INFO("Gear: %s %s %s's weapons (locker %08X, player %u)", coop::kSearchPlaces[place].where,
+                    take ? "takes" : "gives back", whose ? "a friend" : "our player", c.ref, whose);
+                g_searches.GearMoved(place, take, GetTickCount(), ReadSearchVar);
+                if (whose == coop::kSearchHost)
+                    return g_watched[I].original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
+                        result, opcodeOffsetPtr);
+                if (!net::IsMadeWhilePlaying(c.form))
+                    g_searchCommands.push_back({whose, c});
+                *result = 0;
+                return true;
+            }
             if (g_holdPlayerEffects && WholeInventoryCommand(g_watched[I], paramInfo, scriptData, thisObj, scriptObj,
                     eventList, opcodeOffsetPtr, c))
             {
-                if (g_gearLockers.ForReplayedUse(c) == coop::GearLockers::InReplay::OursAfter &&
+                if (coop::SearchPlaceOfLocker(c.ref) < 0 &&   // our own search is only over when we leave
+                    g_gearLockers.ForReplayedUse(c) == coop::GearLockers::InReplay::OursAfter &&
                     g_replayGiveBacks.size() < kMaxReplayGiveBacks)
                 {
                     g_replayGiveBacks.push_back(c);
@@ -492,8 +768,16 @@ namespace game
             if (g_replayingLine && WholeInventoryCommand(g_watched[I], paramInfo, scriptData, thisObj, scriptObj,
                     eventList, opcodeOffsetPtr, c))
             {
-                LOG_INFO("Gear: %s (locker %08X) in another player's line not done to our player", g_watched[I].name,
-                    c.ref);
+                // they hand in, or get back, their own gear: in their game, whose copy of the locker holds only theirs
+                bool take = net::IsTakeKind(c.kind);
+                if (take)
+                    g_gearLockers.Add(c.ref, false);
+                bool theirs = g_gearLockers.Is(c.ref) && !net::IsMadeWhilePlaying(c.form) &&
+                    !net::IsMadeWhilePlaying(c.ref);
+                if (theirs)
+                    ToTheirGame(c);
+                LOG_INFO("Gear: %s (locker %08X) in another player's line: not done to our player, %s",
+                    g_watched[I].name, c.ref, theirs ? "done to them in their game" : "nor to them (no gear locker)");
                 *result = 0;
                 return true;
             }
@@ -777,7 +1061,7 @@ namespace game
             return At<uint32_t>(process, process::kFadeState) == process::kFadeTeleportOut;
         }
 
-        uint32_t g_doorTripTo = 0;
+        net::HeadingTo g_doorTripTo;
         void NoteDoorUse(TESObjectREFR* ref, TESObjectREFR* who)
         {
             if (!ref || who != Player() || !ref->baseForm || ref->baseForm->typeID != kFormType_TESObjectDOOR ||
@@ -785,11 +1069,20 @@ namespace game
                 return;
             const auto* teleport = static_cast<const ExtraTeleport*>(ExtraOf(ref, kExtraData_Teleport));
             const TESObjectREFR* linked = teleport && teleport->data ? teleport->data->linkedDoor : nullptr;
-            const TESObjectCELL* cell = linked ? linked->parentCell : nullptr;
-            if (!cell)
+            if (!linked)
                 return;
-            g_doorTripTo = cell->worldSpace ? cell->worldSpace->refID : cell->refID;
-            LOG_DEBUG("Split zones: our player used door %08X, to place %08X", ref->refID, g_doorTripTo);
+            const TESObjectCELL* cell = linked->parentCell;
+            if (!cell)   // not loaded since the game started: the first trip there
+                if (const auto* kept = static_cast<const ExtraPersistentCell*>(ExtraOf(linked, kExtraData_PersistentCell)))
+                    cell = kept->persistentCell;
+            if (!cell)
+            {
+                LOG_WARN("Split zones: our player used door %08X, but where its other side %08X is isn't known",
+                    ref->refID, linked->refID);
+                return;
+            }
+            g_doorTripTo = {cell->worldSpace ? cell->worldSpace->refID : cell->refID, linked->posX, linked->posY};
+            LOG_DEBUG("Split zones: our player used door %08X, to place %08X", ref->refID, g_doorTripTo.space);
         }
 
         void OnActivate(TESObjectREFR*, void* parameters)
@@ -799,6 +1092,8 @@ namespace game
             auto* who = args ? static_cast<TESObjectREFR*>(args[1]) : nullptr;
             NoteDoorUse(ref, who);
             NoteLockUse(ref, who);
+            if (ref && who && who == Player() && !g_holdPlayerEffects)
+                UsedGate(ref->refID);
             if (!g_keepActivations || g_scriptActivating || g_holdPlayerEffects || !ref || !who || who != Player() ||
                 (ref->refID >> 24) == 0xFF || !(IsActivator(ref) || ScriptedContainerOrDoor(ref)) ||
                 LockedAgainstPlayer(ref))
@@ -809,6 +1104,7 @@ namespace game
                 return;
             }
             g_ownUseRef = ref;
+            OwnSearchUse(ref);
             if (PlainWaterSource(ref))
             {
                 LOG_DEBUG("Activations: %08X is a water source: our drink, not sent", ref->refID);
@@ -847,6 +1143,30 @@ namespace game
         coop::RecentQuestCommands g_sentQuestCommands;
         Script* g_setStageScript = nullptr;
 
+        // The host's game: a doctor's cure that a friend paid for, in the friend's own line or in the doctor's script
+        // after it, is done in that friend's game.
+        bool CureForFriend(ParamInfo* paramInfo, void* scriptData, TESObjectREFR* thisObj, Script* scriptObj,
+            ScriptEventList* eventList, UInt32* opcodeOffsetPtr)
+        {
+            if (!g_mirroring || !scriptObj || g_ourScripts.count(scriptObj))
+                return false;
+            uint8_t patient = PatientHere(scriptObj, thisObj);
+            if (patient == coop::DoctorPatients::kHost)
+                return false;
+            UInt32 offset = *opcodeOffsetPtr, stage = 0;
+            TESForm* quest = nullptr;
+            if (!g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &quest, &stage) ||
+                !quest || !coop::IsCureQuest(quest->refID) || stage > 255)
+                return false;
+            net::PlayerCommand c;
+            c.kind = Kind::CureStage;
+            c.form = quest->refID;
+            c.n[0] = static_cast<int32_t>(stage);
+            ForPatient(patient, c);
+            LOG_INFO("Doctors: the cure (stage %u) is player %u's: done in their game, not here", stage, patient);
+            return true;
+        }
+
         template <int I>
         bool QuestCommandWatched(COMMAND_ARGS)
         {
@@ -855,6 +1175,12 @@ namespace game
                 return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                     opcodeOffsetPtr);
             };
+            if (w.kind == net::QuestCommandKind::SetStage && CureForFriend(paramInfo, scriptData, thisObj, scriptObj,
+                eventList, opcodeOffsetPtr))
+            {
+                *result = 0;
+                return true;
+            }
             if (!g_screenFromHost || !g_hostRunsQuest || !scriptObj)
                 return run();
             coop::QuestCommandFacts f;
@@ -875,6 +1201,10 @@ namespace game
             f.replaying = g_holdPlayerEffects != 0;
             f.sentAsUse = thisObj && std::find(g_activations.begin(), g_activations.end(), thisObj->refID) !=
                 g_activations.end();
+            f.hostNpcs = thisObj && HostRunsActor(thisObj);
+            f.onActivate = coop::ScriptBlockAt(static_cast<const uint8_t*>(scriptData), scriptObj->info.dataLength,
+                *opcodeOffsetPtr) == coop::kBlockOnActivate ||
+                coop::IsSurgeryAnswer(scriptObj->refID, quest->refID, w.kind == net::QuestCommandKind::SetStage, number);
             switch (coop::ForQuestCommand(f))
             {
             case coop::QuestCommandHere::AsUsual:
@@ -882,7 +1212,8 @@ namespace game
             case coop::QuestCommandHere::NotHere:
                 LOG_INFO("Quests: %s %08X %u %u from script %08X not done here (%s; the host's game decides quests)",
                     w.name, quest->refID, number, on, scriptObj->refID,
-                    f.replaying ? "another player's use, replayed" : "our use, sent whole to the host");
+                    f.replaying ? "another player's use, replayed" : f.sentAsUse ? "our use, sent whole to the host" :
+                    "on an NPC the host runs");
                 break;
             case coop::QuestCommandHere::ToHost:
             {
@@ -892,6 +1223,7 @@ namespace game
                 bool gameScript = scriptObj->refID != 0 && (scriptObj->refID >> 24) != 0xFF;
                 c.script = gameScript ? scriptObj->refID : 0;
                 c.source = thisObj && thisObj != Player() && (thisObj->refID >> 24) != 0xFF ? thisObj->refID : 0;
+                c.onActivate = f.onActivate ? 1 : 0;
                 if (w.kind == net::QuestCommandKind::CompleteQuest)
                     c.number = c.on = 0;
                 if (w.kind == net::QuestCommandKind::SetStage)
@@ -971,8 +1303,105 @@ namespace game
             return {&FactionCommandWatched<I>...};
         }
 
+        // ResetHealth and RestoreActorValue on "player" in a doctor's script or a friend's line, when the one treated is
+        // a friend: done in their game. A null value is ResetHealth.
+        bool CureValueForFriend(const UInt32* value, float amount, TESObjectREFR* thisObj, Script* scriptObj)
+        {
+            if (!g_mirroring || !thisObj || !scriptObj || g_ourScripts.count(scriptObj) || !IsLineSpeaker(thisObj) ||
+                !(g_replayingLine || TreatsPlayers(scriptObj)))
+                return false;
+            uint8_t patient = PatientHere(scriptObj, thisObj);
+            const char* name = value ? coop::CurableValue(static_cast<int32_t>(*value)) : "all health";
+            if (patient == coop::DoctorPatients::kHost || !name || (value && !(amount >= 1)))
+                return false;
+            net::PlayerCommand c;
+            c.kind = Kind::CureValue;
+            c.n[0] = value ? static_cast<int32_t>(*value) : -1;
+            c.n[1] = value ? static_cast<int32_t>((std::min)(amount, static_cast<float>(net::kMaxPlayerCommandNumber))) : 0;
+            ForPatient(patient, c);
+            LOG_INFO("Doctors: the cure (%s) is player %u's: done in their game, not here", name, patient);
+            return true;
+        }
+
+        Cmd_Execute g_resetHealthOriginal = nullptr;
+        bool ResetHealthWatched(COMMAND_ARGS)
+        {
+            if (!CureValueForFriend(nullptr, 0, thisObj, scriptObj))
+                return g_resetHealthOriginal(PASS_COMMAND_ARGS);
+            *result = 0;
+            return true;
+        }
+
+        // health a friend's line restores or takes: theirs, not their stand-in's
+        Cmd_Execute g_restoreValueOriginal = nullptr, g_damageValueOriginal = nullptr;
+        bool HealthToLineSpeaker(bool restore, COMMAND_ARGS)
+        {
+            constexpr UInt32 kHealth = 16;
+            UInt32 offset = *opcodeOffsetPtr, value = 0;
+            float amount = 0;
+            if (g_replayingLine && IsLineSpeaker(thisObj) && scriptObj && !g_ourScripts.count(scriptObj) &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &value, &amount) &&
+                value == kHealth && amount > 0 && amount <= net::kMaxPlayerCommandNumber)
+            {
+                net::PlayerCommand c;
+                c.kind = Kind::ChangeHealth;
+                c.n[0] = static_cast<int32_t>(restore ? amount : -amount);
+                ToTheirGame(c);
+                LOG_INFO("Dialogue: another player's line changes their health by %d: in their game", c.n[0]);
+                *result = 0;
+                return true;
+            }
+            return (restore ? g_restoreValueOriginal : g_damageValueOriginal)(PASS_COMMAND_ARGS);
+        }
+        bool RestoreValueWatched(COMMAND_ARGS)
+        {
+            UInt32 offset = *opcodeOffsetPtr, value = 0;
+            float amount = 0;
+            if (g_mirroring && thisObj && scriptObj && IsLineSpeaker(thisObj) &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &value, &amount) &&
+                CureValueForFriend(&value, amount, thisObj, scriptObj))
+            {
+                *result = 0;
+                return true;
+            }
+            return HealthToLineSpeaker(true, PASS_COMMAND_ARGS);
+        }
+        bool DamageValueWatched(COMMAND_ARGS) { return HealthToLineSpeaker(false, PASS_COMMAND_ARGS); }
+
+        // a topic made known by a script here is known to every player
+        Cmd_Execute g_addTopicOriginal = nullptr;
+        bool AddTopicWatched(COMMAND_ARGS)
+        {
+            UInt32 offset = *opcodeOffsetPtr;
+            TESForm* topic = nullptr;
+            if (g_mirroring && scriptObj && !g_ourScripts.count(scriptObj) && g_playerCommands.size() < 128 &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &topic) && topic &&
+                topic->typeID == kFormType_TESTopic && !net::IsMadeWhilePlaying(topic->refID))
+            {
+                net::PlayerCommand c;
+                c.kind = Kind::AddTopic;
+                c.form = topic->refID;
+                g_playerCommands.push_back(c);
+            }
+            return g_addTopicOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+        }
+
         bool ActivateWatched(COMMAND_ARGS)
         {
+            if (g_mirroring && g_timedDoorUser != coop::kSearchHost && thisObj && scriptObj &&
+                scriptObj->refID == coop::kTimerScript && DoorOrBoxScript(thisObj) == coop::kTimedDoorScript)
+            {
+                net::PlayerCommand c;
+                c.kind = Kind::UseRef;
+                c.ref = thisObj->refID;
+                g_searchCommands.push_back({g_timedDoorUser, c});
+                LOG_INFO("Activations: %08X's timer lets player %u through, in their game, not ours", thisObj->refID,
+                    g_timedDoorUser);
+                g_timedDoorUser = coop::kSearchHost;
+                *result = 0;
+                return true;
+            }
             if (g_holdPlayerEffects && thisObj && !(scriptObj && g_ourScripts.count(scriptObj)) &&
                 (!thisObj->baseForm || thisObj->baseForm->typeID != kFormType_TESObjectACTI))
             {
@@ -981,18 +1410,240 @@ namespace game
                 *result = 0;
                 return true;
             }
+            bool pushed = false;
+            if (g_replayingLine && thisObj && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                UInt32 offset = *opcodeOffsetPtr, runScript = 0;
+                TESObjectREFR* by = nullptr;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &by, &runScript))
+                {
+                    // without a player or NPC named, it's whoever activated this
+                    bool again = !by && !g_lineActivated.empty() && g_lineActivated.back().first == thisObj;
+                    coop::LineActivateFacts f;
+                    f.othersLine = true;
+                    f.byThem = by ? IsLineSpeaker(by) : again && g_lineActivated.back().second;
+                    f.runsScript = by && runScript && (IsActivator(thisObj) || ScriptedContainerOrDoor(thisObj));
+                    f.activator = IsActivator(thisObj);
+                    if (coop::ForLineActivate(f) == coop::LineActivate::InTheirGame)
+                    {
+                        net::PlayerCommand c;
+                        c.kind = Kind::UseRef;
+                        c.ref = RefId(thisObj);
+                        bool sent = !net::IsMadeWhilePlaying(c.ref) && c.ref != 0x14;
+                        if (sent)
+                            ToTheirGame(c);
+                        LOG_INFO("Dialogue: %08X's Activate by the player whose line this is: %s, not here",
+                            thisObj->refID, sent ? "done in their game" : "it's only in ours");
+                        *result = 0;
+                        return true;
+                    }
+                    g_lineActivated.push_back({thisObj, f.byThem});
+                    pushed = true;
+                }
+            }
             ++g_scriptActivating;
             bool done = g_activateOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                 opcodeOffsetPtr);
             --g_scriptActivating;
+            if (pushed)
+                g_lineActivated.pop_back();
             return done;
+        }
+
+        // In a script another player's line set off, their stand-in used it: to the script that's the player
+        Cmd_Execute g_isActionRefOriginal = nullptr, g_getActionRefOriginal = nullptr;
+        bool UsedByLineSpeaker(const TESObjectREFR* ref)
+        {
+            return g_replayingLine && ref && !g_lineActivated.empty() && g_lineActivated.back().first == ref &&
+                g_lineActivated.back().second;
+        }
+        bool IsActionRefWatched(COMMAND_ARGS)
+        {
+            UInt32 offset = *opcodeOffsetPtr;
+            bool done = g_isActionRefOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            TESObjectREFR* who = nullptr;
+            if (*result && GateHoldsUse(thisObj))   // everyone has to be there first
+            {
+                *result = 0;
+                return done;
+            }
+            if (*result == 0 && UsedByLineSpeaker(thisObj) &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &who) &&
+                IsLineSpeaker(who))
+                *result = 1;
+            return done;
+        }
+        bool GetActionRefWatched(COMMAND_ARGS)
+        {
+            bool done = g_getActionRefOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
+                result, opcodeOffsetPtr);
+            if (UsedByLineSpeaker(thisObj) && Player())
+                *reinterpret_cast<UInt32*>(result) = Player()->refID;
+            return done;
+        }
+
+        struct SaveCommand
+        {
+            const char* name;
+            Cmd_Execute original = nullptr;
+        };
+        SaveCommand g_saveCommands[] = {{"SystemSave"}, {"AutoSave"}};
+        template <int I>
+        bool SaveWatched(COMMAND_ARGS)
+        {
+            if (g_friendsPlace && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                SayTheirs(g_saveCommands[I].name, scriptObj, "");
+                *result = 0;
+                return true;
+            }
+            return g_saveCommands[I].original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
+                result, opcodeOffsetPtr);
+        }
+
+        coop::FortBoat g_boat;
+        std::function<bool(uint8_t, coop::Pose&)> g_boatPoseOf;
+        std::function<uint8_t(uint32_t)> g_boatLeaderOf;
+        Cmd_Execute g_startQuestOriginal = nullptr, g_sameCellOriginal = nullptr;
+
+        bool BoatScript(const Script* script)
+        {
+            return g_mirroring && script && script->refID == coop::FortBoat::kScript;
+        }
+
+        // Whoever takes the boat goes alone, as through a door
+        void GoesByBoat(uint32_t end)
+        {
+            if (!coop::FortBoat::IsEnd(end))
+                return;
+            const auto to = coop::FortBoat::SpotOf(end);
+            g_doorTripTo = {to.space, to.x, to.y};
+            LOG_INFO("Boat: we go to %08X; the others stay", end);
+        }
+
+        bool StartQuestWatched(COMMAND_ARGS)
+        {
+            UInt32 offset = *opcodeOffsetPtr;
+            TESForm* quest = nullptr;
+            if ((g_mirroring || g_screenFromHost) && scriptObj &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &quest) && quest &&
+                quest->refID == coop::FortBoat::kQuest)
+            {
+                if (g_screenFromHost)
+                {
+                    LOG_INFO("Boat: not started here; the host's game does, and sends us across");
+                    *result = 0;
+                    return true;
+                }
+                uint8_t player = g_holdPlayerEffects || g_replayingLine ? g_replayPlayer : 0;
+                coop::Pose at;
+                if (player ? !g_boatPoseOf || !g_boatPoseOf(player, at) : !GetPose(Player(), at))
+                {
+                    LOG_WARN("Boat: we don't know where player %u is; not started", player);
+                    *result = 0;
+                    return true;
+                }
+                g_boat.Taken(player, at.x, at.y);
+                LOG_INFO("Boat: player %u takes it from %s; the others stay", player,
+                    g_boat.FromCove() ? "Cottonwood Cove" : "the Fort");
+            }
+            return g_startQuestOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+        }
+
+        // The boat's script asks whether the player is in the boat's cell, to know which way it goes
+        bool SameCellWatched(COMMAND_ARGS)
+        {
+            bool done = g_sameCellOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            if (BoatScript(scriptObj) && thisObj && thisObj == Player())
+                *result = g_boat.FromCove() ? 1 : 0;
+            return done;
+        }
+
+        // Whether a move in the boat's script has been dealt with (true) or is the game's to do
+        bool BoatMoves(const TESObjectREFR* who, TESObjectREFR* to)
+        {
+            if (who != Player())
+            {
+                if (g_boat.GoesAlong(RefId(who), g_boatLeaderOf ? g_boatLeaderOf(RefId(who)) : 0))
+                    return false;
+                LOG_INFO("Boat: %s (%08X) stays: it follows someone else", Name(who), RefId(who));
+                return true;
+            }
+            if (!g_boat.Player())
+            {
+                GoesByBoat(RefId(to));
+                return false;
+            }
+            net::PlayerCommand c;
+            c.kind = Kind::MoveToRef;
+            c.ref = RefId(to);
+            ForPatient(g_boat.Player(), c);
+            LOG_INFO("Boat: player %u goes to %08X in their own game; we stay", g_boat.Player(), c.ref);
+            return true;
         }
 
         bool MoveToWatched(COMMAND_ARGS)
         {
+            if (BoatScript(scriptObj) && thisObj)
+            {
+                UInt32 offset = *opcodeOffsetPtr;
+                TESObjectREFR* to = nullptr;
+                float x = 0, y = 0, z = 0;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &to, &x, &y, &z) &&
+                    to && BoatMoves(thisObj, to))
+                {
+                    *result = 0;
+                    return true;
+                }
+            }
+            uint8_t whose = coop::DoctorPatients::kHost;
+            if (ForScene(scriptObj, thisObj, false, whose) == SceneDo::Theirs)
+            {
+                UInt32 offset = *opcodeOffsetPtr;
+                TESObjectREFR* to = nullptr;
+                float x = 0, y = 0, z = 0;
+                net::PlayerCommand c;
+                c.kind = Kind::MoveToRef;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &to, &x, &y, &z))
+                    c.ref = RefId(to);
+                bool sent = c.ref && !net::IsMadeWhilePlaying(c.ref) && c.ref != 0x14;
+                if (sent)
+                    ForPatient(whose, c);
+                LOG_INFO("Scenes: MoveTo %08X from script %08X is a friend's: %s", c.ref, scriptObj->refID,
+                    sent ? "done in their game" : "nowhere their game knows");
+                *result = 0;
+                return true;
+            }
+            if (g_friendsPlace && !g_holdPlayerEffects && thisObj && thisObj == Player() && scriptObj &&
+                !g_ourScripts.count(scriptObj))
+            {
+                SayTheirs("MoveTo", scriptObj, ": their game moves them");
+                *result = 0;
+                return true;
+            }
             if (g_holdPlayerEffects && thisObj && thisObj == Player())
             {
                 LOG_INFO("Activations: MoveTo on our player not done (another player's use, replayed here)");
+                *result = 0;
+                return true;
+            }
+            if (g_replayingLine && IsLineSpeaker(thisObj) && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                UInt32 offset = *opcodeOffsetPtr;
+                TESObjectREFR* to = nullptr;
+                float x = 0, y = 0, z = 0;
+                net::PlayerCommand c;
+                c.kind = Kind::MoveToRef;
+                if (g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &to, &x, &y, &z))
+                    c.ref = RefId(to);
+                bool sent = c.ref && !net::IsMadeWhilePlaying(c.ref) && c.ref != 0x14;
+                if (sent)
+                    ToTheirGame(c);
+                LOG_INFO("Dialogue: MoveTo %08X of the player whose line this is: %s, not here", c.ref,
+                    sent ? "done in their game" : "nowhere their game knows");
                 *result = 0;
                 return true;
             }
@@ -1007,10 +1658,29 @@ namespace game
             return extra ? *reinterpret_cast<const void* const*>(static_cast<const char*>(extra) +
                 layout::kExtraScriptEventList) : nullptr;
         }
+        Cmd_Execute g_buttonPressedOriginal = nullptr;
+        bool ButtonPressedWatched(COMMAND_ARGS)
+        {
+            bool done = g_buttonPressedOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            if (g_screenFromHost && eventList && result && *result >= 0 && !(scriptObj && g_ourScripts.count(scriptObj)))
+                g_ownAnswerOf = eventList;
+            return done;
+        }
+
         bool StartConversationWatched(COMMAND_ARGS)
         {
             bool ownUse = g_ownUseRef && !g_inLine && !(scriptObj && g_ourScripts.count(scriptObj)) &&
                 (containingObj == g_ownUseRef || (eventList && eventList == EventListOf(g_ownUseRef)));
+            if (!ownUse && g_ownAnswerOf && eventList == g_ownAnswerOf && !g_inLine)
+            {
+                // the box came with our use, the answer frames later; only the friend's game knows it
+                UInt32 offset = *opcodeOffsetPtr;
+                TESObjectREFR* target = nullptr;
+                TESForm* topic = nullptr;
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &target, &topic);
+                ownUse = target && target == Player();
+            }
             switch (thisObj ? coop::ForUseConversation(g_holdPlayerEffects != 0, ownUse) : coop::UseCommand::AsUsual)
             {
             case coop::UseCommand::NotHere:
@@ -1021,17 +1691,29 @@ namespace game
             case coop::UseCommand::OursAlone:
                 if (g_ownUseTalkers.size() < 16)
                     g_ownUseTalkers[thisObj] = GetTickCount() + kOwnUseTalkerMs;
-                LOG_INFO("Activations: %08X starts a conversation from our own use of %08X: ours%s", thisObj->refID,
-                    g_ownUseRef->refID, g_screenFromHost ? " (opened where it stands)" : "");
+                LOG_INFO("Activations: %08X starts a conversation from our own %s of %08X: ours%s", thisObj->refID,
+                    g_ownUseRef ? "use" : "answer to the box", g_ownUseRef ? g_ownUseRef->refID : scriptObj ? scriptObj->refID : 0, g_screenFromHost ? " (opened where it stands)" : "");
                 if (g_screenFromHost)
                 {
+                    UInt32 offset = *opcodeOffsetPtr;
+                    TESObjectREFR* target = nullptr;
+                    TESForm* topic = nullptr;
+                    if (!g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &target, &topic))
+                        topic = nullptr;
                     g_ownUseTalkNow = thisObj;
+                    g_ownUseTalkTopic = coop::OwnTopic(FormIdOf(topic), topic && topic->typeID == kFormType_TESTopic);
                     *result = 1;
                     return true;
                 }
                 break;
             case coop::UseCommand::AsUsual:
                 break;
+            }
+            if (thisObj && g_screenFromHost && scriptObj && scriptObj->refID == coop::kIntercomDoor &&
+                PlayerDisabledControls())
+            {
+                g_sceneTalkAt = GetTickCount() | 1;
+                LOG_INFO("Scenes: %08X talks to us, whom it holds: our conversation", thisObj->refID);
             }
             if (thisObj && g_replayingLine && !(scriptObj && g_ourScripts.count(scriptObj)))
             {
@@ -1055,6 +1737,22 @@ namespace game
                     return true;
                 }
             }
+            if (g_friendsPlace && thisObj && IsActor(thisObj) && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                UInt32 offset = *opcodeOffsetPtr;
+                TESObjectREFR* target = nullptr;
+                TESForm* topic = nullptr;
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &target, &topic);
+                if (target && target == Player())
+                {
+                    if (g_friendsTalks.size() < 16)
+                        g_friendsTalks.push_back({thisObj->refID, coop::OwnTopic(FormIdOf(topic),
+                            topic && topic->typeID == kFormType_TESTopic),
+                            TreatsPlayers(scriptObj) ? PatientHere(scriptObj, thisObj) : coop::DoctorPatients::kHost});
+                    *result = 1;
+                    return true;
+                }
+            }
             return g_startConversationOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
                 result, opcodeOffsetPtr);
         }
@@ -1071,6 +1769,12 @@ namespace game
         template <int I>
         bool MenuCommandWatched(COMMAND_ARGS)
         {
+            if (g_friendsPlace && !g_holdPlayerEffects && scriptObj && !g_ourScripts.count(scriptObj))
+            {
+                SayTheirs(g_menuCommands[I].name, scriptObj, "");
+                *result = 0;
+                return true;
+            }
             if (g_holdPlayerEffects || (g_replayingLine && !(scriptObj && g_ourScripts.count(scriptObj))))
             {
                 LOG_INFO("%s: %s not done (another player's %s, run here: their screen)", g_holdPlayerEffects ?
@@ -1107,13 +1811,52 @@ namespace game
         activate->execute = &ActivateWatched;
         g_moveToOriginal = moveTo->execute;
         moveTo->execute = &MoveToWatched;
+        static constexpr Cmd_Execute kSaveWrappers[] = {&SaveWatched<0>, &SaveWatched<1>};
+        for (int i = 0; i < 2; ++i)
+            if (auto* c = const_cast<CommandInfo*>(g_cmdTable->GetByName(g_saveCommands[i].name)); c && c->execute)
+            {
+                g_saveCommands[i].original = c->execute;
+                c->execute = kSaveWrappers[i];
+            }
+            else
+                LOG_WARN("Friend's place: no %s command; a script where only a friend is may save our game",
+                    g_saveCommands[i].name);
         if (auto* talk = const_cast<CommandInfo*>(g_cmdTable->GetByName("StartConversation")); talk && talk->execute)
         {
             g_startConversationOriginal = talk->execute;
             talk->execute = &StartConversationWatched;
+            if (auto* button = const_cast<CommandInfo*>(g_cmdTable->GetByName("GetButtonPressed")); button && button->execute)
+            {
+                g_buttonPressedOriginal = button->execute;
+                button->execute = &ButtonPressedWatched;
+            }
+            else
+                LOG_WARN("Activations: no GetButtonPressed command; a talk after a friend's answer to a box may not open");
         }
         else
             LOG_WARN("Activations: no StartConversation command; a replayed use's conversation may start here");
+        auto* startQuest = const_cast<CommandInfo*>(g_cmdTable->GetByName("StartQuest"));
+        auto* sameCell = const_cast<CommandInfo*>(g_cmdTable->GetByName("GetInSameCell"));
+        if (startQuest && startQuest->execute && sameCell && sameCell->execute)
+        {
+            g_startQuestOriginal = startQuest->execute;
+            startQuest->execute = &StartQuestWatched;
+            g_sameCellOriginal = sameCell->execute;
+            sameCell->execute = &SameCellWatched;
+        }
+        else
+            LOG_WARN("Boat: no StartQuest or GetInSameCell; the boat to the Fort takes the host, whoever asks for it");
+        auto* isAction = const_cast<CommandInfo*>(g_cmdTable->GetByName("IsActionRef"));
+        auto* getAction = const_cast<CommandInfo*>(g_cmdTable->GetByName("GetActionRef"));
+        if (isAction && isAction->execute && getAction && getAction->execute)
+        {
+            g_isActionRefOriginal = isAction->execute;
+            isAction->execute = &IsActionRefWatched;
+            g_getActionRefOriginal = getAction->execute;
+            getAction->execute = &GetActionRefWatched;
+        }
+        else
+            LOG_WARN("Dialogue: no IsActionRef or GetActionRef; what a friend's line activates may not know who did");
         static constexpr auto kQuestWrappers = QuestWrappers(std::make_integer_sequence<int, kQuestWatched>{});
         for (int i = 0; i < kQuestWatched; ++i)
         {
@@ -1142,6 +1885,26 @@ namespace game
                 LOG_WARN("Dialogue: no %s command; a friend's line puts our player in factions instead of theirs",
                     g_factionWatched[i].name);
         }
+        if (auto* c = const_cast<CommandInfo*>(g_cmdTable->GetByName("AddTopic")); c && c->execute)
+        {
+            g_addTopicOriginal = c->execute;
+            c->execute = &AddTopicWatched;
+        }
+        else
+            LOG_WARN("Dialogue: no AddTopic command; topics quests add on the host stay unknown to friends");
+        auto* restore = const_cast<CommandInfo*>(g_cmdTable->GetByName("RestoreActorValue"));
+        auto* damage = const_cast<CommandInfo*>(g_cmdTable->GetByName("DamageActorValue"));
+        if (restore && restore->execute && damage && damage->execute)
+        {
+            g_restoreValueOriginal = restore->execute;
+            restore->execute = &RestoreValueWatched;
+            g_damageValueOriginal = damage->execute;
+            damage->execute = &DamageValueWatched;
+        }
+        else
+            LOG_WARN("Dialogue: no RestoreActorValue or DamageActorValue; a friend's line heals their stand-in");
+        if (!WatchPartyItems())
+            LOG_WARN("Party items: no GetItemCount or GetHasNote; a conversation counts only the talker's items");
         static constexpr auto kMenuWrappers = MenuWrappers(std::make_integer_sequence<int, kMenuCommands>{});
         int menus = 0;
         for (int i = 0; i < kMenuCommands; ++i)
@@ -1172,14 +1935,22 @@ namespace game
         {
             g_activations.clear();
             g_ownUseRef = nullptr;
+            g_ownAnswerOf = nullptr;
             g_ownUseLock.Clear();
             g_sentByReplay.clear();
             g_ownUseTalkers.clear();
             g_ownUseTalkNow = nullptr;
+            g_lineUses.clear();
         }
     }
 
-    uint32_t TakeDoorTrip() { return std::exchange(g_doorTripTo, 0u); }
+    void BoatNeeds(std::function<bool(uint8_t, coop::Pose&)> poseOf, std::function<uint8_t(uint32_t)> leaderOf)
+    {
+        g_boatPoseOf = std::move(poseOf);
+        g_boatLeaderOf = std::move(leaderOf);
+    }
+
+    net::HeadingTo TakeDoorTrip() { return std::exchange(g_doorTripTo, net::HeadingTo{}); }
 
     uintptr_t CommandCode(const char* name)
     {
@@ -1187,16 +1958,61 @@ namespace game
         return info ? reinterpret_cast<uintptr_t>(info->execute) : 0;
     }
 
-    TESObjectREFR* TakeOwnUseTalk()
+    bool TakeSceneTalk()
+    {
+        constexpr uint32_t kSceneTalkMs = 5000;
+        uint32_t at = std::exchange(g_sceneTalkAt, 0u);
+        return at && GetTickCount() - at < kSceneTalkMs;
+    }
+
+    TESObjectREFR* TakeOwnUseTalk(uint32_t& topic)
     {
         TESObjectREFR* r = g_ownUseTalkNow;
+        topic = std::exchange(g_ownUseTalkTopic, 0u);
         g_ownUseTalkNow = nullptr;
         return r;
     }
 
-    bool OpenConversation(TESObjectREFR* npc)
+    std::vector<FriendsTalk> TakeFriendsTalks() { return std::exchange(g_friendsTalks, {}); }
+
+    bool OpenConversation(TESObjectREFR* npc, uint32_t topic)
     {
-        return LabActivate(npc);
+        TESForm* form = topic ? LookupForm(topic) : nullptr;
+        if (!npc || !form || form->typeID != kFormType_TESTopic)
+            return LabActivate(npc);
+        // as the game does once an NPC sent to talk about something reaches the player
+        using QueueFn = void(__cdecl*)(UInt32, TESObjectREFR*, TESForm*, TESObjectREFR*, UInt32, UInt32);
+        reinterpret_cast<QueueFn>(addr::kQueueMenuCreate)(addr::kQueuedDialogMenu, npc, form, nullptr, 1, 0);
+        return true;
+    }
+
+    void DoLineUses(uint32_t now)
+    {
+        if (g_lineUses.empty())
+            return;
+        static Script* s_use = Compile("line's use", "ref rWho\nBegin Function {rWho}\n  Activate rWho 0\nEnd\n");
+        static Script* s_moveTo = Compile("line's move", "ref rTo\nBegin Function {rTo}\n  MoveTo rTo\nEnd\n");
+        bool menu = InMenu();
+        if (menu && !coop::IsDue(now, g_lineUses.front().until))
+            return;
+        LineUse use = g_lineUses.front();
+        g_lineUses.erase(g_lineUses.begin());
+        TESObjectREFR* ref = LookupRef(use.command.ref);
+        TESObjectREFR* player = Player();
+        bool move = use.command.kind == Kind::MoveToRef;
+        if (menu || !ref || !player || !(move ? s_moveTo : s_use))
+        {
+            LOG_WARN("Dialogue: our line's %s %08X not done (%s)", move ? "move to" : "use of", use.command.ref,
+                menu ? "we stayed in a menu" : "not here");
+            return;
+        }
+        if (move)
+            GoesByBoat(use.command.ref);
+        if (move)
+            g_scripts->CallFunctionAlt(s_moveTo, player, 1, ref);
+        else
+            g_scripts->CallFunctionAlt(s_use, ref, 1, player);
+        LOG_INFO("Dialogue: our line %s %08X", move ? "moved us to" : "had us use", use.command.ref);
     }
 
     bool SentByOwnUse(const TESObjectREFR* actor, bool take)
@@ -1228,7 +2044,7 @@ namespace game
         return std::move(g_questCommands);
     }
 
-    bool RunQuestCommand(const net::QuestCommand& c, const char** skipped)
+    bool RunQuestCommand(const net::QuestCommand& c, const char** skipped, bool again)
     {
         *skipped = nullptr;
         TESForm* quest = LookupForm(c.quest);
@@ -1241,7 +2057,8 @@ namespace game
         switch (c.kind)
         {
         case net::QuestCommandKind::SetStage:
-            if (std::find(info.done.begin(), info.done.end(), static_cast<uint8_t>(c.number)) != info.done.end())
+            if (!again && std::find(info.done.begin(), info.done.end(), static_cast<uint8_t>(c.number)) !=
+                info.done.end())
             {
                 *skipped = "that stage is done here";
                 return false;
@@ -1269,9 +2086,47 @@ namespace game
         return false;
     }
 
+    void FinishFriendsSurgery(const net::QuestCommand& c)
+    {
+        coop::Surgery what = coop::SurgeryOf(c.script, c.quest, c.kind == net::QuestCommandKind::SetStage,
+            c.kind == net::QuestCommandKind::CompleteObjective && c.on, c.number);
+        if (what == coop::Surgery::None)
+            return;
+        static Script* s_repaired = Compile("surgery machine repaired",
+            "Begin Function {}\n  set VMS35.bAutoDocRepaired to 1\nEnd\n");
+        static Script* s_cured = Compile("Caesar cured",
+            "ref rCaesar\nref rMachine\nBegin Function {rCaesar, rMachine}\n"
+            "  set VFreeformTheFort.bCaesarInComa to 0\n  set VMS35.nSurgeryStatus to 1\n"
+            "  rCaesar.SetRestrained 0\n  rCaesar.IgnoreCrime 0\n  rMachine.SetDestroyed 1\n"
+            "  set VStoryEventCaesarCured to 1\nEnd\n");
+        // his script asks for the surgery's outcome when he dies, so that comes first
+        static Script* s_killed = Compile("Caesar killed by the surgery",
+            "ref rCaesar\nref rMachine\nref rLucius\nref rPackage\nint iStatus\n"
+            "Begin Function {rCaesar, rMachine, rLucius, rPackage, iStatus}\n"
+            "  set VFreeformTheFort.bCaesarInComa to 0\n  set VMS35.nSurgeryStatus to iStatus\n"
+            "  rMachine.SetDestroyed 1\n  rCaesar.KillActor rCaesar\n  rLucius.AddScriptPackage rPackage\n"
+            "  set VStoryEventCaesarKilled to 2\nEnd\n");
+        TESObjectREFR *caesar = LookupRef(coop::kCaesar), *machine = LookupRef(coop::kSurgeryMachine),
+            *lucius = LookupRef(coop::kLucius);
+        TESForm* confronts = LookupForm(coop::kLuciusConfronts);
+        bool done = false;
+        if (what == coop::Surgery::Repaired)
+            done = s_repaired && g_scripts->CallFunctionAlt(s_repaired, Player(), 0);
+        else if (!caesar || !machine)
+            done = false;
+        else if (what == coop::Surgery::Cured)
+            done = s_cured && g_scripts->CallFunctionAlt(s_cured, Player(), 2, caesar, machine);
+        else if (lucius && confronts)
+            done = s_killed && g_scripts->CallFunctionAlt(s_killed, Player(), 5, caesar, machine, lucius, confronts,
+                what == coop::Surgery::KilledByMachine ? 6u : 2u);
+        LOG_INFO("Surgery: a friend's: %s%s", what == coop::Surgery::Repaired ? "the machine is repaired" :
+            what == coop::Surgery::Cured ? "Caesar is cured" : "Caesar dies", done ? "" : "; NOT done here");
+    }
+
     std::vector<uint32_t> TakeActivations()
     {
         g_ownUseRef = nullptr;
+        g_ownAnswerOf = nullptr;
         return std::move(g_activations);
     }
 
@@ -1305,6 +2160,13 @@ namespace game
             (s >> 4) & 1u, (s >> 5) & 1u, (s >> 6) & 1u);
         LOG_WARN("Activations: our own use's controls lock given back (%s): switches %02X", why, s);
     }
+
+    FriendsPlaceRun::FriendsPlaceRun(const TESObjectREFR* object) : m_before(g_friendsPlace)
+    {
+        g_friendsPlace = g_mirroring && InFriendsPlace(object);
+    }
+
+    FriendsPlaceRun::~FriendsPlaceRun() { g_friendsPlace = m_before; }
 
     void HoldPlayerEffects(bool on)
     {
@@ -1363,6 +2225,10 @@ namespace game
             info->execute = kWrappers[i];
             ++watched;
         }
+        if (auto* info = const_cast<CommandInfo*>(g_cmdTable->GetByName("ResetHealth")); info && info->execute)
+            g_resetHealthOriginal = std::exchange(info->execute, &ResetHealthWatched);
+        else
+            LOG_WARN("Scripted: no ResetHealth command to watch; a friend's doctor may heal us");
         s_done = true;
         LOG_INFO("Scripted: watching %d script commands (what quest scripts do to our player, for friends)", watched);
         return watched > 0;
@@ -1417,9 +2283,32 @@ namespace game
 
     void DialogueLineRunning(bool running) { g_inLine += running ? 1 : -1; }
 
-    void ReplayingOthersLine(bool on) { g_replayingLine = on; }
+    bool InLineScript() { return g_inLine > 0; }
+
+    TESObjectREFR* LineStandIn() { return g_lineStandIn; }
+
+    void ReplayingOthersLine(bool on, uint8_t player)
+    {
+        g_replayingLine = on;
+        g_linePlayer = on ? player : coop::DoctorPatients::kHost;
+    }
 
     void LineSpeakerStandIn(TESObjectREFR* standIn) { g_lineStandIn = standIn; }
+
+    void SpokeWith(const TESObjectREFR* npc, uint8_t player)
+    {
+        if (npc)
+            g_patients.Said(npc->refID, ScriptOfRef(npc), player);
+    }
+
+    void ForgetPatients()
+    {
+        g_patients.Clear();
+        g_friendsTalks.clear();
+        g_patientCommands.clear();
+    }
+
+    std::vector<PatientCommand> TakePatientCommands() { return std::exchange(g_patientCommands, {}); }
 
     std::vector<net::PlayerCommand> TakeLineCommands()
     {
@@ -1429,6 +2318,108 @@ namespace game
     }
 
     std::vector<net::PlayerCommand> TakePlayerCommands() { return std::move(g_playerCommands); }
+
+    namespace
+    {
+        // the place whose guard, door or guard's box <used> is, or -1
+        int SearchPlaceAt(const TESObjectREFR* used)
+        {
+            int place = used ? coop::SearchPlaceOfGuard(used->refID) : -1;
+            return place < 0 ? coop::SearchPlaceOfScript(DoorOrBoxScript(used)) : place;
+        }
+    }
+
+    uint8_t SearchGreets(const TESObjectREFR* guard, uint8_t otherwise)
+    {
+        int place = guard ? coop::SearchPlaceOfGuard(guard->refID) : -1;
+        uint8_t player = otherwise;
+        return place >= 0 && g_searches.Stops(place, player, ReadSearchVar) ? player : otherwise;
+    }
+
+    void SearchTurn(const TESObjectREFR* used, uint8_t player)
+    {
+        int place = g_mirroring ? SearchPlaceAt(used) : -1;
+        if (place < 0)
+            return;
+        if (g_searches.Whose(place) != player)
+            LOG_INFO("Gear: %s's search is player %u's now, was player %u's", coop::kSearchPlaces[place].where, player,
+                g_searches.Whose(place));
+        g_searches.Turn(place, player, GetTickCount(), ReadSearchVar, WriteSearchVar,
+            coop::SearchPlaceOfGuard(used->refID) < 0);
+    }
+
+    void OwnSearchUse(const TESObjectREFR* used)
+    {
+        if (DoorOrBoxScript(used) == coop::kTimedDoorScript)
+            g_timedDoorUser = coop::kSearchHost;
+        if (g_mirroring)
+            return SearchTurn(used, coop::kSearchHost);
+        g_ownSearch.OwnUse(SearchPlaceAt(used));
+    }
+
+    void OthersSearchUse(const TESObjectREFR* used, uint8_t player)
+    {
+        if (DoorOrBoxScript(used) == coop::kTimedDoorScript)
+            g_timedDoorUser = player;
+        if (g_mirroring)
+            return SearchTurn(used, player);
+        g_ownSearch.OthersUse(SearchPlaceAt(used), GetTickCount(), ReadSearchVar);
+    }
+
+    void OwnSearchTold(uint32_t form, uint32_t var, uint64_t bits) { g_ownSearch.Told(form, var, bits); }
+
+    void ReplayFor(uint8_t player) { g_replayPlayer = player; }
+
+    void SearchJoined(uint8_t player) { g_searches.Joined(player, GetTickCount(), ReadSearchVar, WriteSearchVar); }
+
+    // Their game has just loaded a save: what its lockers hold may not match who was searched here since.
+    void SearchVarsAsked(uint8_t player)
+    {
+        SearchJoined(player);
+        for (const net::PlayerCommand& give : SearchGearBack())
+            g_searchCommands.push_back({player, give});
+    }
+
+    std::vector<net::PlayerCommand> SearchGearBack()
+    {
+        std::vector<net::PlayerCommand> out;
+        for (const coop::SearchPlace& p : coop::kSearchPlaces)
+        {
+            net::PlayerCommand give;
+            give.kind = net::PlayerCommandKind::GiveAllItems;
+            give.ref = p.locker;
+            give.flags = 1 << net::kCommandArgsShift;
+            out.push_back(give);
+        }
+        return out;
+    }
+
+    void SearchesLoaded()
+    {
+        g_searches.Loaded();
+        g_ownSearch.Clear();
+        g_timedDoorUser = coop::kSearchHost;
+    }
+
+    std::vector<coop::Searches::Saved> SearchesToSave() { return g_searches.ToSave(); }
+
+    bool RestoreSearch(const coop::Searches::Saved& s) { return coop::Searches::Restore(s, WriteSearchVar); }
+
+    void UpdateSearches(uint32_t now, const std::vector<uint8_t>& friends, std::vector<PlayerCommandFor>& commands,
+        std::vector<std::pair<uint8_t, net::ScriptVar>>& vars)
+    {
+        commands = std::move(g_searchCommands);
+        g_searchCommands.clear();
+        if (!g_mirroring)
+        {
+            g_searches.AllToHost(now, ReadSearchVar, WriteSearchVar);
+            g_ownSearch.Update(now, ReadSearchVar, WriteSearchVar);
+            return g_searches.Clear();
+        }
+        g_searches.Present(friends, now, ReadSearchVar, WriteSearchVar);
+        vars = g_searches.Changes(ReadSearchVar);
+        g_searches.Update(now, ReadSearchVar, WriteSearchVar);
+    }
 
     int GiveBackAfterReplay()
     {
@@ -1538,6 +2529,7 @@ namespace game
             if (!isA(kFormType_BGSPerk))
                 return false;
             g_scripts->CallFunctionAlt(c.kind == Kind::AddPerk ? g_pcAddPerk : g_pcRemovePerk, player, 1, form);
+            SetOwnImplants();
             return true;
         case Kind::AddNote:
         case Kind::RemoveNote:
@@ -1573,6 +2565,50 @@ namespace game
             return true;
         case Kind::RemovePlayerPackage:
             g_scripts->CallFunctionAlt(g_pcRemovePackage, player, 0);
+            return true;
+        case Kind::CureStage:
+        {
+            const char* skipped = nullptr;
+            if (!coop::IsCureQuest(c.form) || c.n[0] < 0 || c.n[0] > 255)
+                return false;
+            LOG_INFO("Doctors: our cure (stage %d)", c.n[0]);
+            return RunQuestCommand({net::QuestCommandKind::SetStage, c.form, n(0), 0}, &skipped, true);
+        }
+        case Kind::CureValue:
+        {
+            const char* value = coop::CurableValue(c.n[0]);
+            if (c.n[0] != -1 && (!value || c.n[1] < 1))
+                return false;
+            LOG_INFO("Doctors: our cure (%s)", value ? value : "all health");
+            return RunConsoleLine(value ? ("player.RestoreActorValue " + std::string(value) + " " +
+                std::to_string(c.n[1])).c_str() : "player.ResetHealth", nullptr);
+        }
+        case Kind::AddTopic:
+            if (!isA(kFormType_TESTopic) || !g_pcAddTopic)
+                return false;
+            g_scripts->CallFunctionAlt(g_pcAddTopic, player, 1, form);
+            return true;
+        case Kind::ChangeHealth:
+        {
+            static Script* s_heal = Compile("line's healing", "float fV\nBegin Function {fV}\n"
+                "  if fV > 0\n    RestoreActorValue Health fV\n  else\n    set fV to 0 - fV\n"
+                "    DamageActorValue Health fV\n  endif\nEnd\n");
+            if (!s_heal || !c.n[0])
+                return false;
+            g_scripts->CallFunctionAlt(s_heal, player, 1, FloatArg(static_cast<float>(c.n[0])));
+            LOG_INFO("Dialogue: our line changed our health by %d", c.n[0]);
+            return true;
+        }
+        case Kind::UseRef:
+        case Kind::MoveToRef:
+            if (!ref || g_lineUses.size() >= kMaxLineUses)
+                return false;
+            g_lineUses.push_back({c, GetTickCount() + kLineUseMs});
+            return true;
+        case Kind::LineSaid:
+            if (!TopicInfo(c.form))
+                return false;
+            HeardSaid(TopicInfo(c.form));
             return true;
         case Kind::SetFactionRank:
             if (!isA(kFormType_TESFaction) || !g_pcFactionRank)

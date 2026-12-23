@@ -9,6 +9,7 @@
 namespace dev
 {
     void SetFocusInput(bool on);   // FocusInput=1: keyboard / mouse only while this game's window is in front
+    void SetNoRealInput();         // TestWindow=1: the game never reads the real keyboard and mouse; HoldKey still works
     // every frame, with FocusInput: F6 switches to the other game; a pause menu that opened because the window lost
     // (or got back) focus, not because of Esc, closes again. pauseOpen: is it open now; returns true: close it
     bool FocusInputFrame(bool pauseOpen);

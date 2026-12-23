@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "coop/video_room.h"
 #include "net/fake_lag.h"
 
 #include <cstdint>
@@ -19,9 +20,11 @@ struct Config
     bool secondCopyWaits = false;
     bool blockDiscordOverlay = true;
     bool borderless = true;
+    coop::VideoTextures videoTextures = coop::VideoTextures::Auto;
     bool desyncNotices = true;
     int fieldOfView = 0;
     bool friendMarkers = true;
+    bool friendHealth = true;
     bool talkLog = true;
     int talkLogSize = 65;
     int talkLogPlace = 0;
@@ -75,13 +78,19 @@ struct Config
     int pingKey = 34;
     int pingSound = 1;
     int pingIcons = 1;
+    bool marks = true;
+    int markKey = 66;   // F8
+    bool video = false, videoAsked = false;   // the game's window with the marks: asked once, off until then
     bool mouths = true;
     bool skipDlcPopups = true;
     bool farCells = true;
+    int secondWorld = 3;   // SecondOutdoorArea: 0 off, 1 Freeside and the Strip, 2 the outdoor worlds that need nothing more, 3 all
     bool labChannel = false;
 #ifdef NVCOOP_LAB
     std::string labPipe = "NVCoopLab";
     bool testWindow = false;
+    bool testVideoWatch = false;   // list what keeps a lost graphics device from its reset
+    int testVideoMemoryMb = 0;   // act as on a graphics card this small
     bool focusInput = false;   // keyboard / mouse only while this game is in front (two copies on one PC)
     bool testMute = false;   // mute this game in the Windows mixer (test copies)
     std::string testDocuments;   // test copies' own Documents folder (My Games, saves)
@@ -97,6 +106,7 @@ struct Config
 
     static Config Load(const std::string& iniPath);
     void LoadPlayer(const std::string& path);
+    void SaveVideo(const std::string& path, bool on);   // the answer to the question
     void WriteSwitches(const std::string& path) const;
     void EndTalkLogPreview(const std::string& path);
     void EndFeedPreview(const std::string& path);

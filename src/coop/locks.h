@@ -95,6 +95,31 @@ namespace coop
         return out;
     }
 
+    // A friend's try at an NPC's pocket, as the game reckons its own player's (ContainerMenu::PickpocketCheck,
+    // Actor::PickpocketAlarm): karma for each try unless the victim is evil; when caught, a crime, and an attack the
+    // second time that game day. Theft and pockets share that count.
+    struct PickpocketFacts
+    {
+        bool victimEvil = false;
+        int stealingKarma = 0;
+        bool caught = false;
+        bool caughtToday = false;
+    };
+    struct PickpocketOutcome
+    {
+        int32_t karma = 0;
+        bool crime = false, warn = false, attack = false;
+    };
+    inline PickpocketOutcome DecidePickpocket(const PickpocketFacts& f)
+    {
+        PickpocketOutcome out;
+        out.karma = f.victimEvil ? 0 : f.stealingKarma;
+        out.crime = f.caught;
+        out.attack = f.caught && f.caughtToday;
+        out.warn = f.caught && !f.caughtToday;
+        return out;
+    }
+
     // A friend's door use, against the host's door: only opening and closing is a player's to do. Locking and
     // unlocking come only from the host's own game, or a LockAction it accepted.
     struct DoorUseFacts
@@ -184,6 +209,7 @@ namespace coop
         bool placedSource = false;   // it ran on a reference placed in the world (not the player or an item)
         bool sourceHere = false, sourceRunsScript = false, nearby = false;
         bool partOfQuest = false;   // the stage or objective is the quest's own
+        bool hostNpcs = false;      // it ran on an NPC the host's game runs, outside OnActivate
     };
     inline const char* RefuseQuestCommand(const QuestCommandCheck& c)
     {
@@ -197,6 +223,8 @@ namespace coop
             return "what ran it doesn't carry that script here";
         if (c.placedSource && !c.nearby)
             return "they aren't near what ran it";
+        if (c.hostNpcs)
+            return "it ran on an NPC our game runs; our own copy of its script decides";
         if (!c.partOfQuest)
             return "no such stage or objective in the quest";
         return nullptr;

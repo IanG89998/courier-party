@@ -23,6 +23,7 @@ namespace dev
         using GetDataFn = HRESULT(__stdcall*)(void*, DWORD, void*, DWORD*, DWORD);
         GetStateFn g_getState = nullptr;
         bool g_on = false;
+        bool g_noReal = false;   // a test copy: the real keyboard and mouse are never read, only HoldKey's keys
         GetDataFn g_getData = nullptr;
         // tests: keys held down as if pressed (DIK scan codes), released at the given tick (0: until let go)
         DWORD g_heldUntil[256] = {};
@@ -64,7 +65,11 @@ namespace dev
 
         HRESULT __stdcall GetState(void* device, DWORD size, void* data)
         {
-            HRESULT hr = g_getState(device, size, data);
+            HRESULT hr = DI_OK;
+            if (g_noReal)
+                std::memset(data, 0, data ? size : 0);
+            else
+                hr = g_getState(device, size, data);
             if (Reacquire(device, hr))
                 hr = g_getState(device, size, data);
             if (g_on && SUCCEEDED(hr) && data && !OursInFront())
@@ -90,7 +95,11 @@ namespace dev
         HRESULT __stdcall GetData(void* device, DWORD size, void* data, DWORD* count, DWORD flags)
         {
             DWORD wanted = count ? *count : 0;
-            HRESULT hr = g_getData(device, size, data, count, flags);
+            HRESULT hr = DI_OK;
+            if (!g_noReal)
+                hr = g_getData(device, size, data, count, flags);
+            else if (count)
+                *count = 0;
             if (Reacquire(device, hr))
             {
                 if (count)
@@ -119,6 +128,12 @@ namespace dev
             }
             return hr;
         }
+
+        // a test copy never takes hold of a device (vtable slots 7 and 13): an exclusive mouse hides and traps the cursor
+        void* g_acquire = nullptr;
+        void* g_setLevel = nullptr;
+        HRESULT __stdcall NoAcquire(void*) { return DI_OK; }
+        HRESULT __stdcall NoLevel(void*, HWND, DWORD) { return DI_OK; }
 
         bool Patch(void** slot, void* ours, void** original)
         {
@@ -291,6 +306,12 @@ namespace dev
             HookInput();
     }
 
+    void SetNoRealInput()
+    {
+        g_noReal = true;
+        HookInput();
+    }
+
     void HoldKey(uint8_t scan, bool down, uint32_t forMs)
     {
         HookInput();
@@ -322,8 +343,11 @@ namespace dev
             void** vtbl = *reinterpret_cast<void***>(keyboard);
             bool ok = Patch(&vtbl[9], reinterpret_cast<void*>(&GetState), reinterpret_cast<void**>(&g_getState)) &&
                 Patch(&vtbl[10], reinterpret_cast<void*>(&GetData), reinterpret_cast<void**>(&g_getData));
+            if (ok && g_noReal)
+                ok = Patch(&vtbl[7], reinterpret_cast<void*>(&NoAcquire), &g_acquire) &&
+                    Patch(&vtbl[13], reinterpret_cast<void*>(&NoLevel), &g_setLevel);
             keyboard->Release();
-            LOG_INFO(ok ? "Focus input: on (keyboard and mouse only while this game is in front)"
+            LOG_INFO(ok && g_noReal ? "Focus input: the real keyboard and mouse are never read (test copy)" : ok ? "Focus input: on (keyboard and mouse only while this game is in front)"
                         : "Focus input: couldn't hook DirectInput");
         }
         di->Release();

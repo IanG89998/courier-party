@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "game/hook_code.h"
 #include "game/game.h"
 #include "game/addresses.h"
 #include "log.h"
@@ -54,9 +55,6 @@ namespace game
     uint32_t FloatArg(float f);
     float Number(Script* script, TESObjectREFR* ref);
 
-    uint8_t* HookStart(uintptr_t function, const uint8_t* expect, size_t length, const void* to);
-    uintptr_t HookCall(uintptr_t site, const void* to);
-
     bool LooksOntoBase(TESForm* base, const net::PlayerLooks& looks, int& shared);
 
     extern coop::GearLockers g_gearLockers;
@@ -105,6 +103,7 @@ namespace game
     extern Script* g_removeAllItems;
     extern Script* g_addAndEquip;
     extern Script* g_removeItem;
+    extern Script* g_equipOwn;
     extern Script* g_addItems;
     extern Script* g_alert;
     extern Script* g_restrain;
@@ -127,6 +126,7 @@ namespace game
     extern Script* g_playedIdle;
     extern Script* g_combatTarget;
     extern Script* g_forceTarget;
+    extern Script* g_senses;
     extern Script* g_update3D;
     extern Script* g_isLocked;
     extern Script* g_pileKind;
@@ -161,7 +161,9 @@ namespace game
     extern Script* g_onScreen;
     extern Script* g_chatAbove[kChatAboveSlots];
     extern Script* g_mark[kMarkSlots];
+    extern Script* g_healthBar[kMarkSlots];
     extern Script* g_questStage;
+    extern Script* g_baseEndurance;
     extern Script* g_tutorialTimer;
     extern Script* g_leaveTutorial;
     extern Script* g_activateBy;
@@ -173,6 +175,7 @@ namespace game
     extern Script* g_itemCount;
     extern Script* g_sitNearest;
     extern Script* g_reviveBar;
+    extern Script* g_recordingSign;
     extern Script* g_talkText[kTalkSlots];
     extern Script* g_talkPlace[kTalkSlots];
     extern Script* g_talkBack[kTalkSlots];
@@ -219,6 +222,7 @@ namespace game
     extern Script* g_modKillCount[2];
     extern Script* g_killByPlayer;
     extern std::vector<EnableChange> g_enables;
+    extern std::set<const Script*> g_ownQuestScripts;
     extern Script* g_placeItem;
     extern Script* g_itemCondition;
     extern Script* g_moveItem;
@@ -247,6 +251,7 @@ namespace game
     extern Script* g_noteInject;
     extern Script* g_noteShow;
     extern Script* g_pcAddNote;
+    extern Script* g_pcAddTopic;
     extern Script* g_pcRemoveNote;
     extern Script* g_pcAddImod;
     extern Script* g_pcRemoveImod;
@@ -267,5 +272,11 @@ namespace game
     extern Script* g_isMobile;
     extern Script* g_disable;
     extern std::vector<PendingHit> g_myHits;
+    extern std::vector<PendingHit> g_seenHits;   // every hit on anyone, for the recorder
     extern std::set<const Script*> g_ourScripts;
+
+    // a dialogue line's script is running now; LineStandIn: whose "player" means, in a friend's line run here
+    bool InLineScript();
+    TESObjectREFR* LineStandIn();
+    Script* ResultScript(void* info, bool onEnd);
 }

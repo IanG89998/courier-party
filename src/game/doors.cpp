@@ -2,11 +2,13 @@
 
 #include "game/doors.h"
 #include "game/far_interior.h"
+#include "game/second_world.h"
 
 #include "coop/clock.h"
 #include "coop/locks.h"
 #include "game/game.h"
 #include "game/locks.h"
+#include "game/pickpocket.h"
 #include "game/progress.h"
 #include "game/standins.h"
 #include "log.h"
@@ -45,9 +47,9 @@ namespace game
             if (now.open == 0)
                 return false;
             bool open = (want.flags & net::kDoorOpen) != 0, locked = (want.flags & net::kDoorLocked) != 0;
-            if (IsOpen(now.open) != open)
+            if (!now.leadsAway && IsOpen(now.open) != open)
                 SetDoorOpen(ref, open);
-            if (now.locked != locked)
+            if (now.locked != locked || (locked && now.lockLevel != want.lockLevel))
                 SetDoorLocked(ref, locked, want.lockLevel);
             const TESObjectREFR* player = Player();
             float away = player ? std::sqrt((ref->posX - player->posX) * (ref->posX - player->posX) +
@@ -147,6 +149,55 @@ namespace game
                 coop.NameOf(action.player).c_str(), theirs, looked, thief ? "" : "; their character isn't here");
     }
 
+    void Doors::Pickpocketed(coop::Coop& coop, const net::Pickpocket& m, const StandIns& standIns)
+    {
+        constexpr float kReach = 1000;   // as far as the two games may disagree on where they stand
+        TESObjectREFR* victim = LookupRef(m.ref);
+        TESObjectREFR* thief = standIns.Character(m.player);
+        coop::Pose at, from;
+        std::string who = coop.NameOf(m.player);
+        if (!victim || !IsActor(victim) || victim == Player() || standIns.IsStandIn(victim) || IsDead(victim) ||
+            IsTeammate(victim) || KnockedOut(victim) || !GetPose(victim, at) || !GetPose(thief, from) ||
+            at.space != from.space || std::hypot(at.x - from.x, at.y - from.y, at.z - from.z) > kReach)
+        {
+            LOG_INFO("Pickpocket: %s tried %08X's pocket in their game; nobody to react here", who.c_str(), m.ref);
+            if (m.planted)
+                coop.RefundItems(m.player, {m.planted, 1});
+            return;
+        }
+        if (m.planted)
+        {
+            bool done = PlantExplosive(thief, victim, m.planted);
+            if (!done)
+                coop.RefundItems(m.player, {m.planted, 1});
+            LOG_INFO("Pickpocket: %s planted %08X live on %s (%08X)%s", who.c_str(), m.planted, Name(victim), m.ref,
+                done ? "" : ": not possible here, given back");
+            return;
+        }
+        int today = GameDaysPassed();
+        auto last = m_caughtDay.find(m.player);
+        coop::PickpocketFacts f;
+        f.victimEvil = OwnerIsEvil(victim->baseForm);
+        f.stealingKarma = StealingKarma();
+        f.caught = m.caught;
+        f.caughtToday = last != m_caughtDay.end() && last->second == today;
+        coop::PickpocketOutcome out = coop::DecidePickpocket(f);
+        if (out.karma)
+            GiveKarma(out.karma);
+        if (out.crime)
+        {
+            MarkMinorCrime(victim);
+            m_caughtDay[m.player] = today;
+        }
+        if (out.warn)
+            WarnThief(victim, thief);
+        if (out.attack)
+            AttackThief(victim, thief);
+        LOG_INFO("Pickpocket: %s tried %s's (%08X) pocket: %d karma; %s", who.c_str(), Name(victim), m.ref, out.karma,
+            !out.crime ? "unnoticed" : out.warn ? "caught, a crime marked and a warning" :
+            "caught again today, they attack");
+    }
+
     // A friend's door use: only opening and closing is theirs, at the door, and only while it is unlocked here
     void Doors::DecideUse(coop::Coop& coop, const coop::Coop::DoorUseFrom& use)
     {
@@ -229,6 +280,8 @@ namespace game
             // a pick or key opens the lock here before the door use that opens the door is looked at
             for (const net::LockAction& action : coop.TakeLockActions())
                 DecideLock(coop, action, standIns);
+            for (const net::Pickpocket& m : coop.TakePickpockets())
+                Pickpocketed(coop, m, standIns);
             for (const coop::Coop::DoorUseFrom& use : coop.TakeDoorUses())
                 DecideUse(coop, use);
         }
@@ -240,7 +293,7 @@ namespace game
         if (!player || !player->parentCell)
             return;
 
-        if (player->parentCell != m_cell || coop::IsDue(now, m_nextList) || (host && FarInteriorsChanged() != m_farSeen))
+        if (player->parentCell != m_cell || coop::IsDue(now, m_nextList) || (host && FarInteriorsChanged() + SecondWorldChanged() != m_farSeen))
         {
             LARGE_INTEGER start;
             QueryPerformanceCounter(&start);
@@ -248,7 +301,7 @@ namespace game
             DoorsNear(doors, LoadedReach(), host);
             ContainersNear(boxes, LoadedReach(), host);
             TerminalsNear(terminals, LoadedReach(), host);
-            m_farSeen = FarInteriorsChanged();
+            m_farSeen = FarInteriorsChanged() + SecondWorldChanged();
             m_refs.clear();
             for (TESObjectREFR* d : doors)
                 m_refs.push_back(RefId(d));
@@ -274,9 +327,8 @@ namespace game
             if (info.open == 0 || !net::IsDoorRef(id))
                 continue;
             coop::LocalDoor d;
-            d.state.ref = id;
-            d.state.flags = (IsOpen(info.open) ? net::kDoorOpen : 0) | (info.locked ? net::kDoorLocked : 0);
-            d.state.lockLevel = static_cast<uint8_t>(info.lockLevel);
+            d.state = coop::SharedDoor(id, IsOpen(info.open), info.leadsAway, info.locked,
+                static_cast<uint8_t>(info.lockLevel));
             float dx = ref->posX - player->posX, dy = ref->posY - player->posY, dz = ref->posZ - player->posZ;
             d.nearMe = dx * dx + dy * dy + dz * dz < kMyReach * kMyReach;
             local.push_back(d);

@@ -1,9 +1,17 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "crash.h"
+#include "game/cell_lock.h"
 
+#include "coop/recorder.h"
+#include "game/child_finished.h"
+#include "game/heap_guard.h"
+#include "game/physics_guard.h"
 #include "game/game.h"
+#include "game/hook_code.h"
+#include "game/internal.h"
 #include "log.h"
+#include "video.h"
 
 #include <atomic>
 #include <crtdbg.h>
@@ -222,6 +230,25 @@ namespace
         }
     }
 
+#ifdef NVCOOP_LAB
+    void LogFreed(const CONTEXT* c)
+    {
+        uint32_t values[6 + 256] = {c->Ecx, c->Esi, c->Edi, c->Ebx, c->Eax, c->Edx};
+        int n = 6;
+        uintptr_t end = StackEnd(c->Esp, 0x400);
+        __try
+        {
+            for (uintptr_t p = c->Esp; p + 4 <= end && n < 6 + 256; p += 4)
+                values[n++] = *reinterpret_cast<const uint32_t*>(p);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+        game::LogFreedPhysics(values, n);
+        game::LogFreedHeap(values, n);
+    }
+#endif
+
     void LogStackRefs(const CONTEXT* c)
     {
         auto image = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
@@ -299,6 +326,7 @@ namespace
                     static_cast<LPCSTR>(address), &module))
                 GetModuleFileNameA(module, moduleName, MAX_PATH);
             auto offset = reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module);
+            VideoGameCrashed();
             LOG_ERROR("CRASH: code %08lX at %p (%s + %lX)", info->ExceptionRecord->ExceptionCode, address,
                 moduleName, static_cast<unsigned long>(offset));
             const EXCEPTION_RECORD* e = info->ExceptionRecord;
@@ -312,6 +340,12 @@ namespace
             char menus[96];
             game::OpenMenus(menus, sizeof(menus));
             LOG_ERROR("Menus open: %s", menus[0] ? menus : "none");
+#ifdef NVCOOP_LAB
+            LOG_ERROR("Lab: %s", game::LabChildren().c_str());   // how often loading threads had met by now
+            LogFreed(info->ContextRecord);
+#endif
+            rec::Row("crash", rec::Fields().Num("code", info->ExceptionRecord->ExceptionCode));
+            rec::Flush();
             WriteDump(info);
         }
         return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
@@ -374,6 +408,7 @@ namespace
 {
     std::atomic<DWORD> g_lastBeat{0};
     std::atomic<bool> g_watchFrames{false};
+    std::atomic<unsigned> g_largestFreeMb{0};
     HANDLE g_gameThread = nullptr;
 
     DWORD WINAPI FreezeWatch(void*)
@@ -391,6 +426,9 @@ namespace
             }
             if (reported || reports >= 5)
                 continue;
+            std::unique_lock<std::mutex> holding(game::HoldingThreads(), std::try_to_lock);
+            if (!holding)
+                continue;
             reported = true;
             ++reports;
             CONTEXT c = {};
@@ -403,6 +441,7 @@ namespace
             if (got)
                 n = ScanStack(c.Esp, found, 32);
             ResumeThread(g_gameThread);
+            holding.unlock();
             if (!got)
                 continue;
             char at[96];
@@ -421,8 +460,43 @@ namespace
                     line.clear();
                 }
             }
+#ifdef NVCOOP_LAB
+            game::LabCellLocksFrozen();
+#endif
         }
     }
+}
+
+uint32_t FrozenMs()
+{
+    return g_watchFrames.load() ? GetTickCount() - g_lastBeat.load() : 0;
+}
+
+unsigned LargestFreeMb()
+{
+    SIZE_T largest = 0;
+    MEMORY_BASIC_INFORMATION m;
+    for (uintptr_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m));)
+    {
+        if (m.State == MEM_FREE && m.RegionSize > largest)
+            largest = m.RegionSize;
+        uintptr_t next = reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize;
+        if (next <= at)
+            break;
+        at = next;
+    }
+    g_largestFreeMb.store(static_cast<unsigned>(largest >> 20));
+    return static_cast<unsigned>(largest >> 20);
+}
+
+unsigned LastLargestFreeMb()
+{
+    return g_largestFreeMb.load();
+}
+
+void StopFreezeWatch()
+{
+    g_watchFrames.store(false);
 }
 
 void FreezeBeat(bool watch)
@@ -437,6 +511,76 @@ void FreezeBeat(bool watch)
     }
     g_lastBeat.store(GetTickCount());
     g_watchFrames.store(watch);
+}
+
+namespace
+{
+    // The game's C runtime ends the game from a Windows message box, "Runtime Error! R6025 pure virtual function call"
+    // for one, and so does a graphics card that can't start. No exception comes of it, so nothing was in the log. If
+    // another thread than the main one shows the box, the game even goes on behind it until something waits for that
+    // thread. The text and the stack go into the log, with a crash dump. In play the box then comes up as it always
+    // did; a test game has nobody to press OK, so it ends there and counts as crashed.
+    using BoxA = int(WINAPI*)(HWND, LPCSTR, LPCSTR, UINT);
+    using BoxW = int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT);
+    BoxA g_boxA = nullptr;   // Windows' own
+    BoxW g_boxW = nullptr;
+
+    void SawBox(const char* text, const char* caption)
+    {
+        if (std::strcmp(caption, "NVCoop") == 0)   // our own (second_copy.cpp)
+            return;
+        std::string line = text;
+        for (char& c : line)
+            if (c == '\r' || c == '\n')
+                c = ' ';
+        static LONG s_boxes = 0;
+        if (InterlockedIncrement(&s_boxes) > 5)
+            return;
+        LOG_ERROR("CRASH: the message box \"%s\" came up on thread %lu%s: %s", caption, GetCurrentThreadId(),
+            g_gameThread && GetThreadId(g_gameThread) == GetCurrentThreadId() ? " (the game's main thread)" : "",
+            line.c_str());
+        CONTEXT c = {};
+        RtlCaptureContext(&c);
+        LogStack(&c);
+        DumpHere(true);
+#ifdef NVCOOP_LAB
+        Log::Flush();
+        TerminateProcess(GetCurrentProcess(), 0xE0C00001);
+#endif
+    }
+
+    int WINAPI OnBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type)
+    {
+        SawBox(text ? text : "", caption ? caption : "Error");
+        return g_boxA(owner, text, caption, type);
+    }
+
+    int WINAPI OnBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type)
+    {
+        char t[1024] = "", c[128] = "Error";
+        if (text && !WideCharToMultiByte(CP_UTF8, 0, text, -1, t, sizeof(t), nullptr, nullptr))
+            t[sizeof(t) - 1] = 0;
+        if (caption && !WideCharToMultiByte(CP_UTF8, 0, caption, -1, c, sizeof(c), nullptr, nullptr))
+            c[sizeof(c) - 1] = 0;
+        SawBox(t, c);
+        return g_boxW(owner, text, caption, type);
+    }
+
+    void WatchErrorBoxes()
+    {
+        static const uint8_t kStart[] = {0x8B, 0xFF, 0x55, 0x8B, 0xEC};   // mov edi,edi; push ebp; mov ebp,esp
+        HMODULE user = GetModuleHandleA("user32.dll");
+        auto hook = [&](const char* name, const void* to, auto& original) {
+            auto at = user ? reinterpret_cast<uintptr_t>(GetProcAddress(user, name)) : 0;
+            if (at)
+                game::HookStart(at, kStart, sizeof(kStart), to, original);
+        };
+        hook("MessageBoxA", reinterpret_cast<const void*>(&OnBoxA), g_boxA);
+        hook("MessageBoxW", reinterpret_cast<const void*>(&OnBoxW), g_boxW);
+        if (!g_boxA || !g_boxW)
+            LOG_WARN("Error boxes: Windows' message box isn't as expected (%s); the text of one may be missing in this log",
+                g_boxA ? "W" : g_boxW ? "A" : "A and W");
+    }
 }
 
 void InstallCrashReporter()
@@ -455,6 +599,7 @@ void InstallCrashReporter()
 #ifdef _DEBUG
     _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, OnRuntimeReport);
 #endif
+    WatchErrorBoxes();
     std::signal(SIGABRT, OnAbort);
     std::set_terminate(OnTerminate);
     _set_invalid_parameter_handler(OnInvalidParameter);

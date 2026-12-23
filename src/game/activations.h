@@ -7,6 +7,7 @@
 #include "coop/locks.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@ namespace game
         coop::Coop* m_coop = nullptr;
         Progress* m_progress = nullptr;
         std::vector<std::string> m_loadOrder;
+        std::map<uint32_t, uint32_t> m_ownUses;   // when we used what
         bool m_keeping = false, m_sendingQuestCommands = false;
         coop::QuestCommandGate m_questGate;
         uint32_t m_used = 0, m_replayed = 0, m_refused = 0, m_questRun = 0, m_nextLog = 0;

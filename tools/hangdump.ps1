@@ -1,12 +1,12 @@
 # A full memory dump of a game that hangs (FalloutNV.exe), written by 32-bit PowerShell so it's an ordinary 32-bit
 # dump that tools/dmp.py reads. Writes NVCoop-crash-hang-<time>.dmp into the folder given (laptop.py fetch copies
 # NVCoop-crash-*.dmp). Usage: powershell -File hangdump.ps1 "<game folder>"   (laptop.py hangdump runs it there)
-param([string]$Folder)
+param([string]$Folder, [int]$Id = 0)   # -Id: that game, when several run
 if ([IntPtr]::Size -ne 4) {
-    & "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath $Folder
+    & "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath $Folder -Id $Id
     exit $LASTEXITCODE
 }
-$p = Get-Process FalloutNV -ErrorAction SilentlyContinue | Select-Object -First 1
+$p = Get-Process FalloutNV -ErrorAction SilentlyContinue | Where-Object { -not $Id -or $_.Id -eq $Id } | Select-Object -First 1
 if (-not $p) { 'no FalloutNV running'; exit 1 }
 Add-Type @"
 using System; using System.Runtime.InteropServices;

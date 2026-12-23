@@ -17,11 +17,18 @@ namespace game
     int FarInteriorState(uint32_t cellId, bool& hidden, std::vector<uint32_t>& actors);
     bool ShowFarInterior(uint32_t cellId, bool show);
     void LetGoOfFarInteriors();
+    void ForgetFarInterior(void* cell, const char* how);   // the game unloads or frees it
     bool IsInteriorPlace(uint32_t space);
     bool IsFarInterior(uint32_t space);
     std::vector<const TESObjectCELL*> FarInteriorCells();
     uint32_t FarInteriorsChanged();
-    void UpdateFarInteriors(bool hosting, const std::vector<coop::FriendPlace>& friends, uint32_t usedMb, uint32_t now);
+    // cellsRefused: a far cell was refused for memory; false: an interior a friend is in was
+    bool UpdateFarInteriors(bool hosting, const std::vector<coop::FriendPlace>& friends, coop::Room room, uint32_t now,
+        bool cellsRefused);
+#ifdef NVCOOP_LAB
+    void LabInteriorBuffer(bool on);   // off: an interior of ours stays in the game's buffer, as before 2026-12-23
+    void LabFarInteriorWait(uint32_t ms);   // the host's game starts running a friend's interior this much later
+#endif
     bool InstallFarInteriorGuard();
     bool InstallEnterGuard();
     std::string FootstepStats();

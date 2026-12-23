@@ -78,6 +78,7 @@ namespace net
 
         std::mutex g_enetMutex;
         int g_enetUsers = 0;
+        std::atomic<bool> g_loopbackOnly{false};
 
         bool EnetAcquire()
         {
@@ -98,6 +99,8 @@ namespace net
         PeerId IdOf(ENetPeer* p) { return static_cast<PeerId>(reinterpret_cast<uintptr_t>(p->data)); }
     }
 
+    void SetLoopbackOnly(bool on) { g_loopbackOnly = on; }
+
     Session::Session() = default;
     Session::~Session() { Stop(); }
 
@@ -106,7 +109,7 @@ namespace net
         if (Running() || !EnetAcquire())
             return false;
         ENetAddress address{};
-        address.host = ENET_HOST_ANY;
+        address.host = g_loopbackOnly ? ENET_HOST_TO_NET_32(INADDR_LOOPBACK) : ENET_HOST_ANY;
         address.port = port;
         m_host = enet_host_create(&address, maxPeers, kChannelCount, 0, 0);
         if (!m_host)
@@ -133,7 +136,9 @@ namespace net
             EnetRelease();
             return false;
         }
-        m_host = enet_host_create(nullptr, 1, kChannelCount, 0, 0);
+        ENetAddress loopback{};
+        loopback.host = ENET_HOST_TO_NET_32(INADDR_LOOPBACK);
+        m_host = enet_host_create(g_loopbackOnly ? &loopback : nullptr, 1, kChannelCount, 0, 0);
         if (m_host)
             LimitHost(m_host);
         ENetPeer* peer = m_host ? enet_host_connect(m_host, &address, kChannelCount, 0) : nullptr;
@@ -227,6 +232,32 @@ namespace net
         m_events.push_back(std::move(e));
     }
 
+#ifdef NVCOOP_LAB
+    namespace
+    {
+        std::atomic<size_t> g_queued{0}, g_queuedMost{0};
+        void NoteSendQueue(const ENetHost* host)
+        {
+            static thread_local uint32_t s_next = 0;
+            uint32_t now = GetTickCount();
+            if (static_cast<int32_t>(now - s_next) < 0)
+                return;
+            s_next = now + 200;
+            size_t bytes = 0;
+            for (size_t i = 0; i < host->peerCount; ++i)
+                for (ENetList* list : {&host->peers[i].outgoingCommands, &host->peers[i].outgoingSendReliableCommands,
+                         &host->peers[i].sentReliableCommands})
+                    for (ENetListIterator at = enet_list_begin(list); at != enet_list_end(list); at = enet_list_next(at))
+                        bytes += reinterpret_cast<const ENetOutgoingCommand*>(at)->fragmentLength;
+            g_queued = bytes;
+            if (bytes > g_queuedMost)
+                g_queuedMost = bytes;
+        }
+    }
+
+    SendQueue LabSendQueue() { return {g_queued, g_queuedMost}; }
+#endif
+
     void Session::Run()
     {
         std::unordered_map<PeerId, ENetPeer*> peers;
@@ -302,6 +333,9 @@ namespace net
             for (Command c; outQueue.Pop(GetTickCount64(), c);)
                 send(c);
 
+#ifdef NVCOOP_LAB
+            NoteSendQueue(m_host);
+#endif
             ENetEvent ev;
             int wait = 2;
             while (enet_host_service(m_host, &ev, wait) > 0)

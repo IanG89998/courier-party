@@ -38,11 +38,13 @@ namespace game
         }
     }
 
-    void Puppet::Start(std::string who, uint32_t statsEveryMs)
+    void Puppet::Start(std::string who, uint32_t statsEveryMs, bool keepFloor, bool held)
     {
         *this = Puppet();
         m_who = std::move(who);
         m_statsEveryMs = statsEveryMs;
+        m_held = held;
+        m_keepFloor = keepFloor;
     }
 
     void Puppet::Release(TESObjectREFR* actor)
@@ -56,7 +58,8 @@ namespace game
         m_speedMult = 100;
     }
 
-    void Puppet::Update(TESObjectREFR* actor, const coop::Pose& want, uint32_t now, const coop::Pose* latest)
+    void Puppet::Update(TESObjectREFR* actor, const coop::Pose& want, uint32_t now, const coop::Pose* latest,
+        const coop::Pose* player)
     {
         coop::Pose at;
         if (!actor || !GetPose(actor, at))
@@ -75,6 +78,30 @@ namespace game
         const coop::Pose& doing = latest && latest->space == at.space ? *latest : want;
         uint32_t theirs = (doing.moves & kCopiedFlags) | ((doing.flags & coop::Pose::kSneaking) ? coop::moves::kSneaking : 0);
         coop::Steer::Input in{at.x, at.y, want.x, want.y, m_wantVx, m_wantVy, want.heading, theirs};
+        coop::Trail::Aim aim{};
+        bool follow = false;
+        if (m_keepFloor)
+        {
+            const coop::Pose& real = player ? *player : want;
+            if (real.space != m_trailSpace)
+                m_trail.Clear();
+            m_trailSpace = real.space;
+            m_trail.Player(real.x, real.y, real.z);
+            follow = m_trail.Follow(at.x, at.y, at.z, aim);
+        }
+        float heading = want.heading;
+        if (m_keepFloor)
+            heading = m_trail.Heading(want.heading, m_wantVx, m_wantVy, follow ? &aim : nullptr,
+                (doing.flags & coop::Pose::kWeaponOut) != 0, now);
+        in.heading = heading;
+        if (follow)
+        {
+            float pace = std::sqrt(m_wantVx * m_wantVx + m_wantVy * m_wantVy);
+            in.wantX = at.x + aim.x * aim.left;
+            in.wantY = at.y + aim.y * aim.left;
+            in.wantVx = aim.x * pace;
+            in.wantVy = aim.y * pace;
+        }
         uint32_t flags = m_steer.Flags(in);
         if (m_steer.Moving() != m_wasMoving || (m_steer.Moving() && m_steer.Running() != m_wasRunning))
             ++m_gaitChanges;
@@ -94,6 +121,8 @@ namespace game
         {
             const coop::Pose& target = latest && latest->space == at.space ? *latest : want;
             float along = ((target.x - at.x) * m_wantVx + (target.y - at.y) * m_wantVy) / speed;
+            if (follow)
+                along = (std::max)(along, aim.left);   // round a bend its player is ahead, not behind it
             int catchUp = 100 + static_cast<int>(along / speed * kSpeedPerSecondBehind);
             catchUp = catchUp < kSpeedMultMin ? kSpeedMultMin : catchUp > kSpeedMultMax ? kSpeedMultMax : catchUp;
             mult = base * catchUp / 100;
@@ -154,19 +183,28 @@ namespace game
         }
         m_jumping = jumping;
         UpdateWeaponOut(actor, (doing.flags & coop::Pose::kWeaponOut) != 0, now);
-        if (std::fabs(AngleDiff(at.heading, want.heading)) > kTurnAtLeast)
-            Turn(actor, want.heading);
+        if (std::fabs(AngleDiff(at.heading, heading)) > kTurnAtLeast)
+            Turn(actor, heading);
 
         float dx = at.x - want.x, dy = at.y - want.y;
         float error = std::sqrt(dx * dx + dy * dy);
         m_errorSum += error;
         m_errorMax = error > m_errorMax ? error : m_errorMax;
+        m_heightMax = (std::max)(m_heightMax, std::fabs(at.z - want.z));
         ++m_frames;
         if (error > kPutBackDistance && now - m_putBackAt >= kPutBackPauseMs)
         {
             m_putBackAt = now;
             Move(actor, want);
             ++m_snaps;
+        }
+        else if (m_keepFloor && m_floor.PutBack(at.z, want.z, error, now))
+        {
+            LOG_INFO("%s: on another floor (%.0f units %s its player, %.0f away across the ground); put back",
+                m_who.c_str(), std::fabs(at.z - want.z), at.z < want.z ? "below" : "above", error);
+            m_putBackAt = now;
+            Move(actor, want);
+            ++m_floorSnaps;
         }
         LogStats(now);
     }
@@ -221,7 +259,8 @@ namespace game
         {
             uint32_t ai = 0;
             AiStateBits(actor, ai);
-            LOG_INFO("%s: its weapon is %s but should be %s; telling it again (action %d, idle %08X, AI bits %u)",
+            if (!m_held)
+                LOG_INFO("%s: its weapon is %s but should be %s; telling it again (action %d, idle %08X, AI bits %u)",
                 m_who.c_str(), out ? "out" : "away", want ? "out" : "away", AnimAction(actor), PlayedIdle(actor), ai);
             if (want && InScriptAnimation(actor))
                 StopIdle(actor);
@@ -264,8 +303,10 @@ namespace game
         m_nextStats = now + m_statsEveryMs;
         if (first || m_frames == 0)
             return;
-        LOG_INFO("%s: off by %.0f on average (most %.0f) units; put back %u times; jumped %u times; legs took %u ms "
-            "on average (most %u) for %u changes", m_who.c_str(), m_errorSum / m_frames, m_errorMax, m_snaps, m_jumps,
+        LOG_INFO("%s: off by %.0f on average (most %.0f) units, most %.0f in height; put back %u times, "
+            "%u for height; jumped %u times; legs took %u ms "
+            "on average (most %u) for %u changes", m_who.c_str(), m_errorSum / m_frames, m_errorMax, m_heightMax, m_snaps,
+            m_floorSnaps, m_jumps,
             m_lagCount ? m_lagSum / m_lagCount : 0, m_lagMax, m_lagCount);
         LOG_INFO("%s: %u ms behind their newest position on average (most %u) while moving; gait changed %u times; "
             "speed set %u times (now %d%%)", m_who.c_str(), m_behindCount ? m_behindSum / m_behindCount : 0, m_behindMax,
@@ -273,8 +314,8 @@ namespace game
         if (m_switchedOff || m_replaced || m_ignored)
             LOG_INFO("%s: its AI switched our legs off %u times, replaced our moves %u times, and the game didn't "
                 "use them %u times, in %u frames", m_who.c_str(), m_switchedOff, m_replaced, m_ignored, m_checked);
-        m_errorSum = m_errorMax = 0;
-        m_frames = m_snaps = m_lagMax = m_lagCount = m_lagSum = m_jumps = 0;
+        m_errorSum = m_errorMax = m_heightMax = 0;
+        m_frames = m_snaps = m_floorSnaps = m_lagMax = m_lagCount = m_lagSum = m_jumps = 0;
         m_checked = m_switchedOff = m_replaced = m_ignored = 0;
         m_behindSum = m_behindMax = m_behindCount = m_gaitChanges = m_speedChanges = 0;
     }

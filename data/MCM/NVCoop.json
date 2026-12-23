@@ -311,6 +311,18 @@
 						}
 					]
 				},
+				"26": {
+					"title": "Friend Health Bars",
+					"type": 5,
+					"enable": 1,
+					"mouse": "A bar over each friend with the health they have left. It turns red below a quarter",
+					"vars": [
+						{
+							"configINI": "Settings:bFriendHealth",
+							"default": 1
+						}
+					]
+				},
 				"24": {
 					"title": "Field of View",
 					"type": 2,
@@ -329,12 +341,12 @@
 						"valueMax": 120
 					}
 				},
-				"26": {
+				"27": {
 					"title": "Joining by IP",
 					"enable": 1,
 					"type": 0
 				},
-				"27": {
+				"28": {
 					"title": "Show My Address",
 					"type": 5,
 					"enable": 1,
@@ -346,12 +358,12 @@
 						}
 					]
 				},
-				"28": {
+				"29": {
 					"title": "Co-op Settings (the host's count for everyone)",
 					"enable": 1,
 					"type": 0
 				},
-				"29": {
+				"30": {
 					"title": "Co-op Balanced",
 					"type": 5,
 					"enable": 1,
@@ -363,7 +375,7 @@
 						}
 					]
 				},
-				"30": {
+				"31": {
 					"title": "Friendly Fire",
 					"type": 5,
 					"enable": 1,
@@ -375,7 +387,7 @@
 						}
 					]
 				},
-				"31": {
+				"32": {
 					"title": "Areas Around Far Friends",
 					"type": 5,
 					"enable": 1,
@@ -1010,6 +1022,53 @@
 						"Off",
 						"HUD colour",
 						"Own colours"
+					]
+				}
+			}
+		},
+		"4": {
+			"listTitle": "Mark This",
+			"pageTitle": "Mark This",
+			"columns": 1,
+			"enable": 1,
+			"options": {
+				"1": {
+					"title": "Mark Key On",
+					"type": 5,
+					"enable": 1,
+					"mouse": "One press saves the last 3 minutes of co-op logs on both PCs, to look at later. They stay on your PCs",
+					"vars": [
+						{
+							"configINI": "Settings:bMarks",
+							"default": 1
+						}
+					]
+				},
+				"2": {
+					"title": "Mark Key",
+					"type": 3,
+					"enable": 1,
+					"mouse": "The key that marks this moment. The chat key right after it adds a note",
+					"vars": [
+						{
+							"configINI": "Settings:iMarkKey",
+							"default": 66
+						}
+					],
+					"keybind": {
+						"type": 0
+					}
+				},
+				"3": {
+					"title": "Record My Game's Picture",
+					"type": 5,
+					"enable": 1,
+					"mouse": "Marks also keep the last 3 minutes of this game's window as video, without sound. Chat and names on screen are in it. It stays on this PC",
+					"vars": [
+						{
+							"configINI": "Settings:bVideo",
+							"default": 0
+						}
 					]
 				}
 			}

@@ -72,6 +72,7 @@ namespace game
         Script* g_removeAllItems = nullptr;
         Script* g_addAndEquip = nullptr;
         Script* g_removeItem = nullptr;
+        Script* g_equipOwn = nullptr;
         Script* g_addItems = nullptr;
         Script* g_alert = nullptr;
         Script* g_restrain = nullptr;
@@ -95,6 +96,7 @@ namespace game
         Script* g_playedIdle = nullptr;
         Script* g_combatTarget = nullptr;
         Script* g_forceTarget = nullptr;
+        Script* g_senses = nullptr;
         Script* g_update3D = nullptr;
         Script* g_isLocked = nullptr;
         Script* g_pileKind = nullptr;
@@ -129,6 +131,7 @@ namespace game
         Script* g_onScreen = nullptr;
         Script* g_chatAbove[kChatAboveSlots] = {};
         Script* g_mark[kMarkSlots] = {};
+        Script* g_healthBar[kMarkSlots] = {};
         Script* g_questStage = nullptr;
         Script* g_tutorialTimer = nullptr;
         Script* g_leaveTutorial = nullptr;
@@ -141,6 +144,7 @@ namespace game
         Script* g_itemCount = nullptr;
         Script* g_sitNearest = nullptr;
         Script* g_reviveBar = nullptr;
+        Script* g_recordingSign = nullptr;
         Script* g_talkText[kTalkSlots] = {};
         Script* g_talkPlace[kTalkSlots] = {};
         Script* g_talkBack[kTalkSlots] = {};
@@ -214,6 +218,7 @@ namespace game
         Script* g_pcTake[2][6] = {};
         Script* g_pcGive[2][6] = {};
         Script* g_sneak = nullptr;
+        Script* g_baseEndurance = nullptr;
         Script* g_rewardAdd = nullptr;
         Script* g_rewardFlag = nullptr;
         Script* g_rewardMark = nullptr;
@@ -227,6 +232,7 @@ namespace game
         Script* g_noteInject = nullptr;
         Script* g_noteShow = nullptr;
         Script* g_pcAddNote = nullptr;
+        Script* g_pcAddTopic = nullptr;
         Script* g_pcRemoveNote = nullptr;
         Script* g_pcAddImod = nullptr;
         Script* g_pcRemoveImod = nullptr;
@@ -248,6 +254,7 @@ namespace game
         Script* g_disable = nullptr;
 
         std::vector<PendingHit> g_myHits;
+        std::vector<PendingHit> g_seenHits;
         constexpr size_t kMaxPendingHits = 64;
 
         std::set<const Script*> g_ourScripts;
@@ -287,7 +294,12 @@ namespace game
             auto** args = static_cast<void**>(parameters);
             auto* victim = static_cast<TESObjectREFR*>(args[0]);
             auto* attacker = static_cast<TESForm*>(args[1]);
-            if (!g_compiled || !IsActor(victim) || g_myHits.size() >= kMaxPendingHits)
+            if (!g_compiled || !IsActor(victim))
+                return;
+            if (g_seenHits.size() < kMaxPendingHits && std::none_of(g_seenHits.begin(), g_seenHits.end(),
+                [&](const PendingHit& p) { return p.refId == victim->refID; }))
+                g_seenHits.push_back({victim->refID, attacker ? attacker->refID : 0, Health(victim)});
+            if (g_myHits.size() >= kMaxPendingHits)
                 return;
             if (victim == Player())
             {
@@ -545,6 +557,13 @@ namespace game
             "ref rItem\n"
             "Begin Function {rItem}\n"
             "  RemoveItem rItem 1 1\n"
+            "End\n");
+        g_equipOwn = Compile("equip own",
+            "ref rItem\n"
+            "Begin Function {rItem}\n"
+            "  if GetItemCount rItem > 0\n"
+            "    EquipItem rItem 0 1\n"
+            "  endif\n"
             "End\n");
         g_remove = Compile("remove",
             "Begin Function {}\n"
@@ -836,9 +855,14 @@ namespace game
                 "float fY\n"
                 "int iShow\n"
                 "int iRed\n"
-                "Begin Function {sName, fX, fY, iShow, iRed}\n"
+                "int iBar\n"
+                "Begin Function {sName, fX, fY, iShow, iRed, iBar}\n"
                 "  if iShow == 2\n"
-                "    SetUIStringEx \"" + path + "/string\" \"%z%rv\" sName\n"
+                "    if iBar\n"   // the health bar is where the v would be
+                "      SetUIStringEx \"" + path + "/string\" \"%z\" sName\n"
+                "    else\n"
+                "      SetUIStringEx \"" + path + "/string\" \"%z%rv\" sName\n"
+                "    endif\n"
                 "    if iRed\n"
                 "      SetUIFloat \"" + path + "/systemcolor\" 0\n"
                 "      SetUIFloat \"" + path + "/red\" 255\n"
@@ -853,6 +877,38 @@ namespace game
                 "    SetUIFloat \"" + path + "/user1\" fY\n"
                 "  endif\n"
                 "  SetUIFloat \"" + path + "/visible\" iShow\n"
+                "End\n");
+        }
+        for (int slot = 0; slot < kMarkSlots; ++slot)
+        {
+            std::string back = "HUDMainMenu/NVCoopHealthBack" + std::to_string(slot);
+            std::string fill = "HUDMainMenu/NVCoopHealth" + std::to_string(slot);
+            g_healthBar[slot] = Compile("friend health bar",
+                "float fX\n"
+                "float fY\n"
+                "int iShow\n"
+                "int iFill\n"
+                "int iRed\n"
+                "Begin Function {fX, fY, iShow, iFill, iRed}\n"
+                "  if iShow == 2\n"
+                "    SetUIFloat \"" + fill + "/width\" iFill\n"
+                "    if iRed\n"
+                "      SetUIFloat \"" + fill + "/systemcolor\" 0\n"
+                "      SetUIFloat \"" + fill + "/red\" 255\n"
+                "      SetUIFloat \"" + fill + "/green\" 60\n"
+                "      SetUIFloat \"" + fill + "/blue\" 40\n"
+                "    else\n"
+                "      SetUIFloat \"" + fill + "/systemcolor\" 1\n"
+                "    endif\n"
+                "  endif\n"
+                "  if iShow\n"
+                "    SetUIFloat \"" + back + "/user0\" fX\n"
+                "    SetUIFloat \"" + back + "/user1\" fY\n"
+                "    SetUIFloat \"" + fill + "/user0\" fX\n"
+                "    SetUIFloat \"" + fill + "/user1\" fY\n"
+                "  endif\n"
+                "  SetUIFloat \"" + back + "/visible\" iShow\n"
+                "  SetUIFloat \"" + fill + "/visible\" iShow\n"
                 "End\n");
         }
         for (int slot = 0; slot < kChatAboveSlots; ++slot)
@@ -1013,6 +1069,11 @@ namespace game
             "float fAlpha\n"
             "Begin Function {fAlpha}\n"
             "  SetActorAlpha fAlpha\n"
+            "End\n");
+        g_recordingSign = Compile("recording sign",
+            "int iShow\n"
+            "Begin Function {iShow}\n"
+            "  SetUIFloat \"HUDMainMenu/NVCoopRec/visible\" iShow\n"
             "End\n");
         g_reviveBar = Compile("revive bar",
             "string_var sText\n"
@@ -1390,6 +1451,11 @@ namespace game
             "  endif\n"
             "End\n");
 
+        g_senses = Compile("senses",
+            "ref rWho\n"
+            "Begin Function {rWho}\n"
+            "  SetFunctionValue (GetLOS rWho != 0) + (GetDetected rWho != 0) * 2\n"
+            "End\n");
         g_aiState = Compile("AI state",
             "int iBits\n"
             "Begin Function {}\n"
@@ -1857,6 +1923,12 @@ namespace game
             "  set fV to GetActorValue Sneak\n"
             "  SetFunctionValue fV\n"
             "End\n");
+        g_baseEndurance = Compile("base endurance",
+            "float fV\n"
+            "Begin Function {}\n"
+            "  set fV to GetBaseActorValue Endurance\n"
+            "  SetFunctionValue fV\n"
+            "End\n");
         g_pcEquip = Compile("pc equip",
             "ref rItem\n"
             "int iA\n"
@@ -1944,6 +2016,11 @@ namespace game
             "ref rNote\n"
             "Begin Function {rNote}\n"
             "  AddNote rNote\n"
+            "End\n");
+        g_pcAddTopic = Compile("pc add topic",
+            "ref rTopic\n"
+            "Begin Function {rTopic}\n"
+            "  AddTopic rTopic\n"
             "End\n");
         g_pcRemoveNote = Compile("pc remove note",
             "ref rNote\n"
@@ -2119,6 +2196,41 @@ namespace game
         if (g_console->version >= 3 && g_console->RunScriptLine2)
             return g_console->RunScriptLine2(line, on, false);
         return g_console->RunScriptLine(line, on);
+    }
+
+#ifdef NVCOOP_LAB
+    void LabRunScripts(int ms)
+    {
+        static Script* s_tiny = nullptr;
+        if (!g_scripts)
+            return;
+        if (!s_tiny)
+        {
+            s_tiny = g_scripts->CompileScript("int n\nBegin Function {}\n  set n to 1\nEnd\n");
+            if (!s_tiny)
+                return;
+            g_ourScripts.insert(s_tiny);
+        }
+        for (ULONGLONG end = GetTickCount64() + ms; GetTickCount64() < end;)
+        {
+            NVSEArrayVarInterface::Element result;
+            g_scripts->CallFunction(s_tiny, Player(), nullptr, &result, 0);
+        }
+    }
+#endif
+
+    int WouldAttack(TESObjectREFR* npc, TESObjectREFR* target)
+    {
+        static Script* ask = nullptr;
+        if (!g_scripts || !npc || !target)
+            return -1;
+        if (!ask && (ask = g_scripts->CompileScript("ref rT\nfloat fV\nBegin Function {rT}\n"
+                "  set fV to GetShouldAttack rT\n  SetFunctionValue fV\nEnd\n")) != nullptr)
+            g_ourScripts.insert(ask);
+        NVSEArrayVarInterface::Element result;
+        if (!ask || !g_scripts->CallFunction(ask, npc, nullptr, &result, 1, target))
+            return -1;
+        return static_cast<int>(result.GetNumber());
     }
 
     std::string Evaluate(const char* expression, TESObjectREFR* on)

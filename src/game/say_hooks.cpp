@@ -7,6 +7,7 @@
 #include "coop/activator_uses.h"
 #include "coop/chat.h"
 #include "coop/quests.h"
+#include "coop/replayed_lines.h"
 #include "coop/talk_log.h"
 #include "coop/vats_feel.h"
 #include "coop/balance.h"
@@ -51,9 +52,7 @@ namespace game
         };
         Armed g_armed;
         constexpr uint32_t kArmedMs = 3000;
-        struct Said { const TESObjectREFR* speaker; const TESForm* info; uint32_t until; };
-        std::vector<Said> g_said;
-        constexpr uint32_t kSaidMs = 120000;
+        coop::ReplayedLines g_replayed;
         uintptr_t g_pickLine = 0;
 
         bool IsArmed(const void* topic, const void* speaker)
@@ -226,21 +225,20 @@ namespace game
     {
         if (g_pickLine)
             return true;
-        uintptr_t pick = HookCall(addr::kPickLineCall, reinterpret_cast<const void*>(&PickLineHook));
+        uintptr_t pick = HookCall(addr::kPickLineCall, reinterpret_cast<const void*>(&PickLineHook), g_pickLine);
         if (!pick)
             return false;
-        g_pickLine = pick;
         if (pick != addr::kPickLine)
             LOG_INFO("Dialogue: another plugin hooks the game's line picking too (%08X); ours passes on to it",
                 static_cast<unsigned>(pick));
         static const uint8_t kStart[7] = {0x55, 0x8B, 0xEC, 0x51, 0x89, 0x4D, 0xFC};
-        g_firstResponse = HookStart(addr::kDialogueItemFirstResponse, kStart, sizeof(kStart),
-            reinterpret_cast<const void*>(&FirstResponseHook));
+        HookStart(addr::kDialogueItemFirstResponse, kStart, sizeof(kStart),
+            reinterpret_cast<const void*>(&FirstResponseHook), g_firstResponse);
         static const uint8_t kSoundStart[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C};
         if (!g_mainThread)
             g_mainThread = GetCurrentThreadId();
-        g_setEndCallback = HookStart(addr::kSoundHandleSetEndCallback, kSoundStart, sizeof(kSoundStart),
-            reinterpret_cast<const void*>(&SetEndCallbackHook));
+        HookStart(addr::kSoundHandleSetEndCallback, kSoundStart, sizeof(kSoundStart),
+            reinterpret_cast<const void*>(&SetEndCallbackHook), g_setEndCallback);
         return g_firstResponse && g_setEndCallback;
     }
 
@@ -397,12 +395,11 @@ namespace game
 
     bool SaidForOthers(const TESObjectREFR* speaker, const void* info)
     {
-        uint32_t now = GetTickCount();
-        for (const Said& s : g_said)
-            if (s.speaker == speaker && s.info == info && static_cast<int32_t>(now - s.until) < 0)
-                return true;
-        return false;
+        return speaker && info && g_replayed.Has({speaker->refID, TopicInfoId(info)}, GetTickCount());
     }
+
+    std::vector<coop::ReplayedLine> ReplayedLinesToSave() { return g_replayed.ToSave(GetTickCount()); }
+    void RestoreReplayedLine(const coop::ReplayedLine& line) { g_replayed.Say(line, GetTickCount()); }
 
     bool SayLine(TESObjectREFR* speaker, uint32_t topicId, uint32_t infoId, int response, Sound& sound)
     {
@@ -414,9 +411,7 @@ namespace game
             !topic || topic->typeID != kFormType_TESTopic || !info || response < 0 || response > 255)
             return false;
         uint32_t now = GetTickCount();
-        g_said.erase(std::remove_if(g_said.begin(), g_said.end(), [&](const Said& s) {
-            return static_cast<int32_t>(now - s.until) >= 0 || s.speaker == speaker; }), g_said.end());
-        g_said.push_back({speaker, info, now + kSaidMs});
+        g_replayed.Say({speaker->refID, infoId}, now);
         g_armed = Armed{topic, info, speaker, response, now + kArmedMs};
         using SayFn = void(__thiscall*)(void*, TESObjectREFR*, TESForm*, TESObjectREFR*, uint8_t, uint8_t, uint8_t);
         SayFn say = reinterpret_cast<SayFn>((*reinterpret_cast<void***>(process))[addr::kProcessSaySlot]);
@@ -581,14 +576,14 @@ namespace game
         return 0;
     }
 
+    Script* ResultScript(void* info, bool onEnd)
+    {
+        using Fn = Script*(__thiscall*)(void*, uint32_t);
+        return info ? reinterpret_cast<Fn>(addr::kTopicInfoGetResultScript)(info, onEnd ? 1 : 0) : nullptr;
+    }
+
     namespace
     {
-        Script* ResultScript(void* info, bool onEnd)
-        {
-            using Fn = Script*(__thiscall*)(void*, uint32_t);
-            return info ? reinterpret_cast<Fn>(addr::kTopicInfoGetResultScript)(info, onEnd ? 1 : 0) : nullptr;
-        }
-
         uint16_t OpcodeOf(const char* name)
         {
             const CommandInfo* c = g_cmdTable ? g_cmdTable->GetByName(name) : nullptr;
@@ -783,6 +778,40 @@ namespace game
             }
         }
         return "none";
+    }
+
+    void RunWithoutScript(void* info, bool onEnd, const std::function<void()>& run)
+    {
+        Script* script = ResultScript(info, onEnd);
+        uint32_t length = script ? script->info.dataLength : 0;
+        if (script)
+            script->info.dataLength = 0;
+        run();
+        if (script)
+            script->info.dataLength = length;
+    }
+
+    namespace
+    {
+        bool OnceWithScript(void* info)
+        {
+            return (At<uint8_t>(info, layout::kTopicInfoFlags) & layout::kTopicInfoSayOnce) &&
+                (HasResultScript(info, false) || HasResultScript(info, true));
+        }
+
+        // the list's first entry is in the line itself
+        bool ListsTopics(const void* info) { return At<const void*>(info, layout::kTopicInfoTopics) != nullptr; }
+    }
+
+    bool MattersToOthers(void* info) { return OnceWithScript(info) || ListsTopics(info); }
+
+    void HeardSaid(void* info)
+    {
+        using Fn = void(__thiscall*)(void*);
+        if (OnceWithScript(info))
+            reinterpret_cast<Fn>(addr::kTopicInfoSetSaidOnce)(info);
+        if (ListsTopics(info))
+            reinterpret_cast<Fn>(addr::kTopicInfoAddTopicList)(info);
     }
 
     bool RunWithScriptData(void* info, bool onEnd, std::vector<uint8_t>& data, const std::function<void()>& run)

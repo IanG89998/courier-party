@@ -12,6 +12,8 @@
 #include "coop/vats_feel.h"
 #include "coop/game_mode.h"
 #include "coop/quests.h"
+#include "coop/searches.h"
+#include "coop/saves.h"
 #include "coop/frame_parts.h"
 #include "coop/threat.h"
 #include "coop/reinforcements.h"
@@ -82,14 +84,29 @@
 
     std::string SavesFolder();
 
-    bool SavedSince(const std::string& save, uint64_t since)
+    uint64_t SaveWritten(const std::string& save)   // 0: no such save
     {
         WIN32_FILE_ATTRIBUTE_DATA a;
         if (!GetFileAttributesExA((SavesFolder() + save + ".fos").c_str(), GetFileExInfoStandard, &a))
-            return false;
-        uint64_t written = (uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
-        return written + 20000000ull >= since;
+            return 0;
+        return (uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
     }
+
+    uint32_t SaveAge(const std::string& save)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        if (save.empty() || !GetFileAttributesExA((SavesFolder() + save + ".fos").c_str(), GetFileExInfoStandard, &a))
+            return net::kNoSaveAge;
+        return coop::SecondsSince((uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime,
+            FileTimeNow());
+    }
+
+    bool SavedSince(const std::string& save, uint64_t since)
+    {
+        uint64_t written = SaveWritten(save);
+        return written && written + 20000000ull >= since;
+    }
+    std::string g_loadingName;   // the save being loaded
     std::string g_expectedLoad;
     uint32_t g_expectLoadUntil = 0;
     std::map<std::string, std::string> g_ownSaves;
@@ -110,7 +127,7 @@
 #endif
     }
 
-    std::string OurMatchOf(const std::string& host, const std::string& hostSave)
+    std::string OurMatchOf(const std::string& host, const std::string& hostSave, uint32_t hostAge)
     {
         if (hostSave.empty())
             return "";
@@ -125,7 +142,16 @@
             if (key.compare(0, prefix.size(), prefix) == 0 && theirs == hostSave && exists(key.substr(prefix.size())))
                 return key.substr(prefix.size());
         std::string linked = coop::LinkedSaveName(host, hostSave);
-        return exists(linked) ? linked : "";
+        if (!exists(linked))
+            return "";
+        if (coop::OlderSave(SaveAge(linked), hostAge))
+        {
+            LOG_WARN("Saves: not loading \"%s\": it's older than the host's \"%s\"", linked.c_str(), hostSave.c_str());
+            game::Notify(("Your save for " + host + "'s game is older than theirs, so it isn't loaded by itself").c_str(),
+                12);
+            return "";
+        }
+        return linked;
     }
 
     bool HaveSaves()
@@ -141,7 +167,7 @@
     void LoadOurMatch()
     {
         const net::ModsMatch& host = g_coop.MatchedHost();
-        std::string ours = OurMatchOf(host.hostName, host.save);
+        std::string ours = OurMatchOf(host.hostName, host.save, host.age);
         if (ours.empty())
         {
             LOG_INFO("Main menu: no save of ours goes with %s's \"%s\"; the player picks one", host.hostName.c_str(),
@@ -166,6 +192,22 @@
 
     std::string g_savedForHost;
 
+    // the host has loaded and we don't: our character stays as it is
+    void KeepCharacter()
+    {
+        g_expectedLoad.clear();
+        if (g_reportLoad)
+        {
+            g_reportLoad = false;
+            g_coop.LoadedHostSave();
+        }
+        if (g_waitForHostLoad)
+        {
+            g_waitForHostLoad = false;
+            game::SetPlayerControls(true);
+        }
+    }
+
     void FollowHostSaves(uint32_t now)
     {
         for (const net::SaveOrder& order : g_coop.TakeSaveOrders())
@@ -186,6 +228,15 @@
             }
             g_pendingLinkedSave.clear();
             g_reportLoad = true;
+            if (coop::OlderSave(SaveAge(name), order.age))
+            {
+                LOG_WARN("Saves: the host is loading \"%s\"; ours, \"%s\", is older (%u s, the host's %u s): not loaded, "
+                    "keeping our character", order.name.c_str(), name.c_str(), SaveAge(name), order.age);
+                game::Notify("Your save that goes with the host's is older than theirs: not loaded, your character stays "
+                    "as it is", 15);
+                KeepCharacter();
+                continue;
+            }
             LOG_INFO("Saves: the host is loading \"%s\"; loading ours, \"%s\"", order.name.c_str(), name.c_str());
             g_expectedLoad = name;
             g_expectLoadUntil = now + 3000;
@@ -195,17 +246,7 @@
         {
             LOG_INFO("Saves: no \"%s\" here; keeping our character", g_expectedLoad.c_str());
             game::Notify(("No save matching the host's here (" + g_expectedLoad + "): keeping your character").c_str());
-            g_expectedLoad.clear();
-            if (g_reportLoad)
-            {
-                g_reportLoad = false;
-                g_coop.LoadedHostSave();
-            }
-            if (g_waitForHostLoad)
-            {
-                g_waitForHostLoad = false;
-                game::SetPlayerControls(true);
-            }
+            KeepCharacter();
         }
         if (g_coop.TakeLoadRefused())
         {
@@ -333,6 +374,92 @@
         for (const auto& [key, theirs] : g_ownSaves)
             std::fprintf(f, "%s\t%s\n", key.c_str(), theirs.c_str());
         std::fclose(f);
+    }
+
+    // What the mod keeps about saves. Not in xNVSE's co-save: that needs an opcode base of our own, which we don't have.
+    std::string NotesFile() { return PluginFolder() + "NVCoopSaveNotes.txt"; }
+
+    std::vector<coop::SaveNote> ReadNotes()
+    {
+        std::vector<coop::SaveNote> out;
+        FILE* f = nullptr;
+        if (fopen_s(&f, NotesFile().c_str(), "r") != 0 || !f)
+            return out;
+        char line[512];
+        while (std::fgets(line, sizeof(line), f) && out.size() < 1000)
+        {
+            std::string text(line);
+            while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+                text.pop_back();
+            coop::SaveNote n;
+            if (coop::FromLine(text, n))
+                out.push_back(n);
+        }
+        std::fclose(f);
+        return out;
+    }
+
+    // A save made while a friend's search was on (coop/searches.h) has their values in the host's variables: the host's
+    // own are kept. So are the lines NPCs last said to another player (coop/replayed_lines.h).
+    void KeepNotesWithSave(const std::string& save)
+    {
+        if (save.empty())
+            return;
+        std::vector<coop::Searches::Saved> searches = game::SearchesToSave();
+        std::vector<coop::ReplayedLine> lines = game::ReplayedLinesToSave();
+        std::vector<coop::SaveNote> all = ReadNotes();
+        size_t before = all.size();
+        all.erase(std::remove_if(all.begin(), all.end(), [&](const coop::SaveNote& n) {
+            return n.save == save || !n.IsOf(SaveWritten(n.save)); }), all.end());
+        if (searches.empty() && lines.empty() && all.size() == before)
+            return;
+        FILETIME now;   // the new file isn't there yet
+        GetSystemTimeAsFileTime(&now);
+        uint64_t written = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+        for (const coop::Searches::Saved& s : searches)
+            all.push_back({save, written, coop::ToText(s)});
+        for (const coop::ReplayedLine& l : lines)
+            all.push_back({save, written, coop::ToText(l)});
+        FILE* f = nullptr;
+        if (fopen_s(&f, NotesFile().c_str(), "w") != 0 || !f)
+        {
+            LOG_WARN("Saves: couldn't keep our notes on \"%s\" (%zu searches, %zu lines)", save.c_str(), searches.size(),
+                lines.size());
+            return;
+        }
+        for (const coop::SaveNote& n : all)
+            std::fprintf(f, "%s\n", coop::ToLine(n).c_str());
+        std::fclose(f);
+        if (!searches.empty())
+            LOG_INFO("Gear: \"%s\" was saved in a friend's search (%zu places); kept our own values", save.c_str(),
+                searches.size());
+        if (!lines.empty())
+            LOG_INFO("Dialogue: noted %zu lines said to other players with \"%s\"", lines.size(), save.c_str());
+    }
+
+    // Before the load: a line in it can end as soon as it is loaded.
+    void RestoreLinesOfSave(const std::string& save)
+    {
+        int count = 0;
+        coop::ReplayedLine line;
+        for (const coop::SaveNote& n : ReadNotes())
+            if (n.save == save && n.IsOf(SaveWritten(save)) && coop::FromText(n.text, line))
+            {
+                game::RestoreReplayedLine(line);
+                ++count;
+            }
+        if (count)
+            LOG_INFO("Dialogue: \"%s\" has %d lines said to other players; their ends aren't ours", save.c_str(), count);
+    }
+
+    void RestoreSearchesOfSave(const std::string& save)
+    {
+        coop::Searches::Saved values;
+        for (const coop::SaveNote& n : ReadNotes())
+            if (n.save == save && n.IsOf(SaveWritten(save)) && coop::FromText(n.text, values) &&
+                game::RestoreSearch(values))
+                LOG_INFO("Gear: \"%s\" was saved in a friend's search (guard %08X); our own values are back",
+                    save.c_str(), values.guard);
     }
 
     bool MayLoad(const std::string& save)

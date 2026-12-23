@@ -14,7 +14,7 @@
 
 namespace net
 {
-    constexpr uint32_t kProtocolVersion = 90;
+    constexpr uint32_t kProtocolVersion = 118;
     constexpr size_t kMaxNameLength = 32;
     constexpr size_t kMaxReasonLength = 200;
     constexpr size_t kMaxMessageSize = 64 * 1024;
@@ -103,10 +103,25 @@ namespace net
         SplitZones = 84,
         PartyProgress = 85,
         LockAction = 86,
+        ItemDropped = 87,
+        NpcPose = 104,
         MineChange = 63,
         ModsMatch = 48,
         NpcSpotAsk = 80,
         NpcSpots = 81,
+        ScriptVars = 92,
+        LineAnswer = 93,
+        PartyItems = 94,
+        Mark = 95,
+        ClockAsk = 96,
+        ClockAnswer = 97,
+        QuestProgress = 106,
+        AreaStep = 120,
+        HeadingTo = 123,
+        GateSay = 124,
+        GateState = 125,
+        HostScreen = 126,
+        Pickpocket = 127,
     };
 
     using Bytes = std::vector<uint8_t>;
@@ -256,6 +271,43 @@ namespace net
         float x = 0, y = 0, z = 0;
         float heading = 0;
     };
+    // a scene that takes everyone (coop/both_gate.h)
+    enum class GateReady : uint8_t { Free, Fighting, Down, Busy, Loading, NoPlace };
+    enum class GateWhere : uint8_t { Far, Near, There };
+    enum class GatePhase : uint8_t { Idle, Waiting, Asking, Bringing, Started, Stopped };
+    enum class GateWhy : uint8_t { None, SaidNo, NoAnswer, Fighting, Down, Loading, NoPlace, WaitedTooLong, CalledOff, Left,
+        NotThere };
+    enum class GateWord : uint8_t { Ask, CallOff, Yes, No, Status };
+    struct GateSpot
+    {
+        uint32_t space = 0;
+        float x = 0, y = 0, z = 0, heading = 0;
+        bool operator==(const GateSpot&) const = default;
+    };
+    struct GateSay   // a friend to the host
+    {
+        GateWord word = GateWord::Status;
+        uint8_t gate = 0;
+        GateReady ready = GateReady::Free;
+        GateWhere where = GateWhere::Far;
+        GateSpot spot;   // where they stand, for Ask
+    };
+    struct GateState   // the host to everyone
+    {
+        bool on = false;     // the host's setting
+        uint8_t run = 0;     // another number for each time someone asks
+        GatePhase phase = GatePhase::Idle;
+        GateWhy why = GateWhy::None;
+        uint8_t gate = 0;
+        uint8_t by = 0xFF;   // who is at the gate
+        uint8_t who = 0xFF;  // who is waited for, or who stopped it
+        GateSpot spot;
+        bool operator==(const GateState&) const = default;
+    };
+    Bytes Encode(const GateSay& m);
+    bool Decode(Reader& r, GateSay& m);
+    Bytes Encode(const GateState& m);
+    bool Decode(Reader& r, GateState& m);
     constexpr size_t kMaxNpcsPerMessage = 64;
     struct NpcState
     {
@@ -415,6 +467,21 @@ namespace net
     Bytes Encode(const LockAction& m);
     bool Decode(Reader& r, LockAction& m);
 
+    // a friend's player tried an NPC's pocket in its game: the host's people react
+    struct Pickpocket
+    {
+        uint8_t player = 0;   // set by the host from the sender
+        uint32_t ref = 0;
+        bool caught = false;
+        uint32_t planted = 0;   // the grenade or mine that went in live; the try itself came before, in its own message
+        bool operator==(const Pickpocket& o) const
+        {
+            return ref == o.ref && caught == o.caught && planted == o.planted;
+        }
+    };
+    Bytes Encode(const Pickpocket& m);
+    bool Decode(Reader& r, Pickpocket& m);
+
     constexpr size_t kMaxItemKinds = 500;
     constexpr int32_t kMaxItemCount = 1000000;
     struct ItemCount
@@ -437,16 +504,25 @@ namespace net
     {
         std::vector<uint32_t> refs;
     };
+    // what the host's game says about an NPC a friend holds still (NpcSpot::state)
+    constexpr uint8_t kSpotExists = 1;   // the reference is in the host's game (one of an unloaded cell may not be)
+    constexpr uint8_t kSpotOff = 2;      // switched off (disabled)
+    constexpr uint8_t kSpotDead = 4;
+    constexpr uint8_t kSpotLoaded = 8;   // its 3D is loaded there
+    constexpr uint8_t kSpotRun = 16;     // it is somewhere the host's game runs
+    constexpr uint8_t kKnownSpotState = kSpotExists | kSpotOff | kSpotDead | kSpotLoaded | kSpotRun;
     struct NpcSpot
     {
         uint32_t ref = 0;
-        bool known = false;
+        bool known = false;   // it has a place: space and position follow
         uint32_t space = 0;
         float x = 0, y = 0, z = 0;
+        uint8_t state = 0;
     };
     struct NpcSpots
     {
         std::vector<NpcSpot> spots;
+        bool friendsPlaceRun = true;   // the host's game runs the place the asking friend is in
     };
     Bytes Encode(const NpcSpotAsk& m);
     bool Decode(Reader& r, NpcSpotAsk& m);
@@ -502,6 +578,14 @@ namespace net
         uint8_t health = kNoCondition;
         uint8_t mods = 0;
         uint32_t space = 0;
+        float rx = 0, ry = 0, rz = 0;
+        uint32_t seq = 0;
+    };
+    // the host's answer to a friend's drop: its own item for it, or 0 if it couldn't place one
+    struct ItemDropped
+    {
+        uint32_t seq = 0;
+        uint32_t ref = 0;
     };
     Bytes Encode(const ItemStates& m);
     bool Decode(Reader& r, ItemStates& m);
@@ -509,6 +593,8 @@ namespace net
     bool Decode(Reader& r, ItemTake& m);
     Bytes Encode(const ItemDrop& m);
     bool Decode(Reader& r, ItemDrop& m);
+    Bytes Encode(const ItemDropped& m);
+    bool Decode(Reader& r, ItemDropped& m);
     constexpr size_t kMaxItemMovesPerMessage = 32;
     struct ItemMove
     {
@@ -551,6 +637,22 @@ namespace net
     };
     Bytes Encode(const QuestStates& m);
     bool Decode(Reader& r, QuestStates& m);
+    // A script's variable, of a quest or of a reference, as the host's game has it. Dialogue conditions read these.
+    struct ScriptVar
+    {
+        uint32_t form = 0;
+        uint32_t var = 0;
+        uint64_t bits = 0;   // the game's own 8 bytes: a number, or a reference's ID
+        bool operator==(const ScriptVar& o) const { return form == o.form && var == o.var && bits == o.bits; }
+    };
+    constexpr size_t kMaxVarsPerMessage = 250;
+    // From the host: these variables changed. From a friend, always empty: "send me all of them".
+    struct ScriptVars
+    {
+        std::vector<ScriptVar> vars;
+    };
+    Bytes Encode(const ScriptVars& m);
+    bool Decode(Reader& r, ScriptVars& m);
     constexpr size_t kMaxEnablesPerMessage = 64;
     struct RefEnable
     {
@@ -613,6 +715,16 @@ namespace net
     };
     Bytes Encode(const ActivatorUse& m);
     bool Decode(Reader& r, ActivatorUse& m);
+    // a friend stepped into an area (or out of it) whose script the host's game runs for them
+    struct AreaStep
+    {
+        uint32_t ref = 0;
+        uint32_t script = 0;
+        bool in = true;
+        bool operator==(const AreaStep& o) const { return ref == o.ref && script == o.script && in == o.in; }
+    };
+    Bytes Encode(const AreaStep& m);
+    bool Decode(Reader& r, AreaStep& m);
     enum class QuestCommandKind : uint8_t
     {
         SetStage = 0,
@@ -629,10 +741,11 @@ namespace net
         uint8_t on = 0;
         uint32_t script = 0;   // the script that ran it, 0 when none of the game's (the console)
         uint32_t source = 0;   // the reference it ran on, 0 when none
+        uint8_t onActivate = 0;   // in an OnActivate block: the player used what it ran on
         bool operator==(const QuestCommand& o) const
         {
             return kind == o.kind && quest == o.quest && number == o.number && on == o.on && script == o.script &&
-                source == o.source;
+                source == o.source && onActivate == o.onActivate;
         }
     };
     Bytes Encode(const QuestCommand& m);
@@ -759,17 +872,88 @@ namespace net
     };
     Bytes Encode(const TalkState& m);
     bool Decode(Reader& r, TalkState& m);
+    // A friend did something to an object (stepped into a trigger, picked an item up) whose script set variables of
+    // the host's quests in the friend's game. The host does the same in its own, once.
+    constexpr size_t kMaxProgressVars = 40;
+    struct QuestProgress
+    {
+        uint32_t script = 0;
+        uint32_t ref = 0;              // the object; 0: an item
+        bool gone = false;             // its script took it out of the friend's game
+        std::vector<ScriptVar> vars;   // of quests; for one that counts, how much was added. Globals: variable 0
+        std::vector<ScriptVar> was;    // what those globals were in the friend's game
+        std::vector<ScriptVar> own;    // the object's own that changed, such as "do once"
+    };
+    Bytes Encode(const QuestProgress& m);
+    bool Decode(Reader& r, QuestProgress& m);
+    struct HeldItem
+    {
+        uint32_t form = 0;
+        int32_t count = 0;
+        bool operator==(const HeldItem& o) const { return form == o.form && count == o.count; }
+    };
+    constexpr int32_t kMaxHeldCount = 10000000;
+    constexpr size_t kMaxLineHeld = 32;
+    // What a line's script may ask of the player talking besides items: tagged skills and base S.P.E.C.I.A.L.
+    struct TalkerStats
+    {
+        static constexpr uint32_t kFirstSpecial = 5, kFirstSkill = 32, kSkills = 14;   // the game's actor value numbers
+        uint16_t tagged = 0;   // a bit for each skill from kFirstSkill on
+        uint8_t special[7] = {};   // 0: not known
+        bool operator==(const TalkerStats& o) const
+        {
+            for (int i = 0; i < 7; ++i)
+                if (special[i] != o.special[i])
+                    return false;
+            return tagged == o.tagged;
+        }
+    };
     struct DialogueLine
     {
         uint32_t info = 0;
         bool onEnd = false;
         uint32_t speaker = 0;
+        uint16_t seq = 0;   // not 0: the friend's conversation waits for the host's LineAnswer with this number
+        std::vector<HeldItem> held;   // what the friend has of the items, notes and perks the line's script names
+        uint16_t heard = 0;   // the last LineAnswer the friend had when counting them
+        TalkerStats stats;
     };
     Bytes Encode(const DialogueLine& m);
     bool Decode(Reader& r, DialogueLine& m);
+    // The host's game is done with a friend's line, and what it changed is already sent.
+    struct LineAnswer
+    {
+        uint16_t seq = 0;
+    };
+    Bytes Encode(const LineAnswer& m);
+    bool Decode(Reader& r, LineAnswer& m);
+    // The quest items and notes a player has: a conversation's conditions count every player's.
+    constexpr size_t kMaxPartyItems = 250;
+    constexpr size_t kMaxPartyNotes = 4000;
+    struct PartyItems
+    {
+        uint8_t player = 0;
+        std::vector<HeldItem> items;
+        std::vector<uint32_t> notes;
+        bool operator==(const PartyItems& o) const
+        {
+            return player == o.player && items == o.items && notes == o.notes;
+        }
+    };
+    Bytes Encode(const PartyItems& m);
+    bool Decode(Reader& r, PartyItems& m);
+    // A friend used a door: where it leads, so the host can run that place before the friend's loading screen ends
+    struct HeadingTo
+    {
+        uint32_t space = 0;
+        float x = 0, y = 0;
+    };
+    Bytes Encode(const HeadingTo& m);
+    bool Decode(Reader& r, HeadingTo& m);
     struct Greet
     {
         uint32_t npc = 0;
+        uint32_t topic = 0;   // what a script has them talk about; 0: their greeting
     };
     Bytes Encode(const Greet& m);
     bool Decode(Reader& r, Greet& m);
@@ -820,9 +1004,17 @@ namespace net
     Bytes Encode(const GameTime& m);
     bool Decode(Reader& r, GameTime& m);
     constexpr size_t kMaxSaveOrderName = 100;
-    struct SaveOrder { bool load = false; std::string name; };
-    struct ModsMatch { std::string hostName; std::string save; };
-    struct DesyncReport { uint16_t npcs = 0, items = 0, doors = 0; };
+    constexpr uint32_t kNoSaveAge = 0xFFFFFFFF;
+    // age: how many seconds ago the host's save was written (kNoSaveAge: not known), so that clocks needn't agree
+    struct SaveOrder { bool load = false; std::string name; uint32_t age = kNoSaveAge; };
+    struct ModsMatch { std::string hostName; std::string save; uint32_t age = kNoSaveAge; };
+    constexpr size_t kMaxDesyncLines = 8;
+    constexpr size_t kMaxDesyncLineLength = 200;
+    struct DesyncReport
+    {
+        uint16_t npcs = 0, items = 0, doors = 0, quests = 0, weather = 0;
+        std::vector<std::string> started;   // the new ones, in words, for the host's log
+    };
     constexpr size_t kMaxCompanions = 16;
     constexpr uint8_t kCompanionWaiting = 0xFF;
     constexpr uint8_t kMaxPlayerId = 8;
@@ -862,7 +1054,14 @@ namespace net
         RemovePlayerPackage,
         GiveAllTypedItems,
         SetFactionRank,   // form: the faction; n[0]: the rank, -1 to leave it
-        Last = SetFactionRank
+        AddTopic,   // form: a topic a script made known
+        LineSaid,   // form: a dialogue line said to another player
+        UseRef,   // ref: what the player's own line has them use (a door they're let through), without its script
+        MoveToRef,   // ref: where the player's own line puts them
+        ChangeHealth,   // n[0]: health the player's own line restores (more than 0) or takes
+        CureStage,   // form: a doctors' quest; n[0]: the stage to run for that player (coop/doctors.h)
+        CureValue,   // n[0]: an actor value, n[1]: how much of it a doctor restores; n[0] -1: all health
+        Last = CureValue
     };
     constexpr uint8_t kCommandOnlyIfEmpty = 0x01;
     constexpr uint8_t kCommandArgsShift = 4, kCommandArgsMask = 0x70;
@@ -951,6 +1150,41 @@ namespace net
     bool Decode(Reader& r, VoiceData& m);
     Bytes Encode(const ChatLine& m);
     bool Decode(Reader& r, ChatLine& m);
+    // A player's "mark this" (coop/marks.h). Press: a friend tells the host its player pressed the key; Start: the host
+    // tells everyone which mark that press started or joined; Saved: a game wrote the mark, or why not; Note: what a
+    // player typed to go with it.
+    enum class MarkKind : uint8_t { Press = 1, Start = 2, Saved = 3, Note = 4 };
+    constexpr uint32_t kMaxMarkAgoMs = 600000;
+    constexpr uint16_t kMaxMarkNumber = 9999;
+    struct Mark
+    {
+        MarkKind kind = MarkKind::Press;
+        uint8_t player = 0;    // who pressed, saved or typed; from a friend, set by the host
+        uint32_t id = 0;       // the mark: the ID of the press that started it
+        uint32_t press = 0;    // Start: the press it answers
+        uint16_t number = 0;   // Press: the friend's last number
+        uint32_t agoMs = 0;    // how long before sending the key was pressed
+        bool ok = false;
+        std::string text;
+    };
+    Bytes Encode(const Mark& m);
+    bool Decode(Reader& r, Mark& m);
+    // Clocks, in ms since 1970 on each PC: a friend asks, the host adds its own.
+    struct ClockAsk { uint64_t sent = 0; };
+    struct ClockAnswer { uint64_t sent = 0, host = 0; };
+    // What the host's player sees that a script put there: the weather it forces (0: none) and the screen effects.
+    constexpr size_t kMaxScreenEffects = 32;
+    struct HostScreen
+    {
+        uint32_t forced = 0;
+        std::vector<uint32_t> effects;
+    };
+    Bytes Encode(const HostScreen& m);
+    bool Decode(Reader& r, HostScreen& m);
+    Bytes Encode(const ClockAsk& m);
+    bool Decode(Reader& r, ClockAsk& m);
+    Bytes Encode(const ClockAnswer& m);
+    bool Decode(Reader& r, ClockAnswer& m);
     Bytes Encode(const Ping& m);
     bool Decode(Reader& r, Ping& m);
     Bytes Encode(const PlayerCommand& m);
@@ -1009,6 +1243,27 @@ namespace net
     bool Decode(Reader& r, ModFileAsk& m);
     Bytes Encode(const ModPiece& m);
     bool Decode(Reader& r, ModPiece& m);
+    // a dead body's pose: each bone's rotation, and where its rigid body is (Sufficingpit29's pull request #10)
+    constexpr size_t kMaxPoseBones = 64;
+    struct NpcPose
+    {
+        uint32_t ref = 0;
+        uint32_t bonesHash = 0;
+        float x = 0, y = 0, z = 0;
+        float nodeX = 0, nodeY = 0, nodeZ = 0;
+        int16_t nodeQuat[4] = {0, 0, 0, 32767};
+        float rootX = 0, rootY = 0, rootZ = 0;
+        bool held = false;    // the sender's player drags it
+        bool last = false;    // it lies still now: sent reliably
+        bool hosts = false;   // from the host's own game, not passed on for another friend
+        std::vector<uint32_t> names;
+        std::vector<int16_t> quats;
+        std::vector<int16_t> world;
+        static constexpr size_t kWorldPerBone = 7;
+        static constexpr float kWorldUnit = 16.0f;
+    };
+    Bytes Encode(const NpcPose& m);
+    bool Decode(Reader& r, NpcPose& m);
     Bytes EncodeItemRefund(const ItemCount& m);
     bool DecodeItemRefund(Reader& r, ItemCount& m);
 }

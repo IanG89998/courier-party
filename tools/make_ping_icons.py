@@ -1,4 +1,4 @@
-# Draws the ping icons into data/textures/interface/nvcoop: plain shapes in white, which the game tints with the HUD's
+# Draws the ping icons and the plain white of the friends' health bars into data/textures/interface/nvcoop: plain shapes in white, which the game tints with the HUD's
 # colour. Uncompressed 32 bit DDS with mipmaps, so they stay clean at the small size they're shown.
 import math, os, struct
 
@@ -46,7 +46,12 @@ def friend(x, y):
     return head or body
 
 
-ICONS = {'ping_spot': spot, 'ping_enemy': enemy, 'ping_loot': loot, 'ping_tool': tool, 'ping_friend': friend}
+def bar(x, y):
+    return True
+
+
+ICONS = {'ping_spot': spot, 'ping_enemy': enemy, 'ping_loot': loot, 'ping_tool': tool, 'ping_friend': friend,
+         'bar': bar}
 
 
 def draw(shape):

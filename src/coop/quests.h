@@ -53,6 +53,19 @@ namespace coop
     bool IsPerPlayerQuest(uint32_t formId, const std::vector<std::string>& loadOrder);
     bool HostRunsQuestsOf(uint32_t formId, const std::vector<std::string>& loadOrder,
         const std::vector<std::string>& questMods);
+    // whether the host's values of this quest's script variables go to friends
+    bool SharesVariablesOf(uint32_t formId, const std::vector<std::string>& loadOrder,
+        const std::vector<std::string>& questMods);
+    // whether what a friend's own objects' scripts set in this quest counts in the host's game
+    bool TakesFriendProgress(uint32_t formId, const std::vector<std::string>& loadOrder,
+        const std::vector<std::string>& questMods);
+    // whether what this object's script notes when a friend is there counts only once the host's player has been there
+    bool WaitsForHost(uint32_t script, const std::vector<std::string>& loadOrder);
+    // whether an area with this script, stepped into by a friend, is run by the host's game too
+    bool RunsForFriend(uint32_t script, const std::vector<std::string>& loadOrder);
+    // whether this object's script takes people away, or kills them, once "the player" is far enough off not to see it:
+    // that is, every player
+    bool WaitsTillAllAreAway(uint32_t script, const std::vector<std::string>& loadOrder);
     std::vector<std::string> WithStoryMods(const std::vector<std::string>& listed,
         const std::vector<std::string>& loadOrder);
 }
