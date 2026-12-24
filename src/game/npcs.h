@@ -42,6 +42,17 @@ namespace game
         void Forget();
         std::vector<uint32_t> MadeRefIds() const;
         static void LabOldWay(bool old) { s_labOld = old; }   // no copies of missing NPCs, held ones never switched off
+        static void LabNotHere(uint32_t ref) { s_labNotHere = ref; }   // the host answers as if its game didn't have this one
+        static void LabKeepOnlyHere(bool on) { s_labKeepOnlyHere = on; }   // ones the host's game doesn't have stay, held
+        // Copies of ours the game unloaded, by our reference: a save keeps them, so the save notes them too
+        struct Lost { uint32_t base = 0, roll = 0; bool told = false; };
+        std::map<uint32_t, Lost> LostCopies() const { return s_labLoseCopies ? std::map<uint32_t, Lost>{} : m_lost; }
+        void KnowLost(const std::map<uint32_t, Lost>& saved);
+        void ParkLost();
+        void CleanLeftovers(const coop::Coop& coop, uint32_t now, const StandIns& standIns);   // alone, or as the host
+        static void LabUseDoor(uint32_t door) { s_labDoor = door; }   // each new copy's AI goes to use this door
+        static void LabLoseCopies(bool on) { s_labLoseCopies = on; }   // copies made where nothing is loaded, as before
+        static void LabLeaveHidden(bool on) { s_labLeaveHidden = on; }   // ones switched off elsewhere never follow the host's
         static void LabCopySteps(uint32_t steps) { s_labSteps = steps; }
         uint32_t HostRefOf(uint32_t ourRef) const;
         TESObjectREFR* OurRefOf(uint32_t hostRef) const { return Find(hostRef); }
@@ -86,6 +97,8 @@ namespace game
         void UpdateCopies(const coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns);
         static bool LoadedPlace(const coop::Pose& at, const coop::Pose& myPose);
         static bool InLoadedPlace(TESObjectREFR* ours, const coop::Pose& myPose);
+        bool IsLeftover(TESObjectREFR* actor, const coop::Coop& coop, const StandIns& standIns) const;
+        void SwitchOffLeftovers(const std::vector<TESObjectREFR*>& leftovers);
         void HoldUnshared(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns);
         void AskWhereHeldAre(coop::Coop& coop, uint32_t now, const coop::Pose& myPose);
         std::map<uint32_t, uint32_t> m_spotAskedAt;
@@ -102,6 +115,7 @@ namespace game
             Puppet puppet;
             coop::Pose spot;
             std::string answer;   // what the host's game last said about it
+            bool hereRun = false; // and whether it runs the place ours stands in: then only we see ours
         };
         coop::Holds m_holds;
         std::map<uint32_t, Held> m_heldActors;
@@ -158,10 +172,17 @@ namespace game
         {
             uint32_t localId = 0;
             uint32_t loadedAt = 0;
-            uint32_t from = 0;
+            uint32_t from = 0, ourBase = 0;
             uint32_t hostBase = 0, hostRoll = 0;   // what the host's NPC was when ours was made
+#ifdef NVCOOP_LAB
+            int usedDoor = 0;
+#endif
         };
         std::map<uint32_t, Made> m_made;
+        uint32_t m_leftovers = 0;
+        bool m_heapSeen = false;
+        std::map<uint32_t, Lost> m_lost;            // copies of ours the game unloaded: they come back with their place
+        std::map<uint32_t, uint32_t> m_remakeAt;    // by the host's NPC: when its copy was last lost, or may be made again
         std::map<uint32_t, const char*> m_notHere;
         // Ours that are off because a copy stands for them, and since when nothing speaks against switching them on
         // (0: something does). They wait a while: when the host leaves first its copies go, and a friend who follows it
@@ -178,6 +199,11 @@ namespace game
         void SwitchOffForCopy(uint32_t ref, TESObjectREFR* ours);
         static inline uint32_t s_labSteps = 15;
         static inline bool s_labOld = false;
+        static inline bool s_labLeaveHidden = false;
+        static inline bool s_labKeepOnlyHere = false;
+        static inline uint32_t s_labNotHere = 0;
+        static inline bool s_labLoseCopies = false;
+        static inline uint32_t s_labDoor = 0;
         uint32_t m_nextMakeAt = 0;
         uint32_t m_madeCount = 0, m_unmadeCount = 0, m_dressed = 0;
         std::map<uint32_t, Watched> m_watched;

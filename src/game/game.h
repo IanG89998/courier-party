@@ -106,6 +106,9 @@ namespace game
     bool RunQuestCommand(const net::QuestCommand& command, const char** skipped, bool again = false);
     void FinishFriendsSurgery(const net::QuestCommand& command);   // before the command itself is run
     void HoldPlayerEffects(bool on);
+    bool PlayerEffectsHeld();
+    void PutGateDoorsBack(uint32_t now);
+    void LabEmptyMoveGuard(bool on);   // tests
     // While an object's script runs in a place our game only runs because a friend is there: what it does to "the
     // player" (moves them, takes their controls, asks them something, saves) is that friend's, not our player's
     class FriendsPlaceRun
@@ -141,6 +144,12 @@ namespace game
     // friends: NPCs the host runs are hurt and killed by its game only, and their death reaches their scripts here
     // when it is a death there too. Each frame: our refs of them, and whether they are dead there
     bool InstallHostNpcGuards();
+    // each frame: xNVSE writes its own jump over ours when something first listens for another kind of event
+    void KeepHostNpcGuards();
+    // Someone who fights a friend's character: their group turns on the players, also where the game let the moment pass.
+    void TurnGroupOn(TESObjectREFR* actor, TESObjectREFR* standIn, uint32_t now);
+    void ForgetTurnedGroups();
+    bool IsSharedCopy(TESObjectREFR* actor);   // made here for an NPC the host shares now
     void SetHostNpcs(bool friendGame, const std::vector<std::pair<uint32_t, bool>>& npcs);
     bool HostRunsActor(TESObjectREFR* actor);
     // while one lives, health and deaths the mod sets go through
@@ -261,6 +270,7 @@ namespace game
     bool SetMessageButton(int index, const std::string& label);
 #ifdef NVCOOP_LAB
     bool LabPressMessage(int index);   // the open message box's button, from 0, as if clicked
+    bool LabMessageOpen();
 #endif
     void OpenLoadMenu();
     void QuitGame();
@@ -301,7 +311,8 @@ namespace game
     void Unprotect(TESObjectREFR* ref);
     void KillPlain(TESObjectREFR* ref);
     // killed by our player: the game pays its XP and karma, counts it and sees it as our crime
-    void KillByPlayer(TESObjectREFR* ref);
+    // as our player's kill; one a friend made says so with the friend's character, whom the witnesses are asked about
+    void KillByPlayer(TESObjectREFR* ref, TESObjectREFR* friendsCharacter = nullptr);
     bool AiThreadsRunning();
     uint16_t LimbsGone(TESObjectREFR* ref);
     uint16_t GoneLimbsMask(TESObjectREFR* ref);
@@ -345,6 +356,8 @@ namespace game
     void LabRunScripts(int ms);   // a tiny script through the game's script runner, over and over
 #endif
     std::vector<uint32_t> SavedMadeCharacters();
+    void NoteLostCopies(const std::vector<std::pair<uint32_t, uint32_t>>& refsAndBases);
+    std::vector<std::pair<uint32_t, uint32_t>> SavedLostCopies();
     // " FF0013A2 (flags 0004050A, cell 000DEA7D, base FF0013A1 type 2A)" for each, or " FF0013A2 (gone)": for the log around a load
     std::string DescribeRefs(const std::vector<uint32_t>& ids);
     void ResetAnimation(TESObjectREFR* ref, int how);
@@ -402,6 +415,9 @@ namespace game
     bool KeyDown(int key);
     bool ApplyBalance(const coop::Balance* balance);
     bool BalanceOn();
+    std::string LabStock(uint32_t base);
+    bool IsShopChest(const TESObjectREFR* box);   // only known once co-op balanced has been on
+    void ShopChances(bool on);   // the lists shops sell from give as often as in the plain game, or as balanced
     int QuestStage(uint32_t quest);
     bool LeaveTutorial();
     void RemoveTutorialFades();
@@ -500,6 +516,8 @@ namespace game
     bool MineExplosion(TESObjectREFR* mine);
     bool SetMineRules(TESObjectREFR* const* puppets, size_t count, bool friendGame);
     bool HoldLevelUp(bool fighting);
+    // for the quests that run for each player: whether the host says enemies go for us, and whether we are down
+    void TellOwnQuests(bool enemies, bool down);
     TESObjectREFR* OpenContainer();
     TESObjectREFR* MerchantContainerOf(TESObjectREFR* merchant);
     TESObjectREFR* CrosshairRef();
@@ -703,6 +721,13 @@ namespace game
     bool EnableParentWantsOn(TESObjectREFR* ref);
     struct Condition { uint8_t health = net::kNoCondition; uint8_t mods = 0; };
     Condition ItemCondition(TESObjectREFR* ref);
+#ifdef NVCOOP_LAB
+    void LabListGuard(bool on);     // off: a freed object that a cell still lists is used like any other
+    std::string LabListed();
+    std::string LabCellLists();     // objects the cells here still list though the game has freed them
+    std::string LabFreedUser(const std::string& what);   // tests: "on", "off", or ask an object here for its freed user
+    std::string LabFreedItem();     // tests: the look at the items here, with a freed weapon in the cell's list
+#endif
     TESObjectREFR* PlaceItem(uint32_t base, int count, float x, float y, float z, uint8_t health = net::kNoCondition,
         uint8_t mods = 0);
     void MoveItem(TESObjectREFR* ref, float x, float y, float z, float rx, float ry, float rz);

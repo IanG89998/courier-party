@@ -4,7 +4,9 @@
 
 #include "game/addresses.h"
 #include "game/far_cells.h"
+#include "game/far_interior.h"
 #include "game/game.h"
+#include "game/ground_guard.h"
 #include "game/internal.h"
 #include "log.h"
 
@@ -18,6 +20,8 @@
 // floor is (MobileObject::Move). Where it finds no navmesh it uses the physics after all, and out there the floor can be
 // missing: at Hoover Dam two engineers stand on a deck that is filed in the cell next door, and fell 1700 units to their
 // death when a friend came by (2026-12-22).
+// The same in an interior we run for a friend: its people can have their bodies before the models they stand on are
+// loaded, and a dealer in the Tops, who stands where there is no navmesh, fell through the floor (2026-12-23).
 namespace game
 {
     namespace
@@ -29,6 +33,71 @@ namespace game
 
         constexpr uint32_t kModelsLoad = 5000;   // ms from the last cell round someone being there to its floors being there
         constexpr float kOverLand = 100;         // the land is always there; only someone well above it needs a floor
+
+        std::atomic<bool> g_inside{true};
+        std::atomic<uint32_t> g_heldInside{0};
+        constexpr int64_t kInteriorLoads = 10000;   // ms from the attach to all its models being there (up to 4 s seen)
+        constexpr float kStand = 150, kDeep = 4000;
+
+        // Whether a ray straight down from someone in this physics world meets nothing that far
+        bool NothingBelow(void* physics, const float* at, float deep)
+        {
+            alignas(16) uint8_t pick[0xB0] = {};   // bhkPickData, as TES::Pick's callers fill it in
+            auto* f = reinterpret_cast<float*>(pick);
+            f[0] = f[4] = at[0] / 7.0f;
+            f[1] = f[5] = at[1] / 7.0f;
+            f[2] = (at[2] + 40) / 7.0f;
+            f[6] = (at[2] - deep) / 7.0f;
+            *reinterpret_cast<uint32_t*>(pick + 0x24) = 6;
+            *reinterpret_cast<float*>(pick + 0x40) = 1.0f;
+            *reinterpret_cast<int32_t*>(pick + 0x44) = -1;
+            *reinterpret_cast<int32_t*>(pick + 0x50) = -1;
+            reinterpret_cast<bool(__thiscall*)(void*, void*)>(layout::kHavokPick)(physics, pick);
+            const float part = *reinterpret_cast<float*>(pick + 0x40);
+            return !(part >= 0 && part < 1);
+        }
+
+        // Someone in a friend's interior whose floor isn't loaded. While its models load, a floor further down can be
+        // the one of the storey below; later only someone with nothing at all below them is held.
+        bool NoFloorInside(void* cell, const float* at)
+        {
+            const int64_t age = g_inside ? FarInteriorAge(cell) : -1;
+            void* physics = age >= 0 ? reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellHavokWorld)(cell) : nullptr;
+            return physics && NothingBelow(physics, at, age < kInteriorLoads ? kStand : kDeep);
+        }
+
+        using SettingFn = const float*(__fastcall*)(void* setting, void*);
+        SettingFn g_farFrom = nullptr;
+
+        std::atomic<bool> g_byPlace{true};
+#ifdef NVCOOP_LAB
+        std::atomic<bool> g_near{false};   // everybody elsewhere counts as near our camera
+#endif
+
+        // Interiors and outdoor worlds share their coordinates, so someone elsewhere can count as near our camera, and the
+        // physics moves them: a Powder Ganger outdoors fell through the ground as our player stood in the Tops, 2449
+        // units off by the numbers alone (2026-12-24). Whoever isn't in our interior or our outdoor world is far away.
+        bool Elsewhere(const TESObjectREFR* who)
+        {
+            const TESObjectREFR* player = Player();
+            const TESObjectCELL* theirs = who ? who->parentCell : nullptr;
+            const TESObjectCELL* ours = player ? player->parentCell : nullptr;
+            return theirs && ours && theirs != ours && (!theirs->worldSpace || theirs->worldSpace != ours->worldSpace);
+        }
+
+        const float* __fastcall FarFrom(void* setting, void* edx)
+        {
+            static const float s_always = -1;
+            const bool elsewhere = Elsewhere(MoverHere());
+            if (elsewhere && g_byPlace)
+                return &s_always;
+#ifdef NVCOOP_LAB
+            static const float s_never = 1e30f;
+            if (elsewhere && g_near)
+                return &s_never;
+#endif
+            return g_farFrom(setting, edx);
+        }
 
         struct Wait { uint32_t since, asked; bool over; };
         std::mutex g_waitsLock;
@@ -72,6 +141,16 @@ namespace game
             const bool away = world && LoadedForFriend(cell);
             if (!(g_noMap && away) && g_height(at, cell, world, height))
                 return true;
+            if (!world && NoFloorInside(cell, at))
+            {
+                *height = at[2];
+                uint32_t n = ++g_heldInside;
+                if (n <= 5 || n % 10000 == 0)
+                    LOG_INFO("AI: someone at %.0f, %.0f, %.0f in interior %08X, where a friend is, has no navmesh and no floor "
+                        "there: kept at that height until it is loaded (%u so far)", at[0], at[1], at[2],
+                        static_cast<TESForm*>(cell)->refID, n);
+                return true;
+            }
             float land = 0;
             if (!g_on || !away || !reinterpret_cast<bool(__thiscall*)(void*, const float*, float*)>(layout::kCellLandHeight)(
                     cell, at, &land) || at[2] < land + kOverLand || !FloorMayBeMissing(cell, world, at))
@@ -125,7 +204,8 @@ namespace game
     {
         if (g_height)
             return;
-        if (HookCall(layout::kMoveNavMeshHeightCall, reinterpret_cast<const void*>(&Height), g_height))
+        if (HookCall(layout::kMoveNavMeshHeightCall, reinterpret_cast<const void*>(&Height), g_height) &&
+            HookCall(layout::kMoveFarSettingCall, reinterpret_cast<const void*>(&FarFrom), g_farFrom))
             LOG_INFO("AI: people near a far friend stay up until their floor is loaded");
         else
             LOG_WARN("AI: the game's movement code at %08X isn't as expected; people near a far friend can fall through "
@@ -142,6 +222,12 @@ namespace game
             g_noMap = what == "nomap" || what == "edge";
             g_edge = what == "edge";
         }
+        else if (what == "place on" || what == "place off")
+            g_byPlace = what == "place on";
+        else if (what == "near on" || what == "near off")
+            g_near = what == "near on";
+        else if (what == "inside on" || what == "inside off")
+            g_inside = what == "inside on";
         else if (!what.empty())
         {
             TESObjectREFR* who = LookupRef(std::strtoul(what.c_str(), nullptr, 16));
@@ -157,7 +243,8 @@ namespace game
             return text;
         }
         return "holdup=" + std::to_string(g_on) + " held=" + std::to_string(g_held.load()) + " letgo=" +
-            std::to_string(g_letGo.load()) + " thrown=" + std::to_string(g_thrown.load());
+            std::to_string(g_letGo.load()) + " thrown=" + std::to_string(g_thrown.load()) + " inside=" + std::to_string(g_inside) + " heldinside=" +
+            std::to_string(g_heldInside.load());
     }
 #endif
 }

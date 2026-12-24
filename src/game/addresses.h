@@ -82,6 +82,7 @@ namespace game::addr
     constexpr uintptr_t kGameTimeGlobals = 0x011DE7B8;
     constexpr uintptr_t kSkySingleton = 0x011DEA20;
     constexpr uintptr_t kSetActionRef = 0x00572E10;
+    constexpr uintptr_t kGetActionRef = 0x00572E30;
     constexpr uintptr_t kRunRefScript = 0x00565870;
     constexpr uint32_t kGameTimeReload = 0x1C;
     constexpr uintptr_t kHardcoreSleepMark = 0x011E0D74;
@@ -103,6 +104,8 @@ namespace game::addr
     constexpr uintptr_t kMessageBoxBusy = 0x011DA4EC;
     constexpr uintptr_t kShowMessageBox = 0x00703E80;
     constexpr uintptr_t kTakeMessageBoxButton = 0x00703FA0;
+    constexpr uintptr_t kRunnerAfterLine = 0x005E101F;   // in ScriptRunner::Run, behind its call of EvaluateLine (0x5E1550)
+    constexpr uintptr_t kScriptBlocks = 0x0118E2F0;   // CommandInfo[38]: GameMode, MenuMode, OnActivate...
     constexpr uintptr_t kDataHandler = 0x011C3F2C;
     constexpr uintptr_t kQuestObjectiveVtbl = 0x01047088;
     constexpr uintptr_t kIsInventoryObjectType = 0x00481F30;
@@ -121,6 +124,16 @@ namespace game::addr
     constexpr uintptr_t kRefGetOwner = 0x00567790;   // TESObjectREFR::GetOwner: the NPC or faction that owns it
     constexpr uintptr_t kAlignmentForKarma = 0x0047E040;   // TESActorBaseData::GetAlignmentForKarma: 2 evil, 4 very evil
     constexpr uintptr_t kAddFactionMinorCrime = 0x008B7C00;   // Actor::AddFactionMinorCrime(count, modReputation)
+    constexpr uintptr_t kCrimeWitnesses = 0x00970F60;   // ProcessLists::SendCrimetoHighList(crime): who noticed the criminal
+    constexpr size_t kCrimeWitnessesSize = 0x279;
+    constexpr uintptr_t kStartCombatCommand = 0x005C1750;   // Script::StartCombatFunction
+    constexpr size_t kStartCombatCommandSize = 0x2A7;
+    constexpr uintptr_t kIsInDialogue = 0x009336C0;   // MobileObject::IsinDialogue: runs the package of a conversation
+    constexpr uintptr_t kMurderAlarm = 0x008C09E0;   // Actor::MurderAlarm(killer), of the victim
+    constexpr size_t kMurderAlarmSize = 0x4DA;
+    constexpr uintptr_t kDoDeathStuff = 0x008B01C0;   // Actor::DoDeathStuff, some frames after the kill: raises that alarm
+    constexpr size_t kDoDeathStuffSize = 0x360;
+    constexpr uintptr_t kInitLeveledItems = 0x004D1440;   // InventoryChanges::InitLeveledItems: rolls a container's lists
     constexpr uintptr_t kKarmaModStealing = 0x011CDE20;   // the fKarmaModStealing setting
     constexpr uintptr_t kPickpocketAlarm = 0x008C00E0;   // Actor::PickpocketAlarm(victim, 0, 0)
     constexpr uintptr_t kPickpocketCheck = 0x0075E0B0;   // ContainerMenu::PickpocketCheck(victim, value)
@@ -131,6 +144,7 @@ namespace game::addr
     constexpr uintptr_t kContainerItemSelected = 0x0075DC80;   // ContainerMenu::ItemSelectCallback(count)
     constexpr uintptr_t kContainerSelected = 0x011D93FC;   // the entry that was clicked
     constexpr uintptr_t kRefActivate = 0x00573170;
+    constexpr uintptr_t kDoorActivate = 0x005180B0;   // TESObjectDOOR::Activate(door, who, ...)
     constexpr uintptr_t kQueueMenuCreate = 0x00709470;   // Interface::QueueMenuCreate(menu, ref, greeting, speak as, mode, modeless)
     constexpr uint32_t kQueuedDialogMenu = 4;
     constexpr uintptr_t kCombatTakeFromContainerCall = 0x009CAA4F;
@@ -142,6 +156,8 @@ namespace game::addr
     constexpr uintptr_t kIsContainerItemType = 0x00481F30;   // TESContainer::IsValidContainerType(form type)
     // BGSSaveLoadGame::ClearForm (thiscall, the form; ret 4) and the two load steps that call it on a form found by ID
     constexpr uintptr_t kSaveLoadClearForm = 0x0084A880;
+    constexpr uintptr_t kSaveLoadDeleteForm = 0x0084A9F0;   // thiscall, the form; ret 4: runs its destructor
+    constexpr uintptr_t kCellRemoveReference = 0x0054CA90;   // TESObjectCELL::RemoveReference, thiscall, the object; ret 4
     constexpr uintptr_t kSaveLoadLoadGame = 0x00847DF0;
     constexpr uintptr_t kSaveLoadLoadGameEnd = 0x00848CA0;
     constexpr uintptr_t kSaveLoadCheckInitialData = 0x00849D00;
@@ -157,9 +173,16 @@ namespace game::addr
     constexpr uintptr_t kPickLineCall = 0x0061B361;
     constexpr uintptr_t kPickLine = 0x0061A790;
     constexpr uintptr_t kDetectionTeammateCall = 0x00973817;
+    // An actor's look around (HighProcess::EvaluateCombatDetection): its call for each other actor, and the step that
+    // may make it an onlooker of someone's fight, with where that asks for the fight and its target (onlookers.cpp)
+    constexpr uintptr_t kDetectActorCall = 0x008F60B8;
+    constexpr uintptr_t kOnlookerStep = 0x008FFE50;
+    constexpr uintptr_t kFightsWith = 0x008BC700;           // Actor::IsInCombatWithActor: is among those their group fights
+    constexpr uintptr_t kOnlookerTarget[2] = {0x008FFE80, 0x008FFEF8}, kOnlookerFight = 0x008FFEE0;
     constexpr uintptr_t kCombatPickTarget = 0x00986C60;   // CombatGroup: whom one of its members fights
     constexpr uintptr_t kCombatPickTargetCalls[3] = {0x0097DF08, 0x0097E6B7, 0x0097F510};
     constexpr uintptr_t kCombatGroupAddTarget = 0x00986410;
+    constexpr uintptr_t kCombatGroupKnows = 0x00989040;   // how well the group knows where that one is: over 0 is noticed
     // CombatManager::UpdateMainThread deletes the groups for which CombatGroup::IsEmpty says so (combat_group_guard.cpp)
     constexpr uintptr_t kCombatUpdateMainThread = 0x00991600;
     constexpr uintptr_t kCombatGroupIsEmpty = 0x00986C40;
@@ -334,6 +357,7 @@ namespace game::addr
     // BSTaskManager::CancelTask, and BSTask::DecRefCount, which frees the task at 0 (task_cancel.cpp)
     constexpr uintptr_t kCancelTask = 0x0044AC40;
     constexpr uintptr_t kReleaseTask = 0x0044DD60;
+    constexpr uintptr_t kModelLoader = 0x011C3B3C;              // the one there is
     // NiUnsharedGeometryGroup::CreateChip and its place in the class's table, the setting that puts buffers in video
     // memory, where a model's streams are set to draw it, and NiMemObject's operator new (vertex_buffers.cpp)
     constexpr uintptr_t kUnsharedCreateChip = 0x00E94E30, kUnsharedCreateChipSlot = 0x010F1008 + 6 * 4;
@@ -545,6 +569,8 @@ namespace game::layout
     constexpr uint8_t kLockLocked = 0x01;
     constexpr uint32_t kLockPicked = 0x10;   // times picked: the lockpicking screen pays XP only while it is 0
     constexpr uintptr_t kTesSingleton = 0x011DEA10;
+    // TESObjectREFR::MoveRefToNewSpace(reference, indoor cell or null, world): out of its cell, into the one at its position
+    constexpr uintptr_t kMoveRefToNewSpace = 0x00573800;
     constexpr uint32_t kTesImageSpaces = 0x6C;    // the screen effects active now (a list)
     constexpr uint32_t kSkyImageSpaces = 0x11C;   // four of them, the weather's own
     constexpr uint32_t kTesGridCells = 0x08;
@@ -578,6 +604,16 @@ namespace game::layout
     constexpr uintptr_t kGarbageCollectorLeave = 0x00867F80;    // (1), as GarbageCollector::Update does
     constexpr uintptr_t kGarbageNavMeshes = 0x011DE924;         // the navmeshes it will let go of, a few a frame
     constexpr uintptr_t kGarbageNavMeshesNext = 0x011DE898;     // and those that go in that list once it's empty
+    // Its lists of what NPCs left behind: animations, bodies (BipedAnim), models. In ClearAll (body_guard.cpp): the call
+    // that asks whether the models' list is in use, and the one that tries the model loader's lock for the bodies
+    constexpr uintptr_t kGarbageAnimations = 0x011DE808;
+    constexpr uintptr_t kGarbageBodies = 0x011DE910;
+    constexpr uintptr_t kGarbageModels = 0x011DE888;
+    constexpr uint32_t kGarbageListCount = 0x0A;                // 16 bits
+    constexpr uintptr_t kGarbageListHeld = 0x00869180;          // (lists)
+    constexpr uintptr_t kModelLoaderTryLock = 0x00868250;
+    constexpr uintptr_t kClearAllLocksBodies = 0x00868ED4;      // tests
+    constexpr uintptr_t kClearAllAsksModels = 0x00868F5B;
     constexpr uintptr_t kNavMeshListCount = 0x0044DDC0;
     constexpr uintptr_t kNavMeshListAt = 0x00877A30;
     constexpr uintptr_t kNavMeshListRemove = 0x006BF8F0;        // (index, 1)
@@ -656,6 +692,8 @@ namespace game::layout
     constexpr uintptr_t kCellAttachModelsBufferedCall = 0x0054BD32;   // in kCellAttachFinish
     constexpr uint32_t kPortalGraphOccluders = 0x8;   // BSPortalGraph: its list of occlusion planes, first node
     constexpr uint32_t kVtblOcclusionPlane = 0x0101E794;
+    constexpr uintptr_t kTesRunScripts = 0x00455490;            // the quests' scripts, then the objects' in our cells
+    constexpr uintptr_t kReloadGridRunScriptsCall = 0x004514CA; // TES::ReloadGridCells' call of it
     constexpr uintptr_t kTesAddToExteriorBuffer = 0x00454E70;   // called by the one above for an outdoor cell
     constexpr uintptr_t kListPushFront = 0x005AE3D0;
     constexpr uintptr_t kOutdoorHavokWorld = 0x00451010;
@@ -687,6 +725,7 @@ namespace game::layout
     constexpr uintptr_t kHavokPick = 0x00C696D0;        // bhkWorld::PickObject: a ray cast in that physics world
     constexpr uintptr_t kNavMeshHeight = 0x006D97B0;    // Pathing::GetNavMeshZForLocation(location, cell, worldspace, height)
     constexpr uintptr_t kMoveNavMeshHeightCall = 0x0092F9B7;   // MobileObject::Move's call of it
+    constexpr uintptr_t kMoveFarSettingCall = 0x0092F84E;      // its call for the distance from which it uses that
     constexpr uintptr_t kCellLandHeight = 0x005547C0;   // TESObjectCELL::GetLandHeight
     constexpr uintptr_t kTesLandHeight = 0x004572E0;    // TES::GetLandHeight: the same, in the world the player is in
     constexpr uintptr_t kMobileMove = 0x0092F260;       // MobileObject::Move
@@ -732,6 +771,8 @@ namespace game::layout
     constexpr uint32_t kLevListEntries = 0x34;
     constexpr uint32_t kLevListChanceNone = 0x3C;
     constexpr uint8_t kFormTypeAmmo = 0x29;
+    constexpr uint8_t kFormTypeWeapon = 0x28;
+    constexpr uint8_t kFormTypeWeaponMod = 0x67;
     constexpr uint32_t kAmmoValue = 0x7C;
     constexpr uint32_t kLevEntryCount = 0x04;
     constexpr uint32_t kLevListGlobal = 0x40;

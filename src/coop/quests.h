@@ -51,6 +51,21 @@ namespace coop
     bool IsGameFile(const std::string& name);
     bool FromGameFile(uint32_t formId, const std::vector<std::string>& loadOrder);
     bool IsPerPlayerQuest(uint32_t formId, const std::vector<std::string>& loadOrder);
+    // Old World Blues' stealth suit. Its quest does nothing while this variable is set: the pick-up that brings the
+    // robot scorpions sets it, for the 27 s until Mobius has spoken, and only the host's scorpion quest ends that.
+    constexpr uint32_t kStealthSuitQuest = 0x00BE3D, kSuitQuietVar = 47;
+    constexpr uint32_t kSuitQuietMs = 27000;
+    // Whether "the player" is in combat, for the quests that run for each player: a friend's game holds its copies of
+    // the host's NPCs out of combat, so the host says it. Nobody who is down is: a stimpak wouldn't get them up.
+    constexpr bool InCombatForOwnQuest(bool gameSaysSo, bool hostSaysSo, bool down)
+    {
+        return !down && (gameSaysSo || hostSaysSo);
+    }
+    // whether a friend's suit has been quiet for long enough; <since> is when it was first seen so, 0 when it wasn't
+    bool SuitQuietEnds(bool quiet, uint32_t now, uint32_t& since);
+    // whether this spell, which the story casts on "the player", is meant for every player: the rest after a DLC's start
+    // or end, or a long scene. The others follow what one player wears, carries or has learned.
+    bool HealsEveryone(uint32_t spell, const std::vector<std::string>& loadOrder);
     bool HostRunsQuestsOf(uint32_t formId, const std::vector<std::string>& loadOrder,
         const std::vector<std::string>& questMods);
     // whether the host's values of this quest's script variables go to friends

@@ -363,6 +363,24 @@ namespace coop
         return besidePlayer && jumped;
     }
 
+    // Seconds after it was put back, the game can set an actor down again where it did at an earlier arrival, with the
+    // host long gone from there (Alexander of the 188 trading post, to the unit where the host arrived two travels
+    // before, 2026-12-23; what in the game keeps that spot isn't known).
+    constexpr size_t kSetDownKept = 8;
+    inline void NoteSetDown(std::vector<Pose>& spots, const Pose& at)
+    {
+        if (spots.size() >= kSetDownKept)
+            spots.erase(spots.begin());
+        spots.push_back(at);
+    }
+    inline bool JumpedOntoOldSpot(const Pose& before, const Pose& now, bool nowInFarPlace, const std::vector<Pose>& spots)
+    {
+        for (const Pose& spot : spots)
+            if (JumpedOntoPlayer(before, now, nowInFarPlace, spot))
+                return true;
+        return false;
+    }
+
     // An actor the game moves to the host again and again (a Radscorpion every frame for 14 s, 398 times in one lab run,
     // 2026-12-22) stays there after a few tries: each one takes its body out of the physics world and puts it in again.
     struct PutBacks

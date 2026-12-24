@@ -97,6 +97,7 @@ namespace coop
             // the game reuses the IDs of references it has deleted: what we knew of an item we removed or picked up
             // under this ID isn't this copy's, and would make it look like our own drop
             m_removed.erase(ourRef);
+            m_before.erase(ourRef);
             m_taken.erase(ourRef);
             Forget(ourRef);
             if (Drop* d = WaitingDrop(ourRef))
@@ -126,8 +127,44 @@ namespace coop
             static_cast<int32_t>(heard->second - taken->second) >= static_cast<int32_t>(kTakeSettleMs);
     }
 
+    void FriendItems::Loading()
+    {
+        std::map<uint32_t, Before> before;
+        for (const auto& [hostRef, ours] : m_copies)
+            if (auto seen = m_seen.find(ours); ours && seen != m_seen.end())
+                before[ours] = {hostRef, seen->second.base, seen->second.pose};
+        Clear();
+        m_before = std::move(before);
+    }
+
+    void FriendItems::KnowAgain(const std::vector<LocalItem>& local, uint32_t now)
+    {
+        if (m_before.empty())
+            return;
+        if (!m_started)
+            m_beforeUntil = now + kKnowAgainMs;
+        for (const LocalItem& l : local)
+        {
+            auto b = m_before.find(l.ref);
+            if (b == m_before.end() || !l.present)
+                continue;
+            const Before was = b->second;
+            m_before.erase(b);
+            const float dx = l.x - was.pose.x, dy = l.y - was.pose.y, dz = l.z - was.pose.z;
+            auto host = m_host.find(was.hostRef);
+            if (l.base != was.base || dx * dx + dy * dy + dz * dz > kKnowAgainDistance * kKnowAgainDistance ||
+                (host != m_host.end() && host->second.base != l.base) || !m_copies.emplace(was.hostRef, l.ref).second)
+                continue;
+            if (host == m_host.end())
+                m_boundAt[was.hostRef] = now;   // it goes if the host never says that it is there
+        }
+        if (static_cast<int32_t>(now - m_beforeUntil) >= 0)
+            m_before.clear();
+    }
+
     void FriendItems::Clear()
     {
+        m_before.clear();
         m_takenAt.clear();
         m_host.clear();
         m_heardAt.clear();
@@ -179,6 +216,7 @@ namespace coop
     ItemActions FriendItems::Look(const std::vector<LocalItem>& local, bool sameArea, uint32_t now)
     {
         ItemActions out;
+        KnowAgain(local, now);
         struct TakeSeen { uint32_t ourRef; uint32_t copyOf; net::ItemTake take; Drop* drop = nullptr; };
         struct DropSeen { uint32_t ref; net::ItemDrop drop; };
         std::vector<TakeSeen> takes;
@@ -445,7 +483,10 @@ namespace coop
                 if (copy != m_copies.end())
                 {
                     if (copy->second && looked.find(copy->second) == looked.end())
+                    {
                         out.remove.push_back(copy->second);
+                        out.removeKinds[copy->second] = h.base;
+                    }
                     m_copies.erase(copy);
                 }
                 m_heardAt.erase(it->first);
@@ -574,7 +615,13 @@ namespace coop
         out.takes.insert(out.takes.end(), m_lateTakes.begin(), m_lateTakes.end());
         m_lateTakes.clear();
         for (uint32_t ref : out.remove)
+        {
+            if (auto l = looked.find(ref); l != looked.end())
+                out.removeKinds[ref] = l->second.base;
+            else if (auto s = m_seen.find(ref); s != m_seen.end())
+                out.removeKinds.emplace(ref, s->second.base);
             m_removed.insert(ref);
+        }
         if (m_taken.size() > kMaxKnownItems)
             m_taken.clear();
         for (auto it = m_removed.begin(); it != m_removed.end();)

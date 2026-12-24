@@ -8,6 +8,7 @@
 #include "coop/quests.h"
 #include "coop/searches.h"
 #include "game/addresses.h"
+#include "game/box_answers.h"
 #include "game/game.h"
 #include "game/npcs.h"
 #include "game/internal.h"
@@ -315,6 +316,23 @@ namespace game
         ++m_looks;
     }
 
+    // The host's scorpion quest lets only the host's own suit speak and help again.
+    void Quests::EndSuitQuiet(uint32_t now)
+    {
+        for (size_t i = 0; i < m_loadOrder.size(); ++i)
+        {
+            if (_stricmp(m_loadOrder[i].c_str(), "OldWorldBlues.esm") != 0)
+                continue;
+            uint32_t id = static_cast<uint32_t>(i << 24) | coop::kStealthSuitQuest;
+            bool set = false;
+            for (const auto& [var, value] : QuestVariables(id))
+                set = set || (var == coop::kSuitQuietVar && value != 0);
+            if (coop::SuitQuietEnds(set, now, m_suitQuietSince) && WriteScriptVar(LookupForm(id), coop::kSuitQuietVar, 0))
+                LOG_INFO("Quests: our stealth suit was told to be quiet, and works again");
+            return;
+        }
+    }
+
     void Quests::Friend(coop::Coop& coop, uint32_t now)
     {
         if (!m_detachedAll)
@@ -334,12 +352,17 @@ namespace game
             coop.TakeScriptVars();   // from before the save we have loaded since
             coop.AskScriptVars();
         }
+        std::vector<net::ScriptVar> told = LateScriptVars();
         for (const net::ScriptVar& v : coop.TakeScriptVars())
+            told.push_back(v);
+        for (const net::ScriptVar& v : told)
         {
             TESForm* form = LookupForm(v.form);
             bool quest = form && (form->typeID == kFormType_TESQuest || form->typeID == kFormType_TESGlobal);
             if (quest && (coop::IsOwnImplantVar(v.form, v.var) ||
                 !coop::SharesVariablesOf(v.form, m_loadOrder, coop.QuestMods())))
+                continue;
+            if (!quest && KeepVarForLater(v))
                 continue;
             if (!quest)
                 form = m_npcs && m_npcs->OurRefOf(v.form) ? m_npcs->OurRefOf(v.form) :
@@ -349,6 +372,12 @@ namespace game
             OwnSearchTold(v.form, v.var, v.bits);
             if (quest && !coop::IsSearchVar(v.form, v.var))   // each player's own: not compared
                 m_hostVars[{v.form, v.var}] = v.bits;
+        }
+
+        if (coop::IsDue(now, m_nextSuitLook))
+        {
+            m_nextSuitLook = now + 1000;
+            EndSuitQuiet(now);
         }
 
         bool quiet = !coop::IsDue(now, m_quietUntil);

@@ -5,6 +5,7 @@
 #include "coop/clock.h"
 #include "coop/locks.h"
 #include "coop/quests.h"
+#include "game/box_answers.h"
 #include "game/game.h"
 #include "game/progress.h"
 #include "log.h"
@@ -148,31 +149,59 @@ namespace game
         return k;
     }
 
+    void Activations::RunQuestCommandOf(const coop::Coop::QuestCommandFrom& q, uint32_t now)
+    {
+        const net::QuestCommand& c = q.command;
+        std::string who = m_coop->NameOf(q.playerId);
+        const char* skipped = nullptr;
+        bool done = false;
+        if (!HostsQuest(c.quest))
+            skipped = "not a quest the host runs";
+        else if (!m_questGate.Take(q.playerId, now))
+            skipped = "too many this second";
+        else if (!(skipped = coop::RefuseQuestCommand(Check(q))))
+        {
+            FinishFriendsSurgery(c);
+            done = RunQuestCommand(c, &skipped);
+        }
+        if (done)
+            ++m_questRun;
+        else
+            ++m_refused;
+        LOG_INFO("Quests: %s's script %08X on %08X did %s %08X %u %u: %s", who.c_str(), c.script, c.source,
+            QuestCommandName(c.kind), c.quest, c.number, c.on, done ? "done here" : skipped ? skipped :
+            "the game didn't");
+    }
+
     void Activations::RunQuestCommands(uint32_t now)
     {
         for (const coop::Coop::QuestCommandFrom& q : m_coop->TakeQuestCommands())
+            RunQuestCommandOf(q, now);
+    }
+
+    // A friend's answer to a script's box: that script runs here as if we had given it (game/box_answers.h)
+    void Activations::RunBoxAnswers(uint32_t now)
+    {
+        for (const coop::Coop::BoxAnswerFrom& a : m_coop->TakeBoxAnswers())
         {
-            const net::QuestCommand& c = q.command;
-            std::string who = m_coop->NameOf(q.playerId);
-            const char* skipped = nullptr;
-            bool done = false;
-            if (!HostsQuest(c.quest))
-                skipped = "not a quest the host runs";
-            else if (!m_questGate.Take(q.playerId, now))
-                skipped = "too many this second";
-            else if (!(skipped = coop::RefuseQuestCommand(Check(q))))
-            {
-                FinishFriendsSurgery(c);
-                done = RunQuestCommand(c, &skipped);
-            }
-            if (done)
-                ++m_questRun;
-            else
+            TESObjectREFR* ref = Ours(a.answer.ref) ? LookupRef(a.answer.ref) : nullptr;
+            coop::Pose them, it;
+            bool close = ref && m_coop->PlayerPose(a.playerId, them) && GetPose(ref, it) &&
+                coop::Within(them, it, LoadedReach());
+            const char* refused = !close ? "they aren't near it" : !m_answerGate.Take(a.playerId, now) ?
+                "too many this second" : RefuseBoxAnswer(ref, a.answer);
+            if (!refused && !GiveBoxAnswer(a.playerId, a.answer))
+                refused = "someone else has just answered it";
+            if (refused)
                 ++m_refused;
-            LOG_INFO("Quests: %s's script %08X on %08X did %s %08X %u %u: %s", who.c_str(), c.script, c.source,
-                QuestCommandName(c.kind), c.quest, c.number, c.on, done ? "done here" : skipped ? skipped :
-                "the game didn't");
+            LOG_INFO("Boxes: %s pressed button %u on %08X (script %08X, %zu variables, %zu questions about them): %s",
+                m_coop->NameOf(a.playerId).c_str(), a.answer.button, a.answer.ref, a.answer.script, a.answer.own.size(),
+                a.answer.facts.size(), refused ? refused : "to be run here");
         }
+        RunAnsweredScripts();
+        for (const auto& [player, answer] : TakeUnrunAnswers())
+            for (const net::QuestCommand& c : answer.commands)
+                RunQuestCommandOf({player, c}, now);
     }
 
     void Activations::Update(uint32_t now)
@@ -194,13 +223,25 @@ namespace game
                 SendQuestCommandsOf(nullptr);
             m_sendingQuestCommands = friendIn;
         }
+        SetBoxRole(!in ? BoxRole::None : friendIn ? BoxRole::Friend : BoxRole::Host);
         if (!in)
             return;
         if (friendIn)
+        {
             for (const net::QuestCommand& c : TakeQuestCommands())
                 m_coop->SendQuestCommand(c);
+            for (const net::BoxAnswer& a : TakeBoxAnswers())
+            {
+                m_coop->SendBoxAnswer(a);
+                LOG_INFO("Boxes: we pressed button %u on %08X (script %08X); told the host, with %zu quest commands",
+                    a.button, a.ref, a.script, a.commands.size());
+            }
+        }
         else if (m_coop->GetRole() == coop::Role::Host)
+        {
             RunQuestCommands(now);
+            RunBoxAnswers(now);
+        }
         UpdateOwnUseLock(now, InDialogue());
         for (uint32_t ref : TakeActivations())
         {

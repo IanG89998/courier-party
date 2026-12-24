@@ -879,7 +879,7 @@ namespace coop
         if (type == MsgType::ItemMoves)
         {
             ItemMoves m;
-            if (!Decode(r, m))
+            if (!Decode(r, m) || m_itemsUnseen)
                 return;
             for (const ItemMove& move : m.moves)
             {
@@ -1026,6 +1026,17 @@ namespace coop
             if (m_questCommands.size() >= kMaxQueuedQuestCommands)
                 return LOG_WARN("Too many quest commands from %s at once; dropped one", player.name.c_str());
             m_questCommands.push_back({player.id, m});
+            return;
+        }
+
+        if (type == MsgType::BoxAnswer)
+        {
+            BoxAnswer m;
+            if (!Decode(r, m))
+                return;
+            if (m_boxAnswers.size() >= kMaxQueuedBoxAnswers)
+                return LOG_WARN("Too many boxes answered by %s at once; dropped one", player.name.c_str());
+            m_boxAnswers.push_back({player.id, std::move(m)});
             return;
         }
 
@@ -2843,15 +2854,24 @@ namespace coop
             return;
         }
         float dx = m_myPose.x - last.x, dy = m_myPose.y - last.y, dz = m_myPose.z - last.z;
-        if (m_myPose.space == last.space && dx * dx + dy * dy + dz * dz <= kTeleportDistance * kTeleportDistance)
-            return;
+        // A player who falls out of the rooms is put back at the entrance by the game. That was taken for a trip that
+        // leads the group, and the other player was moved there too, in the middle of their fight (2026-12-23)
+        std::vector<std::pair<uint32_t, float>> heights = m_heights;
+        if (m_myPose.space != last.space || dx * dx + dy * dy + dz * dz > kTeleportDistance * kTeleportDistance)
+            m_heights.clear();
+        while (!m_heights.empty() && now - m_heights.front().first > kFallMs)
+            m_heights.erase(m_heights.begin());
+        m_heights.emplace_back(now, m_myPose.z);
+        // first: a trip shorter than a teleport is an arrival too, or everyone else stands still until the gate gives up
         if (m_expecting && SamePlace(m_myPose, m_expect))
         {
             m_expecting = false;
-            LOG_DEBUG("Arrived where the group went (place %08X)", m_myPose.space);
+            LOG_INFO("Arrived where the group went (place %08X)", m_myPose.space);
             SendArrived();
             return;
         }
+        if (m_myPose.space == last.space && dx * dx + dy * dy + dz * dz <= kTeleportDistance * kTeleportDistance)
+            return;
         if (m_expecting)
             SendArrived();
         m_expecting = false;
@@ -2859,6 +2879,12 @@ namespace coop
         if (solo && m_gateTrip && now - m_gateTrip < kGateTripMs)   // all agreed to go
             solo = false;
         m_soloTo = 0;
+        if (m_myPose.space == last.space && !heights.empty() && heights.front().second - last.z >= kFallHeight)
+        {
+            LOG_INFO("We fell %.0f units and the game put us back at %.0f, %.0f, %.0f in the same place: not a trip, the "
+                "others stay where they are", heights.front().second - last.z, m_myPose.x, m_myPose.y, m_myPose.z);
+            return;
+        }
         if (solo)
         {
             LOG_INFO("We went through a door to place %08X (%.0f, %.0f, %.0f); the others stay where they are",
@@ -3389,12 +3415,28 @@ namespace coop
         {
             m_myItems = items;
             m_itemsNew = true;
+            m_itemsUnseen = false;
         }
+    }
+
+    // The friend's copies of the host's items were known by their old IDs after a load. The host then said the items it had
+    // made before were gone, and the friend's game deleted whatever had those IDs by now, such as another plugin's own
+    // objects (Johnny Guitar's, which then crashed: +30D0D, +21896; 2026-12-23).
+    void Coop::ForgetItems()
+    {
+        m_friendItems.Loading();
+        m_itemMoves.clear();
+        m_itemLeads.clear();
+        m_lastMoveSent.clear();
+        m_myItems.clear();
+        m_itemsNew = false;
+        // What we sent stays known: a friend who doesn't load with us still has copies, and has to hear that they are gone
+        m_itemsUnseen = m_role == Role::Host;
     }
 
     void Coop::SendItems(uint32_t now)
     {
-        if (m_players.empty())
+        if (m_players.empty() || m_itemsUnseen)
             return;
         bool all = now - m_lastItemsSent >= kItemResendMs;
         if (!all && !m_itemsNew)
@@ -3443,16 +3485,16 @@ namespace coop
         m_sentItems = std::move(now_);
     }
 
-    void Coop::AskNpcSpots(const std::vector<uint32_t>& refs)
+    void Coop::AskNpcSpots(const std::vector<HeldNpc>& held)
     {
-        if (m_role != Role::Friend || !InGame() || refs.empty())
+        if (m_role != Role::Friend || !InGame() || held.empty())
             return;
         NpcSpotAsk m;
-        for (uint32_t ref : refs)
-            if (m.refs.size() < kMaxNpcSpotAsks && IsSharedRef(ref) && !IsMadeWhilePlaying(ref) &&
-                std::find(m.refs.begin(), m.refs.end(), ref) == m.refs.end())
-                m.refs.push_back(ref);
-        if (!m.refs.empty())
+        for (const HeldNpc& h : held)
+            if (m.held.size() < kMaxNpcSpotAsks && IsSharedRef(h.ref) && !IsMadeWhilePlaying(h.ref) &&
+                std::none_of(m.held.begin(), m.held.end(), [&](const HeldNpc& o) { return o.ref == h.ref; }))
+                m.held.push_back(h);
+        if (!m.held.empty())
             m_net->Send(1, Encode(m), true);
     }
 
@@ -3609,6 +3651,12 @@ namespace coop
     {
         if (m_role == Role::Friend && m_friendState == FriendState::Joined)
             m_net->Send(1, Encode(command), true);
+    }
+
+    void Coop::SendBoxAnswer(const BoxAnswer& answer)
+    {
+        if (m_role == Role::Friend && m_friendState == FriendState::Joined)
+            m_net->Send(1, Encode(answer), true);
     }
 
     PeerId Coop::PeerOfPlayer(uint8_t playerId) const

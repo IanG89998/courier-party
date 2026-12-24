@@ -28,6 +28,10 @@ namespace coop
     // after our pick-up, the host's game has this long to say the item is gone; if it still says it is there after
     // that (it refused the pick-up, or gave the ID to a new item), the host's item is shown here again
     constexpr uint32_t kTakeSettleMs = 4000;
+    // Copies that are in our save are known again after a load by their ID, kind and place, for this long after the
+    // first look. An ID alone isn't enough: the game gives it to something else.
+    constexpr uint32_t kKnowAgainMs = 15000;
+    constexpr float kKnowAgainDistance = 200;
 
     // The game counts every light as an item, but only one with "can be carried" set can be picked up: a lamp fixed
     // to a wall or ceiling isn't an item to share
@@ -68,6 +72,7 @@ namespace coop
     {
         std::vector<net::ItemState> make;
         std::vector<uint32_t> remove;
+        std::map<uint32_t, uint32_t> removeKinds;   // what each of those is, so that nothing else with its ID goes
         std::vector<uint32_t> enable;
         struct Parent { uint32_t ref; bool on; };
         std::vector<Parent> parents;
@@ -104,6 +109,8 @@ namespace coop
         uint32_t OurRefOf(uint32_t hostRef) const;
         uint32_t HostRefOf(uint32_t ourRef) const;
         void Clear();
+        // a save loads here: forgets all, but knows a copy again that lies there after the load as it did before
+        void Loading();
         size_t Copies() const { return m_copies.size(); }
 
     private:
@@ -138,6 +145,10 @@ namespace coop
         struct ParentGap { uint32_t firstWord = 0; bool asked = false; };
         std::map<uint32_t, ParentGap> m_parentGaps;
         void Taken(uint32_t ourRef, uint32_t hostRef);
+        struct Before { uint32_t hostRef = 0, base = 0; ItemPose pose; };
+        std::map<uint32_t, Before> m_before;   // our copies before the load, by our ref
+        uint32_t m_beforeUntil = 0;
+        void KnowAgain(const std::vector<LocalItem>& local, uint32_t now);
         std::map<uint32_t, uint32_t> m_takenAt;   // the host's ref of each of our pick-ups: when
         bool HostKept(uint32_t hostRef) const;
         std::map<uint32_t, int32_t> m_inventory, m_inventoryBefore;

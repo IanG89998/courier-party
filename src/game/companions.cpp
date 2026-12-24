@@ -149,6 +149,8 @@ namespace game
             it = ScriptVarOf(it->first, coop::kGuardHiredVar) == 1 ? std::next(it) : m_guards.erase(it);
     }
 
+    bool GuardIsHired(uint32_t ref) { return ScriptVarOf(ref, coop::kGuardHiredVar) == 1; }
+
     void OrrisWalks(coop::Coop& coop, bool walks)
     {
         TESObjectREFR* orris = LookupRef(coop::kOrris);

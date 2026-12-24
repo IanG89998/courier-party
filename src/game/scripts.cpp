@@ -116,6 +116,11 @@ namespace game
         Script* g_madeAdd = nullptr;
         Script* g_madeCount = nullptr;
         Script* g_madeGet = nullptr;
+        Script* g_lostClear = nullptr;
+        Script* g_lostAdd = nullptr;
+        Script* g_lostCount = nullptr;
+        Script* g_lostGet = nullptr;
+        Script* g_lostGetBase = nullptr;
         Script* g_resurrect = nullptr;
         Script* g_unconscious = nullptr;
         Script* g_ghost = nullptr;
@@ -1519,6 +1524,39 @@ namespace game
             "Begin Function {iIndex}\n"
             "  set rMade to AuxVarGetRef \"_NVCoopMade\" iIndex\n"
             "  SetFunctionValue rMade\n"
+            "End\n");
+        // copies of ours the game has unloaded: they aren't there to be noted as references, so by their number
+        g_lostClear = Compile("forget lost copies",
+            "Begin Function {}\n"
+            "  AuxVarErase \"_NVCoopLost\"\n"
+            "  AuxVarErase \"_NVCoopLostBase\"\n"
+            "End\n");
+        g_lostAdd = Compile("note a lost copy",
+            "int iNumber\n"
+            "ref rBase\n"
+            "Begin Function {iNumber, rBase}\n"
+            "  AuxVarSetFlt \"_NVCoopLost\" iNumber -1\n"
+            "  AuxVarSetRef \"_NVCoopLostBase\" rBase -1\n"
+            "End\n");
+        g_lostCount = Compile("count lost copies",
+            "int iCount\n"
+            "Begin Function {}\n"
+            "  set iCount to AuxVarSize \"_NVCoopLost\"\n"
+            "  SetFunctionValue iCount\n"
+            "End\n");
+        g_lostGet = Compile("a lost copy",
+            "int iIndex\n"
+            "int iNumber\n"
+            "Begin Function {iIndex}\n"
+            "  set iNumber to AuxVarGetFlt \"_NVCoopLost\" iIndex\n"
+            "  SetFunctionValue iNumber\n"
+            "End\n");
+        g_lostGetBase = Compile("a lost copy's base",
+            "int iIndex\n"
+            "ref rBase\n"
+            "Begin Function {iIndex}\n"
+            "  set rBase to AuxVarGetRef \"_NVCoopLostBase\" iIndex\n"
+            "  SetFunctionValue rBase\n"
             "End\n");
         // Not ResurrectActor 1 (get up where it lies): that keeps the dead body's skeleton, and kNVSE's blend
         // smoothing data on its bones points past the blend arrays the revived actor builds again, so kNVSE's

@@ -186,6 +186,20 @@ namespace game
             return false;
         }
 
+        // Which bones belong to limbs that are off this body in our game
+        std::vector<bool> GoneBones(TESObjectREFR* actor, const std::vector<std::pair<std::string, char*>>& bones)
+        {
+            std::vector<bool> out(bones.size(), false);
+            if (uint16_t gone = GoneLimbsMask(actor))
+                for (int limb = 0; limb < 15; ++limb)
+                    if (gone & (1u << limb))
+                        if (char* start = static_cast<char*>(FindLimbStart(actor, LimbNode(actor, limb))))
+                            for (size_t i = 0; i < bones.size(); ++i)
+                                if (IsUnder(bones[i].second, start))
+                                    out[i] = true;
+            return out;
+        }
+
         int16_t Pack(float v) { return static_cast<int16_t>(std::lround((std::clamp)(v, -1.0f, 1.0f) * 32767.0f)); }
         float Unpack(int16_t v) { return static_cast<float>(v) / 32767.0f; }
     }
@@ -236,8 +250,14 @@ namespace game
                 out.quats[i * 4 + k] = Pack(q[k]);
         }
         out.world.resize(bones.size() * net::NpcPose::kWorldPerBone);
+        // A limb shot off lies where it fell, and the body is whole in the other games (we don't cut copies): with the
+        // loose head's place in the pose, the neck there reached all the way to it (2026-12-23). So no place is sent
+        // for it (all zero, as for a bone with no body), and there it goes with the rest of the body
+        const std::vector<bool> loose = GoneBones(actor, bones);
         for (size_t i = 0; i < bones.size(); ++i)
         {
+            if (loose[i])
+                continue;
             int16_t* w = &out.world[i * net::NpcPose::kWorldPerBone];
             void* body = RigidBodyOf(bones[i].second);
             if (!body)
@@ -282,19 +302,17 @@ namespace game
                 }
         if (matched * 2 < pose.names.size())
             return false;
-        std::vector<bool> skip(bones.size(), false);
-        if (uint16_t gone = GoneLimbsMask(actor))
-            for (int limb = 0; limb < 15; ++limb)
-                if (gone & (1u << limb))
-                    if (char* start = static_cast<char*>(FindLimbStart(actor, LimbNode(actor, limb))))
-                        for (size_t i = 0; i < bones.size(); ++i)
-                            if (IsUnder(bones[i].second, start))
-                                skip[i] = true;
+        const std::vector<bool> skip = GoneBones(actor, bones);
+        const bool places = pose.world.size() == pose.names.size() * net::NpcPose::kWorldPerBone;
+        auto placed = [&](size_t i) {
+            const int16_t* w = &pose.world[i * net::NpcPose::kWorldPerBone];
+            return w[0] || w[1] || w[2] || w[3];
+        };
         for (size_t i = 0; i < pose.names.size(); ++i)
         {
             int j = match[i];
-            if (j < 0 || skip[j])
-                continue;
+            if (j < 0 || skip[j] || (places && !placed(i) && RigidBodyOf(bones[j].second)))
+                continue;   // the last: off the body there, whole here, so it keeps its own turn
             float q[4] = {Unpack(pose.quats[i * 4]), Unpack(pose.quats[i * 4 + 1]), Unpack(pose.quats[i * 4 + 2]),
                 Unpack(pose.quats[i * 4 + 3])};
             ToMatrix(q, reinterpret_cast<float*>(bones[j].second + kRotate));
@@ -319,16 +337,22 @@ namespace game
         ToMatrix(nq, reinterpret_cast<float*>(node + kRotate));
         struct { float time = 0; uint8_t flags[12] = {}; } update;
         reinterpret_cast<void(__thiscall*)(void*, void*)>(addr::kNiAVObjectUpdate)(node, &update);
-        if (pose.world.size() == pose.names.size() * net::NpcPose::kWorldPerBone)
+        if (places)
             for (size_t i = 0; i < pose.names.size(); ++i)
             {
                 const int16_t* w = &pose.world[i * net::NpcPose::kWorldPerBone];
                 int j = match[i];
-                if (j < 0 || skip[j] || (!w[0] && !w[1] && !w[2] && !w[3]))
-                    continue;
-                void* body = RigidBodyOf(bones[j].second);
+                void* body = j < 0 || skip[j] ? nullptr : RigidBodyOf(bones[j].second);
                 if (!body)
                     continue;
+                if (!placed(i))   // where the rest of the body carries it (its node was updated above)
+                {
+                    float t[4] = {}, q[4];
+                    std::copy_n(reinterpret_cast<const float*>(bones[j].second + layout::kNodeWorldTranslate), 3, t);
+                    ToQuat(reinterpret_cast<const float*>(bones[j].second + layout::kNodeWorldRotate), q);
+                    BodySet(body, t, q);
+                    continue;
+                }
                 float q[4] = {Unpack(w[0]), Unpack(w[1]), Unpack(w[2]), Unpack(w[3])};
                 float t[4] = {pose.x + w[4] / net::NpcPose::kWorldUnit, pose.y + w[5] / net::NpcPose::kWorldUnit,
                     pose.z + w[6] / net::NpcPose::kWorldUnit, 0};
@@ -386,6 +410,12 @@ namespace game
             r.world.resize(b.world.size());
             for (size_t i = 0; i + kPer <= b.world.size(); i += kPer)
             {
+                if ((!a.world[i] && !a.world[i + 1] && !a.world[i + 2] && !a.world[i + 3]) ||
+                    (!b.world[i] && !b.world[i + 1] && !b.world[i + 2] && !b.world[i + 3]))
+                {   // no place on one side (that limb came off in between): nothing to go between
+                    std::copy_n(&b.world[i], kPer, &r.world[i]);
+                    continue;
+                }
                 float dot = 0, q[4], n = 0;
                 for (int k = 0; k < 4; ++k)
                     dot += Unpack(a.world[i + k]) * Unpack(b.world[i + k]);

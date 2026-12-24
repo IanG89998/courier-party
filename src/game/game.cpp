@@ -19,6 +19,7 @@
 #include "coop/talk_log.h"
 #include "coop/vats_feel.h"
 #include "coop/balance.h"
+#include "coop/shop_chests.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -40,6 +41,8 @@
 #include "game/addresses.h"
 #include "game/mover.h"
 #include "game/walk_guard.h"
+#include "game/weapon_wish.h"
+#include "game/witnesses.h"
 #include "log.h"
 
 #include "nvse/PluginAPI.h"
@@ -514,8 +517,10 @@ namespace game
 
     void SetWeaponOut(TESObjectREFR* ref, bool out)
     {
-        if (IsActor(ref))
-            reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool)>(addr::kActorSetWeaponOut)(ref, out);
+        if (!IsActor(ref))
+            return;
+        WishWeaponIfWished(ref->refID, out);
+        reinterpret_cast<void(__thiscall*)(TESObjectREFR*, bool)>(addr::kActorSetWeaponOut)(ref, out);
     }
 
     bool Jump(TESObjectREFR* ref)
@@ -996,7 +1001,7 @@ namespace game
         if (!g_compiled || !g_madeCount || !g_madeGet || !Player())
             return ids;
         int count = static_cast<int>(Number(g_madeCount, Player()));
-        constexpr int kMaxSaved = 128;
+        constexpr int kMaxSaved = 1024;
         for (int i = 0; i < count && i < kMaxSaved; ++i)
         {
             NVSEArrayVarInterface::Element result;
@@ -1007,6 +1012,37 @@ namespace game
                 ids.push_back(form->refID);
         }
         return ids;
+    }
+
+    void NoteLostCopies(const std::vector<std::pair<uint32_t, uint32_t>>& refsAndBases)
+    {
+        if (!g_compiled || !g_lostClear || !g_lostAdd || !Player())
+            return;
+        g_scripts->CallFunctionAlt(g_lostClear, Player(), 0);
+        for (const auto& [ref, base] : refsAndBases)
+            if (TESForm* form = LookupForm(base))
+                g_scripts->CallFunctionAlt(g_lostAdd, Player(), 2, ref & 0xFFFFFF, form);
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> SavedLostCopies()
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> out;
+        if (!g_compiled || !g_lostCount || !g_lostGet || !g_lostGetBase || !Player())
+            return out;
+        int count = static_cast<int>(Number(g_lostCount, Player()));
+        constexpr int kMaxSaved = 1024;
+        for (int i = 0; i < count && i < kMaxSaved; ++i)
+        {
+            NVSEArrayVarInterface::Element number, base;
+            if (!g_scripts->CallFunction(g_lostGet, Player(), nullptr, &number, 1, static_cast<uint32_t>(i)) ||
+                !g_scripts->CallFunction(g_lostGetBase, Player(), nullptr, &base, 1, static_cast<uint32_t>(i)))
+                continue;
+            uint32_t id = static_cast<uint32_t>(number.GetNumber());
+            TESForm* form = base.GetTESForm();
+            if (id && id <= 0xFFFFFF && form)
+                out.emplace_back(0xFF000000 | id, form->refID);
+        }
+        return out;
     }
 
     std::string DescribeRefs(const std::vector<uint32_t>& ids)
@@ -1308,6 +1344,29 @@ namespace game
             return reinterpret_cast<IsInventoryTypeFn>(addr::kIsInventoryObjectType)(type);
         }
 
+        uint64_t g_freedListed = 0;
+#ifdef NVCOOP_LAB
+        bool g_useFreedListed = false;
+#endif
+
+        // A cell's list can still hold an object the game has freed. Its memory may look whole, but a script run on it
+        // jumps to address 0 (FalloutNV.exe+1E1CCE), so nothing here may use it. The game's list is left as it is.
+        bool FreedButListed(const TESObjectCELL* cell, const TESObjectREFR* ref)
+        {
+            if (LookupForm(ref->refID) == ref)
+                return false;
+#ifdef NVCOOP_LAB
+            if (g_useFreedListed)
+                return false;
+#endif
+            ++g_freedListed;
+            static std::set<const void*> s_said;
+            if (s_said.size() < 50 && s_said.insert(ref).second)
+                LOG_WARN("Cells: %08X still lists an object the game has freed (it was %08X, flags %X, %s); left alone",
+                    cell->refID, ref->refID, ref->flags, ref->parentCell ? "with a cell" : "without a cell");
+            return true;
+        }
+
         void AddRefs(const TESObjectCELL* cell, TypeTest test, uint8_t baseType, std::vector<TESObjectREFR*>& out,
             const TESObjectREFR* around, float range, bool skipPersistent)
         {
@@ -1326,6 +1385,8 @@ namespace game
                     if (dx * dx + dy * dy > range * range)
                         continue;
                 }
+                if (FreedButListed(cell, ref))
+                    continue;
                 out.push_back(ref);
             }
         }
@@ -2833,6 +2894,139 @@ namespace game
         return c;
     }
 
+#ifdef NVCOOP_LAB
+    void LabListGuard(bool on) { g_useFreedListed = !on; }
+
+    std::string LabListed()
+    {
+        return "freed objects left alone: " + std::to_string(g_freedListed);
+    }
+
+    namespace
+    {
+        // an entry of a cell's list as it lies in memory, which may be freed
+        struct ListedRef { uint32_t table, id, flags, base, cell; uint8_t type; bool read; };
+
+        ListedRef ReadListed(const void* ref)
+        {
+            ListedRef r{};
+            __try
+            {
+                r.table = At<uint32_t>(ref, 0);
+                const auto* form = static_cast<const TESObjectREFR*>(ref);
+                r.type = form->typeID;
+                r.flags = form->flags;
+                r.id = form->refID;
+                r.base = reinterpret_cast<uint32_t>(form->baseForm);
+                r.cell = reinterpret_cast<uint32_t>(form->parentCell);
+                r.read = true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+            return r;
+        }
+
+        int LabList(const TESObjectCELL* cell, const void* head, const char* what, std::string& out)
+        {
+            struct Node { const void* data; const Node* next; };
+            int bad = 0, seen = 0;
+            for (auto* node = static_cast<const Node*>(head); node && seen < 20000; node = node->next, ++seen)
+            {
+                if (!node->data)
+                    continue;
+                const ListedRef r = ReadListed(node->data);
+                if (r.read && r.base && LookupForm(r.id) == node->data)
+                    continue;
+                ++bad;
+                char one[200];
+                std::snprintf(one, sizeof(one), " ; %s of %08X: %08X read=%d id=%08X type=%02X flags=%08X base=%08X "
+                    "cell=%08X table=%08X listed=%08X", what, cell->refID, reinterpret_cast<uint32_t>(node->data), r.read,
+                    r.id, r.type, r.flags, r.base, r.cell, r.table,
+                    r.read ? reinterpret_cast<uint32_t>(LookupForm(r.id)) : 0);
+                if (bad <= 6)
+                    out += one;
+            }
+            return bad;
+        }
+    }
+
+    std::string LabCellLists()
+    {
+        constexpr uint32_t kCellLoadedData = 0xC4, kScriptedRefs = 0x4C, kActivatingRefs = 0x54;
+        TESObjectREFR* player = Player();
+        TESObjectCELL* here = player ? player->parentCell : nullptr;
+        if (!here)
+            return "celllists: the player has no cell";
+        std::vector<const TESObjectCELL*> cells;
+        const void* world = At<const void*>(here, layout::kCellWorldSpace);
+        const void* tes = *reinterpret_cast<const void* const*>(layout::kTesSingleton);
+        const void* grid = tes ? At<const void*>(tes, layout::kTesGridCells) : nullptr;
+        if (world && grid)
+        {
+            const uint32_t size = At<uint32_t>(grid, layout::kGridSize);
+            auto* in = At<TESObjectCELL* const*>(grid, layout::kGridCellArray);
+            for (uint32_t i = 0; in && size <= 15 && i < size * size; ++i)
+                cells.push_back(in[i]);
+            cells.push_back(At<const TESObjectCELL*>(world, layout::kWorldPersistentCell));
+        }
+        else
+            cells.push_back(here);
+        int bad = 0;
+        std::string out;
+        for (const TESObjectCELL* cell : cells)
+        {
+            if (!cell)
+                continue;
+            bad += LabList(cell, &cell->objectList.m_listHead, "objects", out);
+            if (const auto* data = At<const uint8_t*>(cell, kCellLoadedData))
+            {
+                bad += LabList(cell, data + kScriptedRefs, "scripted", out);
+                bad += LabList(cell, data + kActivatingRefs, "activating", out);
+            }
+        }
+        return "celllists bad=" + std::to_string(bad) + out;
+    }
+
+    std::string LabFreedItem()
+    {
+        TESObjectREFR* player = Player();
+        TESObjectCELL* cell = player ? player->parentCell : nullptr;
+        if (!cell)
+            return "the player has no cell";
+        std::vector<TESObjectREFR*> refs;
+        ItemsNear(refs, LoadedReach());
+        auto gun = std::find_if(refs.begin(), refs.end(), [](const TESObjectREFR* r) {
+            return r->baseForm->typeID == kFormType_TESObjectWEAP && LookupForm(r->refID) == r; });
+        if (gun == refs.end())
+            return "no weapon lies here";
+        // what the crash dump had: the item's memory as it was, but no functions where its own were
+        static void* s_noFunctions[0x200] = {};
+        alignas(8) static uint8_t s_freed[sizeof(TESObjectREFR)];
+        memcpy(s_freed, *gun, sizeof(s_freed));
+        *reinterpret_cast<void**>(s_freed) = s_noFunctions + 0x40;
+        auto* freed = reinterpret_cast<TESObjectREFR*>(s_freed);
+        freed->flags |= layout::kRefDeleted | layout::kRefDisabled;
+        freed->parentCell = nullptr;
+        freed->posX = player->posX;
+        freed->posY = player->posY;
+        // in the list for this one look only: the game itself must not come upon it
+        auto& head = cell->objectList.m_listHead;
+        auto node = head;
+        node.data = freed;
+        const uint64_t before = g_freedListed;
+        head.next = &node;
+        ItemsNear(refs, LoadedReach());
+        head.next = node.next;
+        const bool found = std::find(refs.begin(), refs.end(), freed) != refs.end();
+        LOG_INFO("Lab: a freed item was listed; the look %s it", found ? "took" : "left out");
+        for (TESObjectREFR* r : refs)
+            ItemCondition(r);
+        return std::string(found ? "the look took it" : "the look left it out") + ", " +
+            std::to_string(g_freedListed - before) + " left alone, " + std::to_string(refs.size()) + " items looked at";
+    }
+#endif
+
     namespace
     {
         void SetWorldWeaponMods(TESObjectREFR* ref, uint8_t mods)
@@ -3044,7 +3238,15 @@ namespace game
         if (!ref)
             return;
         if ((ref->refID >> 24) == 0xFF)
+        {
+#ifdef NVCOOP_LAB
+            const TESForm* base = ref->baseForm;
+            LOG_INFO("Lab: deleting %08X (flags %08X, base %08X type %02X)%s", ref->refID, ref->flags, base ? base->refID : 0,
+                base ? base->typeID : 0, base && (base->typeID == kFormType_BGSProjectile || IsItem(base->refID)) ? "" :
+                ": NOT AN ITEM");
+#endif
             Remove(ref);
+        }
         else if (g_disable)
             g_scripts->CallFunctionAlt(g_disable, ref, 0);
     }
@@ -3346,9 +3548,10 @@ namespace game
             g_scripts->CallFunctionAlt(g_killPlain, ref, 0);
     }
 
-    void KillByPlayer(TESObjectREFR* ref)
+    void KillByPlayer(TESObjectREFR* ref, TESObjectREFR* friendsCharacter)
     {
         ModsOwnHurt ours;
+        NoteMurderer(ref, friendsCharacter);
         if (g_compiled && g_killByPlayer && ref)
             g_scripts->CallFunctionAlt(g_killByPlayer, ref, 0);
         else
@@ -4144,6 +4347,9 @@ namespace game
         struct SupplyList { TESForm* list; uint8_t original; };
         std::vector<SupplyList> g_supplyLists;
         std::vector<SupplyList> g_boxLists;
+        std::vector<SupplyList> g_shopLists;   // of those, what gives as often as in the plain game while a shop is filled
+        std::set<uint32_t> g_shopChests;
+        std::atomic<bool> g_shopsRead{false};
         struct AmmoValue { TESForm* ammo; uint32_t original; };
         std::vector<AmmoValue> g_ammoValues;
         struct AmmoCount { uint8_t* count; int32_t original; bool wide; };
@@ -4151,6 +4357,88 @@ namespace game
         bool g_armorAndLootRead = false;
         struct StyleWas { TESForm* style; float coverRadius, takeCover; uint8_t sideStep; uint16_t flags; };
         std::vector<StyleWas> g_styles;
+
+        template <class Use>
+        void ForEachNode(const void* first, Use&& use)
+        {
+            auto* node = reinterpret_cast<const uint8_t*>(first);
+            for (int n = 0; node && n < 1000; node = *reinterpret_cast<const uint8_t* const*>(node + 4), ++n)
+            {
+                const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(node);
+                if (!data)
+                    break;
+                use(data);
+            }
+        }
+
+        void ReadShops()
+        {
+            auto inList = [](const TESForm* list, auto&& use) {
+                ForEachNode(reinterpret_cast<const uint8_t*>(list) + layout::kLevListEntries, [&](const uint8_t* e) {
+                    if (auto* form = *reinterpret_cast<const TESForm* const*>(e))
+                        use(form);
+                });
+            };
+            std::map<const TESForm*, int> known;
+            std::function<int(const TESForm*)> goods = [&](const TESForm* form) -> int {
+                switch (form->typeID)
+                {
+                case layout::kFormTypeAmmo:
+                    return coop::kSupplies;
+                case layout::kFormTypeAlchemy:
+                    return At<uint8_t>(form, layout::kAlchFlags) & (layout::kAlchFood | layout::kAlchMedicine) ?
+                        coop::kSupplies : 0;
+                case layout::kFormTypeWeapon:
+                case layout::kFormTypeArmor:
+                case layout::kFormTypeWeaponMod:
+                    return coop::kGear;
+                case layout::kFormTypeLevItem:
+                    break;
+                default:
+                    return 0;
+                }
+                auto [it, added] = known.try_emplace(form, 0);
+                if (added)
+                {
+                    int all = 0;
+                    inList(form, [&](const TESForm* f) { all |= goods(f); });
+                    known[form] = all;
+                    return all;
+                }
+                return it->second;
+            };
+            std::set<const TESForm*> scarce, normal;
+            std::function<void(const TESForm*, bool)> walk = [&](const TESForm* form, bool within) {
+                if (form->typeID != layout::kFormTypeLevItem)
+                    return;
+                within = within || coop::ScarceInShops(goods(form));
+                if ((within ? scarce : normal).insert(form).second)
+                    inList(form, [&](const TESForm* f) { walk(f, within); });
+            };
+            const std::vector<std::string> order = LoadOrder();
+            for (const coop::ShopChests& shops : coop::kShopChests)
+                for (size_t i = 0; i < order.size() && i < 0xFF; ++i)
+                    if (_stricmp(order[i].c_str(), shops.file) == 0)
+                        for (size_t n = 0; n < shops.count; ++n)
+                        {
+                            const uint32_t id = static_cast<uint32_t>(i) << 24 | shops.bases[n];
+                            const TESForm* box = LookupForm(id);
+                            if (!box || box->typeID != layout::kFormTypeContainer)
+                                continue;
+                            g_shopChests.insert(id);
+                            ForEachNode(reinterpret_cast<const uint8_t*>(box) + layout::kContainerItemsOfBox,
+                                [&](const uint8_t* e) {
+                                    if (auto* form = *reinterpret_cast<const TESForm* const*>(e + 4))
+                                        walk(form, false);
+                                });
+                        }
+            for (const SupplyList& l : g_boxLists)
+                if (normal.count(l.list) && !scarce.count(l.list))
+                    g_shopLists.push_back(l);
+            g_shopsRead = true;
+            LOG_INFO("Balance: %zu merchants' chests; %zu of their lists keep the game's own chances there",
+                g_shopChests.size(), g_shopLists.size());
+        }
 
         void ReadArmorAndLoot()
         {
@@ -4258,6 +4546,7 @@ namespace game
                 });
             }
             size_t ammoInLists = g_ammoCounts.size();
+            ReadShops();
             for (TESForm* box : LoadedOfType(layout::kFormTypeContainer))
                 forEachNode(reinterpret_cast<const uint8_t*>(box) + layout::kContainerItemsOfBox, [&](const uint8_t* e) {
                     if (isAmmo(*reinterpret_cast<const TESForm* const*>(e + 4)))
@@ -4411,6 +4700,46 @@ namespace game
     }
 
     bool BalanceOn() { return g_balanceOn; }
+
+    bool IsShopChest(const TESObjectREFR* box)
+    {
+        return g_shopsRead && box && box->baseForm && g_shopChests.count(box->baseForm->refID) != 0;
+    }
+
+    std::string LabStock(uint32_t base)
+    {
+        TESObjectREFR* player = Player();
+        if (!player || !player->parentCell)
+            return "no cell here";
+        std::vector<TESObjectREFR*> boxes;
+        for (auto* node = &player->parentCell->objectList.m_listHead; node; node = node->next)
+            if (TESObjectREFR* ref = node->data; ref && ref->refID >> 24 == 0xFF && ref->baseForm && ref->baseForm->refID == base)
+                boxes.push_back(ref);
+        int gear = 0, supplies = 0, other = 0;   // kinds of items in each, added up
+        for (TESObjectREFR* box : boxes)
+        {
+            std::vector<Item> items;
+            Contents(box, items);
+            for (const Item& item : items)
+            {
+                const TESForm* form = LookupForm(item.id);
+                const int type = form ? form->typeID : 0;
+                const bool eaten = type == layout::kFormTypeAlchemy &&
+                    (At<uint8_t>(form, layout::kAlchFlags) & (layout::kAlchFood | layout::kAlchMedicine));
+                ++(type == layout::kFormTypeWeapon || type == layout::kFormTypeArmor || type == layout::kFormTypeWeaponMod ?
+                    gear : type == layout::kFormTypeAmmo || eaten ? supplies : other);
+            }
+        }
+        return "stock boxes=" + std::to_string(boxes.size()) + " gear=" + std::to_string(gear) + " supplies=" +
+            std::to_string(supplies) + " other=" + std::to_string(other);
+    }
+
+    void ShopChances(bool on)
+    {
+        for (const SupplyList& l : g_shopLists)
+            *(reinterpret_cast<uint8_t*>(l.list) + layout::kLevListChanceNone) = on || !g_balanceOn ? l.original :
+                coop::ScarceChanceNone(l.original, coop::CoopBalance().boxLootKept);
+    }
 
     bool KeyDown(int key)
     {

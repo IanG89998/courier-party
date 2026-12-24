@@ -15,5 +15,6 @@ namespace game
     // stale entry dropped, so the game makes the saved one afresh.
     bool InstallFreedFormGuard();
     uint32_t FreedFormsSkipped();
+    bool InstallLoadDeleteFix();   // an object that a load deletes leaves its cell while it is still whole
     std::string LabFreedForms();   // lab builds only: frees a few forms and says whether the guard knows it
 }

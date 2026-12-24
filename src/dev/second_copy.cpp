@@ -175,8 +175,9 @@ namespace
         }
     }
 
-    // the return addresses in [from, to) of this thread's stack: a stack overflow's own trace can't be walked
-    void LogReturnAddresses(const char* part, uintptr_t from, uintptr_t to, int most)
+    // the return addresses in [from, to) of this thread's stack, after the first few: a stack overflow's own trace can't
+    // be walked. Without a part only counts them
+    int LogReturnAddresses(const char* part, uintptr_t from, uintptr_t to, int most, int skip = 0)
     {
         int found = 0;
         for (uintptr_t at = from & ~uintptr_t{3}; at + 4 <= to && found < most; at += 4)
@@ -189,14 +190,16 @@ namespace
                     continue;
                 if (v[-5] != 0xE8 && v[-6] != 0xFF && v[-3] != 0xFF && v[-2] != 0xFF)
                     continue;
-                LOG_INFO("  %s %08X: %s+%X", part, static_cast<unsigned>(at), ModuleOf(v, offset),
-                    static_cast<unsigned>(offset));
                 ++found;
+                if (part && found > skip)
+                    LOG_INFO("  %s %08X: %s+%X", part, static_cast<unsigned>(at), ModuleOf(v, offset),
+                        static_cast<unsigned>(offset));
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
             }
         }
+        return found;
     }
 
     LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
@@ -230,7 +233,9 @@ namespace
             LOG_INFO("Stack overflow: esp %08X, stack base %08X; return addresses at the top, then the bottom:",
                 static_cast<unsigned>(esp), static_cast<unsigned>(base));
             LogReturnAddresses("top", esp, esp + 0x2000, 60);
-            LogReturnAddresses("bottom", base - 0x3000, base, 60);
+            // the last ones: what the thread was doing when the loop began
+            const int all = LogReturnAddresses(nullptr, base - 0x3000, base, 0x3000);
+            LogReturnAddresses("bottom", base - 0x3000, base, all, all > 80 ? all - 80 : 0);
         }
         Log::Flush();
         return EXCEPTION_CONTINUE_SEARCH;

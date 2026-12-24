@@ -1,6 +1,7 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/game.h"
+#include "game/box_answers.h"
 #include "game/far_cells.h"
 #include "game/gates.h"
 #include "game/level_up.h"
@@ -10,6 +11,7 @@
 #include "coop/searches.h"
 #include "game/script_vars.h"
 #include "coop/activator_uses.h"
+#include "coop/empty_caller.h"
 #include "coop/host_npcs.h"
 #include "coop/trigger_quests.h"
 #include "coop/chat.h"
@@ -112,6 +114,15 @@ namespace game
             {"ReleaseWeatherOverride", Kind::AddItem, nullptr, false, false, true}};
 
         uint32_t FormIdOf(const TESForm* f) { return f ? f->refID : 0; }
+        // A cast command's argument is the spell's magic part, which lies inside the spell's form
+        uint32_t SpellIdOf(const void* magic)
+        {
+            constexpr size_t kMagicInSpell = 0x18;
+            if (!magic)
+                return 0;
+            const auto* form = reinterpret_cast<const TESForm*>(static_cast<const char*>(magic) - kMagicInSpell);
+            return LookupForm(form->refID) == form && form->typeID == kFormType_SpellItem ? form->refID : 0;
+        }
 
         bool IsScreenOrControls(Kind k, const TESObjectREFR* on)
         {
@@ -269,11 +280,18 @@ namespace game
             case Kind::RemovePerk:
             case Kind::AddNote:
             case Kind::RemoveNote:
-            case Kind::CastOnSelf:
                 if (thisObj != player ||
                     !g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &form, &a))
                     return false;
                 c.form = FormIdOf(form);
+                break;
+            case Kind::CastOnSelf:
+                if (thisObj != player ||
+                    !g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj, eventList, &form, &a))
+                    return false;
+                c.form = SpellIdOf(form);
+                if (!coop::HealsEveryone(c.form, LoadOrder()))
+                    return false;
                 break;
             case Kind::AddImageSpaceModifier:
             case Kind::RemoveImageSpaceModifier:
@@ -497,7 +515,7 @@ namespace game
             default:
                 return false;
             }
-            c.form = FormIdOf(form);
+            c.form = w.kind == Kind::CastOnSelf ? SpellIdOf(form) : FormIdOf(form);
             if (!c.form || net::IsMadeWhilePlaying(c.form) || c.n[0] < 0 || c.n[0] > net::kMaxPlayerCommandNumber)
                 return false;
             if (w.kind == Kind::RemoveItem && c.n[0] > 0)
@@ -523,6 +541,31 @@ namespace game
             {
                 *result = 0;
                 return true;
+            }
+            if (uint8_t whose = g_mirroring && !w.kill && !w.weather ? AnswerQuestPlayer(scriptObj) : 0)
+            {
+                net::PlayerCommand c;
+                bool theirs = false;
+                if (w.popup)
+                {
+                    UInt32 offset = *opcodeOffsetPtr;
+                    TESForm* message = nullptr;
+                    float v[9] = {};
+                    theirs = w.params <= 10 && g_scripts->ExtractArgsEx(paramInfo, scriptData, &offset, scriptObj,
+                        eventList, &message, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) && message;
+                    c.kind = Kind::ShowBox;
+                    c.form = FormIdOf(message);
+                }
+                else
+                    theirs = Note(w, paramInfo, scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr, c);
+                if (theirs)
+                {
+                    ForPatient(whose, c);
+                    LOG_INFO("Boxes: %s %08X from script %08X is player %u's: done in their game, not here", w.name,
+                        c.form, scriptObj->refID, whose);
+                    *result = 0;
+                    return true;
+                }
             }
             if ((w.kind == Kind::RemoveItem || w.kind == Kind::RemoveNote) && g_mirroring && g_inLine &&
                 !g_replayingLine && thisObj && thisObj == Player() && scriptObj && !g_ourScripts.count(scriptObj))
@@ -635,7 +678,9 @@ namespace game
                 *result = 0;
                 return true;
             }
-            if (w.weather || IsOwnScreenEffect(w.kind, scriptObj))
+            // a quest that runs for each player: every game does it for its own, so nothing of it goes to the others
+            bool ownQuests = !w.kill && thisObj && thisObj == Player() && scriptObj && g_ownQuestScripts.count(scriptObj);
+            if (w.weather || ownQuests || IsOwnScreenEffect(w.kind, scriptObj))
                 return w.original(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                     opcodeOffsetPtr);
             if (g_holdPlayerEffects && w.kind == Kind::AddPlayerPackage && thisObj && thisObj != Player() &&
@@ -1018,6 +1063,50 @@ namespace game
         int g_scriptActivating = 0;
         std::vector<uint32_t> g_activations;
         constexpr size_t kMaxPendingActivations = 16;
+        uint32_t g_freedUsers = 0;
+#ifdef NVCOOP_LAB
+        bool g_useFreedUser = false;
+#endif
+        uint32_t IdAt(const TESForm* form)   // 0 where nothing can be read
+        {
+            MEMORY_BASIC_INFORMATION m;
+            constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            const auto* id = reinterpret_cast<const char*>(&form->refID);
+            if (!VirtualQuery(id, &m, sizeof(m)) || m.State != MEM_COMMIT || !(m.Protect & kReadable) ||
+                (m.Protect & PAGE_GUARD) ||
+                id + sizeof(UInt32) > static_cast<const char*>(m.BaseAddress) + m.RegionSize)
+                return 0;
+            __try
+            {
+                return form->refID;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)   // another thread gave the memory back just now
+            {
+                return 0;
+            }
+        }
+        // An object remembers who used it, or stepped into it, by address only. Its script can ask much later, when the
+        // game has freed that one: reading its ID then crashes (FalloutNV.exe+44E3AA). Then nobody used it.
+        void ForgetFreedUser(TESObjectREFR* ref)
+        {
+            if (!ref)
+                return;
+            auto* user = reinterpret_cast<TESForm*(__thiscall*)(TESObjectREFR*)>(addr::kGetActionRef)(ref);
+            if (!user)
+                return;
+            const uint32_t id = IdAt(user);
+            if (id && LookupForm(id) == user)
+                return;
+#ifdef NVCOOP_LAB
+            if (g_useFreedUser)
+                return;
+#endif
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*, TESObjectREFR*)>(addr::kSetActionRef)(ref, nullptr);
+            if (++g_freedUsers <= 50)
+                LOG_WARN("Scripted: %08X's script asks who used it last, and the game has freed them (at %p, %08X "
+                    "there now); nobody, then", ref->refID, static_cast<void*>(user), id);
+        }
         Cmd_Execute g_activateOriginal = nullptr;
         Cmd_Execute g_moveToOriginal = nullptr;
         Script* g_activateAs = nullptr;
@@ -1181,6 +1270,11 @@ namespace game
                 *result = 0;
                 return true;
             }
+            if (g_mirroring && InFriendsAnswer())
+            {
+                OutOfFriendsAnswer everyones;
+                return run();
+            }
             if (!g_screenFromHost || !g_hostRunsQuest || !scriptObj)
                 return run();
             coop::QuestCommandFacts f;
@@ -1205,7 +1299,8 @@ namespace game
             f.onActivate = coop::ScriptBlockAt(static_cast<const uint8_t*>(scriptData), scriptObj->info.dataLength,
                 *opcodeOffsetPtr) == coop::kBlockOnActivate ||
                 coop::IsSurgeryAnswer(scriptObj->refID, quest->refID, w.kind == net::QuestCommandKind::SetStage, number);
-            switch (coop::ForQuestCommand(f))
+            bool answer = f.hostQuest && !f.replaying && InOwnAnswer();   // it goes along with the answer
+            switch (answer ? coop::QuestCommandHere::ToHost : coop::ForQuestCommand(f))
             {
             case coop::QuestCommandHere::AsUsual:
                 return run();
@@ -1223,7 +1318,7 @@ namespace game
                 bool gameScript = scriptObj->refID != 0 && (scriptObj->refID >> 24) != 0xFF;
                 c.script = gameScript ? scriptObj->refID : 0;
                 c.source = thisObj && thisObj != Player() && (thisObj->refID >> 24) != 0xFF ? thisObj->refID : 0;
-                c.onActivate = f.onActivate ? 1 : 0;
+                c.onActivate = f.onActivate || answer ? 1 : 0;
                 if (w.kind == net::QuestCommandKind::CompleteQuest)
                     c.number = c.on = 0;
                 if (w.kind == net::QuestCommandKind::SetStage)
@@ -1233,6 +1328,8 @@ namespace game
                 if (!fits)
                     LOG_WARN("Quests: %s %08X %u from script %08X: out of range, not sent", w.name, quest->refID,
                         number, scriptObj->refID);
+                else if (answer)
+                    AddAnswersCommand(c);
                 else if (g_questCommands.size() < kMaxPendingQuestCommands &&
                     g_sentQuestCommands.ShouldSend(static_cast<uint8_t>(c.kind), c.quest, c.number, c.on,
                         GetTickCount()))
@@ -1441,6 +1538,7 @@ namespace game
                     pushed = true;
                 }
             }
+            ForgetFreedUser(thisObj);   // without anyone named, the game passes on who used it
             ++g_scriptActivating;
             bool done = g_activateOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                 opcodeOffsetPtr);
@@ -1476,10 +1574,23 @@ namespace game
         }
         bool GetActionRefWatched(COMMAND_ARGS)
         {
+            ForgetFreedUser(thisObj);
             bool done = g_getActionRefOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList,
                 result, opcodeOffsetPtr);
             if (UsedByLineSpeaker(thisObj) && Player())
                 *reinterpret_cast<UInt32*>(result) = Player()->refID;
+            return done;
+        }
+
+        std::atomic<bool> g_enemiesOnUs{false}, g_weAreDown{false};
+        Cmd_Execute g_isInCombatOriginal = nullptr;
+        bool IsInCombatWatched(COMMAND_ARGS)
+        {
+            bool done = g_isInCombatOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
+                opcodeOffsetPtr);
+            if (thisObj && thisObj == Player() && scriptObj && g_ownQuestScripts.count(scriptObj))
+                *result = coop::InCombatForOwnQuest(*result != 0, g_enemiesOnUs.load(std::memory_order_relaxed),
+                    g_weAreDown.load(std::memory_order_relaxed)) ? 1 : 0;
             return done;
         }
 
@@ -1548,6 +1659,9 @@ namespace game
                 LOG_INFO("Boat: player %u takes it from %s; the others stay", player,
                     g_boat.FromCove() ? "Cottonwood Cove" : "the Fort");
             }
+            if (g_mirroring && scriptObj && InFriendsAnswer() &&
+                g_scripts->ExtractArgsEx(paramInfo, scriptData, &(offset = *opcodeOffsetPtr), scriptObj, eventList, &quest))
+                AnswerStartsQuest(quest);
             return g_startQuestOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                 opcodeOffsetPtr);
         }
@@ -1585,8 +1699,55 @@ namespace game
             return true;
         }
 
+        bool g_emptyMoveGuard = true;
+        const void* EventListOf(const TESObjectREFR* ref)
+        {
+            const void* extra = ref ? ExtraOf(ref, layout::kExtraScript) : nullptr;
+            return extra ? *reinterpret_cast<const void* const*>(static_cast<const char*>(extra) +
+                layout::kExtraScriptEventList) : nullptr;
+        }
+
+        // A line called on a variable that is empty is run on the script's own object by the game (0x5E0FE8). The gates on
+        // the Strip move street robots that way: with none set in this game, the gate itself went, for good
+        bool MovesItselfByMistake(const char* command, const void* scriptData, const TESObjectREFR* thisObj,
+            Script* script, const ScriptEventList* eventList, const UInt32* offset)
+        {
+            if (!g_emptyMoveGuard || !thisObj || !script || !eventList || eventList != EventListOf(thisObj))
+                return false;
+            uint16_t caller = coop::LineCaller(static_cast<const uint8_t*>(scriptData), offset ? *offset : 0);
+            if (!caller)
+                return false;
+            uint32_t at = 0;
+            for (auto* node = script->refList.Head(); node; node = node->next)
+                if (++at == caller)
+                {
+                    if (!node->data || !node->data->varIdx || node->data->form)
+                        return false;
+                    LOG_INFO("Scripts: %s in script %08X is for a variable that is empty; %08X not moved in its place",
+                        command, script->refID, thisObj->refID);
+                    return true;
+                }
+            return false;
+        }
+
+        Cmd_Execute g_moveFadeOriginal = nullptr;
+        bool MoveWithFadeWatched(COMMAND_ARGS)
+        {
+            if (MovesItselfByMistake("MoveToMarkerWithFade", scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr))
+            {
+                *result = 0;
+                return true;
+            }
+            return g_moveFadeOriginal(PASS_COMMAND_ARGS);
+        }
+
         bool MoveToWatched(COMMAND_ARGS)
         {
+            if (MovesItselfByMistake("MoveTo", scriptData, thisObj, scriptObj, eventList, opcodeOffsetPtr))
+            {
+                *result = 0;
+                return true;
+            }
             if (BoatScript(scriptObj) && thisObj)
             {
                 UInt32 offset = *opcodeOffsetPtr;
@@ -1624,6 +1785,12 @@ namespace game
                 *result = 0;
                 return true;
             }
+            if (g_holdPlayerEffects && FollowsMovedFriend(thisObj))
+            {
+                LOG_INFO("Boxes: %s (%08X) stays: the friend goes alone", Name(thisObj), RefId(thisObj));
+                *result = 0;
+                return true;
+            }
             if (g_holdPlayerEffects && thisObj && thisObj == Player())
             {
                 LOG_INFO("Activations: MoveTo on our player not done (another player's use, replayed here)");
@@ -1652,19 +1819,17 @@ namespace game
         }
 
         Cmd_Execute g_startConversationOriginal = nullptr;
-        const void* EventListOf(const TESObjectREFR* ref)
-        {
-            const void* extra = ref ? ExtraOf(ref, layout::kExtraScript) : nullptr;
-            return extra ? *reinterpret_cast<const void* const*>(static_cast<const char*>(extra) +
-                layout::kExtraScriptEventList) : nullptr;
-        }
         Cmd_Execute g_buttonPressedOriginal = nullptr;
         bool ButtonPressedWatched(COMMAND_ARGS)
         {
+            if (AnswerButton(eventList, result))
+                return true;
             bool done = g_buttonPressedOriginal(paramInfo, scriptData, thisObj, containingObj, scriptObj, eventList, result,
                 opcodeOffsetPtr);
             if (g_screenFromHost && eventList && result && *result >= 0 && !(scriptObj && g_ourScripts.count(scriptObj)))
                 g_ownAnswerOf = eventList;
+            if (result && *result >= 0 && !(scriptObj && g_ourScripts.count(scriptObj)))
+                ButtonRead(thisObj, eventList, static_cast<int>(*result));
             return done;
         }
 
@@ -1792,6 +1957,12 @@ namespace game
         }
     }
 
+    void TellOwnQuests(bool enemies, bool down)
+    {
+        g_enemiesOnUs.store(enemies, std::memory_order_relaxed);
+        g_weAreDown.store(down, std::memory_order_relaxed);
+    }
+
     bool WatchActivations()
     {
         static bool s_done = false;
@@ -1811,6 +1982,13 @@ namespace game
         activate->execute = &ActivateWatched;
         g_moveToOriginal = moveTo->execute;
         moveTo->execute = &MoveToWatched;
+        if (auto* fade = const_cast<CommandInfo*>(g_cmdTable->GetByName("MoveToMarkerWithFade")); fade && fade->execute)
+        {
+            g_moveFadeOriginal = fade->execute;
+            fade->execute = &MoveWithFadeWatched;
+        }
+        else
+            LOG_WARN("Scripts: no MoveToMarkerWithFade command; the gates on the Strip may move away");
         static constexpr Cmd_Execute kSaveWrappers[] = {&SaveWatched<0>, &SaveWatched<1>};
         for (int i = 0; i < 2; ++i)
             if (auto* c = const_cast<CommandInfo*>(g_cmdTable->GetByName(g_saveCommands[i].name)); c && c->execute)
@@ -1846,6 +2024,13 @@ namespace game
         }
         else
             LOG_WARN("Boat: no StartQuest or GetInSameCell; the boat to the Fort takes the host, whoever asks for it");
+        if (auto* fights = const_cast<CommandInfo*>(g_cmdTable->GetByName("IsInCombat")); fights && fights->execute)
+        {
+            g_isInCombatOriginal = fights->execute;
+            fights->execute = &IsInCombatWatched;
+        }
+        else
+            LOG_WARN("Quests: no IsInCombat; a friend's stealth suit and auto-inject stimpaks don't help in a fight");
         auto* isAction = const_cast<CommandInfo*>(g_cmdTable->GetByName("IsActionRef"));
         auto* getAction = const_cast<CommandInfo*>(g_cmdTable->GetByName("GetActionRef"));
         if (isAction && isAction->execute && getAction && getAction->execute)
@@ -2174,6 +2359,8 @@ namespace game
         if (g_holdPlayerEffects < 0)
             g_holdPlayerEffects = 0;
     }
+
+    bool PlayerEffectsHeld() { return g_holdPlayerEffects > 0; }
 
     void ActivateAsPlayer(TESObjectREFR* ref)
     {
@@ -2588,6 +2775,15 @@ namespace game
                 return false;
             g_scripts->CallFunctionAlt(g_pcAddTopic, player, 1, form);
             return true;
+        case Kind::ShowBox:
+        {
+            static Script* s_show = Compile("box from an answer", "ref rMessage\nBegin Function {rMessage}\n"
+                "  ShowMessage rMessage\nEnd\n");
+            if (!isA(kFormType_BGSMessage) || !s_show)
+                return false;
+            g_scripts->CallFunctionAlt(s_show, player, 1, form);
+            return true;
+        }
         case Kind::ChangeHealth:
         {
             static Script* s_heal = Compile("line's healing", "float fV\nBegin Function {fV}\n"
@@ -2618,4 +2814,69 @@ namespace game
         }
         return false;
     }
+
+    // Gates that went before MovesItselfByMistake was there: they are in the save where they ended up
+    void PutGateDoorsBack(uint32_t now)
+    {
+        static uint32_t s_next = 0;
+        if (!coop::IsDue(now, s_next) || !g_emptyMoveGuard)
+            return;
+        s_next = now + 1000;
+        const TESObjectREFR* me = Player();
+        if (!me || !me->parentCell || !me->parentCell->worldSpace || me->parentCell->worldSpace->refID != coop::kGateDoorWorld)
+            return;
+        for (const coop::GateDoor& door : coop::kGateDoors)
+        {
+            TESObjectREFR* ref = LookupRef(door.ref);
+            if (!ref || (ref->flags & TESForm::kFormFlags_Deleted) || !coop::IsGateMoved(door, ref->posX, ref->posY, ref->posZ))
+                continue;
+            const float x = ref->posX, y = ref->posY, z = ref->posZ;
+            coop::Pose home;
+            home.space = coop::kGateDoorWorld;
+            home.x = door.x;
+            home.y = door.y;
+            home.z = door.z;
+            home.heading = 0;
+            bool done = MoveIntoPlace(ref, home);
+            LOG_INFO("Doors: the Strip's gate %08X stood at %.0f, %.0f, %.0f, not in its place: %s", door.ref, x, y, z,
+                !done ? "its place isn't loaded" : coop::IsGateMoved(door, ref->posX, ref->posY, ref->posZ) ?
+                "couldn't be put back" : "put back");
+            if (!done || coop::IsGateMoved(door, ref->posX, ref->posY, ref->posZ))
+                s_next = now + 10000;
+        }
+    }
+
+#ifdef NVCOOP_LAB
+    std::string LabFreedUser(const std::string& what)
+    {
+        if (what == "on" || what == "off")
+            g_useFreedUser = what == "off";
+        else if (what == "ask" && g_getActionRefOriginal)
+        {
+            std::vector<TESObjectREFR*> refs;
+            ItemsNear(refs, 1000);
+            if (refs.empty())
+                return "nothing lies here";
+            // memory given back to Windows, as in the crash; memory in use again; and a user who is there
+            static void* s_givenBack = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+            alignas(8) static uint8_t s_reused[sizeof(TESObjectREFR)] = {};
+            void* users[] = {s_reused, Player(), static_cast<char*>(s_givenBack) + 0xD20};
+            std::string said;
+            for (void* user : users)
+            {
+                reinterpret_cast<void(__thiscall*)(TESObjectREFR*, void*)>(addr::kSetActionRef)(refs[0], user);
+                double result = 0;
+                GetActionRefWatched(nullptr, nullptr, refs[0], nullptr, nullptr, nullptr, &result, nullptr);
+                char id[16];
+                snprintf(id, sizeof(id), "%08X ", *reinterpret_cast<UInt32*>(&result));
+                said += id;
+            }
+            reinterpret_cast<void(__thiscall*)(TESObjectREFR*, void*)>(addr::kSetActionRef)(refs[0], nullptr);
+            return "users: " + said + "forgotten " + std::to_string(g_freedUsers);
+        }
+        return "forgotten " + std::to_string(g_freedUsers);
+    }
+
+    void LabEmptyMoveGuard(bool on) { g_emptyMoveGuard = on; }
+#endif
 }

@@ -6,6 +6,7 @@
 #include "game/far_cells.h"
 #include "game/far_interior.h"
 #include "game/game.h"
+#include "game/model_loading.h"
 #include "coop/clock.h"
 #include "log.h"
 
@@ -191,7 +192,7 @@ namespace game
                 }
             }
 
-            if ((!e.hasGear || e.gearChanges != remote.gearChanges) && !InventoryBusy(e.ref))
+            if ((!e.hasGear || e.gearChanges != remote.gearChanges) && !GearBusy(e.ref))
             {
                 e.puppet.SetGear(e.ref, remote.gear);
                 e.hasGear = true;

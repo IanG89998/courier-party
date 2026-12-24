@@ -3,6 +3,7 @@
 #include "game/friend_progress.h"
 #include "coop/player_sets.h"
 #include "coop/searches.h"
+#include "game/box_answers.h"
 #include "game/game.h"
 #include "game/gates.h"
 #include "game/internal.h"
@@ -113,6 +114,7 @@ namespace game
             auto run = [&] {
                 AreaScriptRun area(script ? script->refID : 0);
                 FriendsPlaceRun place(script && script->info.type == Script::eType_Object ? owner : nullptr);
+                BoxRun box(script, owner, container, locals);
                 return g_original(manager, script, owner, locals, container, partial, effectStart, effectFinish, seconds);
             };
             if (SecondWorldHoldsScript(owner) || GateHoldsScript(owner) ||

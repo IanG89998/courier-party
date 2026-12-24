@@ -9,6 +9,7 @@
 #include "game/second_world.h"
 #include "game/game.h"
 #include "game/internal.h"
+#include "game/model_loading.h"
 #include "game/npcs.h"
 #include "log.h"
 
@@ -298,8 +299,15 @@ namespace game
                 CloseScreenForChange("Another player changed what's in here: open it again");
                 return;
             }
-        std::vector<coop::Coop::ItemChangeFrom> changes;
-        changes.swap(m_hostChanges);
+        // an NPC or body whose model is on the way: all changes to it wait, in their order, until it is there
+        std::map<uint32_t, bool> later;
+        for (const coop::Coop::ItemChangeFrom& c : m_hostChanges)
+            if (!later.count(c.change.ref))
+                later[c.change.ref] = GearBusy(LookupRef(c.change.ref));
+        std::vector<coop::Coop::ItemChangeFrom> changes, waiting;
+        for (coop::Coop::ItemChangeFrom& c : m_hostChanges)
+            (later[c.change.ref] ? waiting : changes).push_back(std::move(c));
+        m_hostChanges = std::move(waiting);
         std::vector<uint32_t> bodies;
         // A trade moves items and caps together: when one of a friend's takes from a container can't be had here,
         // none of that friend's changes to it in this batch are done, so that caps never go without the goods
@@ -491,7 +499,7 @@ namespace game
                 break;
             bool box = distance >= 0;
             TESObjectREFR* body = box ? npcs.OurRefOf(hostRef) : npcs.BodyOf(hostRef, now);
-            if (!body || InventoryBusy(body))
+            if (!body || GearBusy(body))   // it stays in the list, and gets its things once its model is there
                 continue;
             std::vector<net::ItemCount> local, fixes;
             ++reads;
@@ -642,6 +650,8 @@ namespace game
             }
             return;
         }
+        if (GearBusy(open))   // its model is on the way: looked at again after that
+            return;
         m_closedToMatch = 0;
         for (const net::ItemCount& f : fixes)
             if (IsItem(f.item))

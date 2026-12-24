@@ -24,6 +24,8 @@
 #include <exception>
 #include <windows.h>
 #include <dbghelp.h>
+#include <tlhelp32.h>
+#include <vector>
 
 namespace
 {
@@ -284,6 +286,72 @@ namespace
                 found[i].flags & 0x20 ? ", deleted" : "");
     }
 
+    // Johnny Guitar keeps 8 references of its own for its camera overlay, made after each load. The game crashed twice on
+    // one of them a few seconds after a load (+30D0D, +21896), and no dump holds their table. Only for the version of the
+    // plugin whose table is known, and every address is looked at before it is read: the table may be what is broken.
+    constexpr DWORD kOverlayPluginStamp = 0x6A1A9B80;
+    constexpr uintptr_t kOverlayTable = 0x46724, kOverlayRefs = 8;
+
+    void LogOverlayRefs(HMODULE plugin)
+    {
+        auto base = reinterpret_cast<uintptr_t>(plugin);
+        auto word = [](uintptr_t at, uint32_t& out) {
+            if ((at & 3) || !Readable(at, 4))
+                return false;
+            __try
+            {
+                out = *reinterpret_cast<const volatile uint32_t*>(at);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        };
+        uint32_t header = 0, stamp = 0;
+        if (!word(base + 0x3C, header) || !word(base + header + 8, stamp) || stamp != kOverlayPluginStamp)
+            return LOG_ERROR("Overlay: another version of the plugin (%08X), its table isn't known", stamp);
+        constexpr uint32_t kRefTable = 0x0102F55C;   // the function table of a plain TESObjectREFR
+        for (uintptr_t i = 0; i < kOverlayRefs; ++i)
+        {
+            uintptr_t slot = base + kOverlayTable + 4 * i;
+            uint32_t ref = 0;
+            if (!word(slot, ref))
+            {
+                LOG_ERROR("Overlay %u: the table can't be read here", static_cast<unsigned>(i));
+                continue;
+            }
+            if (!ref)
+            {
+                LOG_ERROR("Overlay %u: none", static_cast<unsigned>(i));
+                continue;
+            }
+            MEMORY_BASIC_INFORMATION m{};
+            VirtualQuery(reinterpret_cast<void*>(static_cast<uintptr_t>(ref)), &m, sizeof(m));
+            if (!Readable(ref, 0x68))
+            {
+                LOG_ERROR("Overlay %u: %08X can't be read (%s)", static_cast<unsigned>(i), ref,
+                    m.State == MEM_COMMIT ? "protected, or it ends too soon" :
+                    m.State == MEM_RESERVE ? "given back, its block still set aside" : "no memory there");
+                continue;
+            }
+            uint32_t w[4] = {}, drawn = 0, model = 0, modelTable = 0;
+            for (int k = 0; k < 4; ++k)
+                word(ref + 4 * k, w[k]);
+            word(ref + 0x64, drawn);
+            bool hasModel = drawn && word(drawn + 0x14, model) && model;
+            bool modelRead = hasModel && word(model, modelTable);
+            LOG_ERROR("Overlay %u: %08X %s (%08X %08X %08X %08X), drawn by %08X, model %08X%s, its table %08X",
+                static_cast<unsigned>(i), ref,
+                w[0] == kRefTable ? "is a reference" : "is NOT a reference", w[0], w[1], w[2], w[3], drawn, model,
+                hasModel && !modelRead ? " (can't be read)" : "", modelTable);
+        }
+        uint32_t before = 0, after = 0;   // values known from the plugin's code: another writer may have gone over them too
+        word(base + kOverlayTable - 4, before);
+        word(base + kOverlayTable + 4 * kOverlayRefs, after);
+        LOG_ERROR("Overlay: beside the table %08X (8 is right) and %08X", before, after);
+    }
+
     void LogStack(const CONTEXT* c)
     {
         LOG_ERROR("Registers: eax=%08lX ebx=%08lX ecx=%08lX edx=%08lX esi=%08lX edi=%08lX ebp=%08lX esp=%08lX", c->Eax,
@@ -340,6 +408,9 @@ namespace
             char menus[96];
             game::OpenMenus(menus, sizeof(menus));
             LOG_ERROR("Menus open: %s", menus[0] ? menus : "none");
+            const char* moduleFile = std::strrchr(moduleName, '\\');
+            if (_stricmp(moduleFile ? moduleFile + 1 : moduleName, "johnnyguitar.dll") == 0)
+                LogOverlayRefs(module);
 #ifdef NVCOOP_LAB
             LOG_ERROR("Lab: %s", game::LabChildren().c_str());   // how often loading threads had met by now
             LogFreed(info->ContextRecord);
@@ -411,6 +482,106 @@ namespace
     std::atomic<unsigned> g_largestFreeMb{0};
     HANDLE g_gameThread = nullptr;
 
+    // A load of a save. The game's loop doesn't run then, so the watch for a freeze doesn't either; and two threads that
+    // wait for each other leave nothing in the log (both starts of the host's game on 2026-12-23).
+    std::atomic<bool> g_loading{false};
+    std::atomic<int> g_loadReported{0};   // of this load: 1 the threads are in the log, 2 the dump is written too
+    std::atomic<DWORD> g_loadBegan{0};
+    constexpr DWORD kLoadLongMs = 12000, kLoadStuckMs = 30000;   // most loads take 1 to 5 s
+    constexpr int kLoadReports = 2;
+
+    // Where every thread of the game stands. One is held at a time, only to copy its stack; names are looked up after.
+    void LogThreads(const char* about)
+    {
+        struct Place { DWORD id; uintptr_t at; uintptr_t found[24]; int n; };
+        std::vector<DWORD> ids;
+        HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (all == INVALID_HANDLE_VALUE)
+            return;
+        THREADENTRY32 t{};
+        t.dwSize = sizeof(t);
+        for (BOOL more = Thread32First(all, &t); more; more = Thread32Next(all, &t))
+            if (t.th32OwnerProcessID == GetCurrentProcessId() && t.th32ThreadID != GetCurrentThreadId())
+                ids.push_back(t.th32ThreadID);
+        CloseHandle(all);
+        std::vector<Place> places;
+        places.reserve(ids.size());
+        {
+            std::unique_lock<std::mutex> holding(game::HoldingThreads(), std::try_to_lock);
+            if (!holding)
+                return;
+            for (DWORD id : ids)
+            {
+                HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+                if (!thread)
+                    continue;
+                Place p{id, 0, {}, 0};
+                if (SuspendThread(thread) != static_cast<DWORD>(-1))
+                {
+                    CONTEXT c = {};
+                    c.ContextFlags = CONTEXT_FULL;
+                    if (GetThreadContext(thread, &c))
+                    {
+                        p.at = c.Eip;
+                        p.n = ScanStack(c.Esp, p.found, 24);
+                    }
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
+                if (p.at)
+                    places.push_back(p);
+            }
+        }
+        const DWORD main = g_gameThread ? GetThreadId(g_gameThread) : 0;
+        for (const Place& p : places)
+        {
+            char one[96];
+            Describe(p.at, one, sizeof(one));
+            std::string line = one;
+            for (int i = 0; i < p.n; ++i)
+            {
+                Describe(p.found[i], one, sizeof(one));
+                line += (i ? ", " : " | ") + std::string(one);
+            }
+            LOG_WARN("%s: thread %lu%s at %s", about, p.id, p.id == main ? " (the game's main one)" : "", line.c_str());
+        }
+    }
+}
+
+#ifdef NVCOOP_LAB
+void LogAllThreads(const char* about) { LogThreads(about); }
+#endif
+
+namespace
+{
+    void LookAtLoad()
+    {
+        static int s_reports = 0, s_dumps = 0;
+        const DWORD took = GetTickCount() - g_loadBegan.load();
+        if (!g_loading)
+            return;
+        if (g_loadReported == 0 && took >= kLoadLongMs && s_reports < kLoadReports)
+        {
+            g_loadReported = 1;
+            ++s_reports;
+            LOG_WARN("Load: this save has been loading for %lu s; stuck, or very slow. Where each thread is:", took / 1000);
+            Log::Flush();
+            LogThreads("Load");
+            Log::Flush();
+        }
+        // The dump holds every thread while it is written and could get stuck itself: later, and after the lines above.
+        else if (g_loadReported == 1 && took >= kLoadStuckMs && s_dumps < 1 && !g_dumped)
+        {
+            g_loadReported = 2;
+            ++s_dumps;
+            SYSTEMTIME t;
+            GetLocalTime(&t);
+            std::snprintf(g_dumpPath, sizeof(g_dumpPath), "NVCoop-crash-hang-%04d%02d%02d-%02d%02d%02d.dmp",
+                t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            Dump(nullptr, 0);
+        }
+    }
+
     DWORD WINAPI FreezeWatch(void*)
     {
         int reports = 0;
@@ -418,6 +589,8 @@ namespace
         for (;;)
         {
             Sleep(1000);
+            CheckCrashReporter();   // Steam puts its own in front some time after the start, and a load can crash
+            LookAtLoad();
             DWORD since = GetTickCount() - g_lastBeat.load();
             if (since < 8000 || !g_watchFrames.load())
             {
@@ -465,6 +638,18 @@ namespace
 #endif
         }
     }
+}
+
+void WatchLoad(bool loading)
+{
+    if (loading)
+    {
+        g_loadBegan = GetTickCount();
+        g_loadReported = 0;
+    }
+    else if (g_loading && g_loadReported != 0)
+        LOG_WARN("Load: it went on after all, after %lu s", (GetTickCount() - g_loadBegan.load()) / 1000);
+    g_loading = loading;
 }
 
 uint32_t FrozenMs()
@@ -613,7 +798,8 @@ void CheckCrashReporter()
     char whose[96] = "?";
     if (current)
         Describe(reinterpret_cast<uintptr_t>(current), whose, sizeof(whose));
-    LOG_WARN("Something replaced our crash reporter (%s); put it back in front (theirs still runs after ours)",
-        whose);
     g_previous = current;
+    static LONG s_times = 0;
+    if (InterlockedIncrement(&s_times) <= 5)
+        LOG_WARN("Something replaced our crash reporter (%s); put it back in front (theirs still runs after ours)", whose);
 }

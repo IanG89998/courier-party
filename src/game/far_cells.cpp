@@ -21,6 +21,7 @@
 
 #include <windows.h>
 
+#include "nvse/PluginAPI.h"
 #include "nvse/GameObjects.h"
 #include "nvse/GameForms.h"
 
@@ -257,6 +258,56 @@ namespace game
             return g_addToBuffer != nullptr;
         }
 
+        using RunScriptsFn = void(__thiscall*)(void*);
+        RunScriptsFn g_runScripts = nullptr;
+        Cmd_Execute g_gameModeBlock = nullptr;
+        std::atomic<DWORD> g_elsewhereThread{0};   // the thread that runs scripts without our player there; 0: none
+
+        // "begin GameMode" of an object's script (a quest's has no object)
+        bool GameModeBlock(COMMAND_ARGS)
+        {
+            if (thisObj && g_elsewhereThread == GetCurrentThreadId())
+            {
+                *result = 0;
+                return true;
+            }
+            return g_gameModeBlock(PASS_COMMAND_ARGS);
+        }
+
+        // The game runs the objects' scripts once more as it puts a new grid of cells in, before our player is there. A
+        // cell we had attached for a friend is loaded by then
+        void __fastcall RunScriptsOnReload(void* tes, void*)
+        {
+            const TESObjectREFR* player = Player();
+            if (player && player->parentCell && !InGrid(player->parentCell))
+            {
+                PlayerElsewhere elsewhere;
+                g_runScripts(tes);
+            }
+            else
+                g_runScripts(tes);
+        }
+
+        bool GuardScriptsWithoutUs()
+        {
+            if (g_runScripts)
+                return true;
+            auto* block = reinterpret_cast<CommandInfo*>(addr::kScriptBlocks);
+            int32_t rel;
+            std::memcpy(&rel, reinterpret_cast<const void*>(layout::kReloadGridRunScriptsCall + 1), 4);
+            if (!block->longName || _stricmp(block->longName, "GameMode") != 0 || !block->execute ||
+                *reinterpret_cast<const uint8_t*>(layout::kReloadGridRunScriptsCall) != 0xE8 ||
+                layout::kReloadGridRunScriptsCall + 5 + rel != layout::kTesRunScripts ||
+                !HookCall(layout::kReloadGridRunScriptsCall, reinterpret_cast<const void*>(&RunScriptsOnReload), g_runScripts))
+                return false;
+            DWORD was;
+            VirtualProtect(&block->execute, sizeof(Cmd_Execute), PAGE_READWRITE, &was);
+            g_gameModeBlock = block->execute;
+            block->execute = &GameModeBlock;
+            VirtualProtect(&block->execute, sizeof(Cmd_Execute), was, &was);
+            return true;
+        }
+
         uint8_t* g_unloadCell = nullptr;
         uint8_t* g_destroyCell = nullptr;
 
@@ -389,6 +440,9 @@ namespace game
         void* OutdoorHavok() { return reinterpret_cast<void*(__cdecl*)()>(layout::kOutdoorHavokWorld)(); }
     }
 
+    PlayerElsewhere::PlayerElsewhere() : m_before(g_elsewhereThread.exchange(GetCurrentThreadId())) {}
+    PlayerElsewhere::~PlayerElsewhere() { g_elsewhereThread = m_before; }
+
     bool AttachOutdoorCell(void* cell, int x, int y, void* physics, const char* who, std::string& why)
     {
         void* root = Tes() ? Field<void*>(Tes(), layout::kTesSceneRoot) : nullptr;
@@ -405,6 +459,7 @@ namespace game
             }
             if (StateOf(cell) == 5)
             {
+                PlayerElsewhere elsewhere;
                 reinterpret_cast<void(__thiscall*)(void*, bool)>(layout::kCellAttachFinish)(cell, true);
                 if (void* node = reinterpret_cast<void*(__thiscall*)(void*)>(layout::kCellNode)(cell))
                 {
@@ -447,6 +502,25 @@ namespace game
     }
 
     bool IsGridCell(int x, int y) { return InGrid(CellAt(x, y, false)); }
+    bool IsOutdoorCellLoaded(uint32_t world, float x, float y)
+    {
+        TESForm* form = LookupForm(world);
+        void* cell = form && form->typeID == kFormType_TESWorldSpace ? CellAt(form,
+            static_cast<int>(std::floor(x / 4096.0f)), static_cast<int>(std::floor(y / 4096.0f)), false) : nullptr;
+        return cell && StateOf(cell) == 6;
+    }
+
+    std::string GridState()
+    {
+        int cx = 0, cy = 0, half = 0;
+        TESObjectREFR* player = Player();
+        if (!player || !GridAround(cx, cy, half))
+            return "none";
+        char text[96];
+        std::snprintf(text, sizeof(text), "grid centre=%d,%d half=%d cell=%d,%d", cx, cy, half,
+            static_cast<int>(std::floor(player->posX / 4096.0f)), static_cast<int>(std::floor(player->posY / 4096.0f)));
+        return text;
+    }
 
     bool AttachFarCell(int x, int y, std::string& why)
     {
@@ -903,6 +977,24 @@ namespace game
         std::map<uint32_t, Landing> g_landings;
         bool g_keepFallHeight = true;
 
+        // Moved within one world, an actor with 3D only gets its new position (JIP's MoveToCell); the game puts it into the
+        // cell there on its next look at it. It never looks at one whose cell is being let go, like where we arrived
+        // before: that actor stayed in the old cell, went with it, and stood still for the friend for minutes (Michelle,
+        // 2026-12-23). This is what the game's own MoveTo does after the position.
+        void LeaveOldCell(TESObjectREFR* a, uint32_t space)
+        {
+            void* old = a->parentCell;
+            TESForm* world = LookupForm(space);
+            if (!old || StateOf(old) == 6 || !world || world->typeID != kFormType_TESWorldSpace ||
+                old == CellAt(world, CellOf(a->posX), CellOf(a->posY), false))
+                return;
+            const uint32_t oldId = a->parentCell->refID;
+            const int state = StateOf(old);
+            reinterpret_cast<void(__cdecl*)(void*, void*, void*)>(layout::kMoveRefToNewSpace)(a, nullptr, world);
+            LOG_INFO("Far cells: %08X was still in cell %08X (state %d), which is not in use any more; moved into %08X", RefId(a),
+                oldId, state, a->parentCell ? a->parentCell->refID : 0);
+        }
+
         float* FallStart(TESObjectREFR* a)
         {
             auto* controller = reinterpret_cast<uint8_t*(__thiscall*)(TESObjectREFR*)>(layout::kGetCharController)(a);
@@ -940,7 +1032,7 @@ namespace game
 #ifdef NVCOOP_LAB
             TraceFall();
 #endif
-            uint64_t now = GetTickCount64();
+            const uint64_t now = GetTickCount64();
             for (auto it = g_landings.begin(); it != g_landings.end();)
             {
                 TESObjectREFR* a = now < it->second.until ? LookupRef(it->first) : nullptr;
@@ -973,15 +1065,22 @@ namespace game
         KeepFallHeights();
         static std::map<uint32_t, coop::Pose> s_spots;   // actors in far places, where they were last frame
         static std::map<uint32_t, coop::PutBacks> s_tries;
+        static std::map<uint32_t, std::vector<coop::Pose>> s_setDown;   // where the game put them next to us before
         if (!farPlaces)
         {
             s_spots.clear();
             s_tries.clear();
+            s_setDown.clear();
             return;
         }
         static std::vector<TESObjectREFR*> actors;
         actors.clear();
         NearbyActors(actors);
+        // one it set down where we no longer are is unloaded and not in that list any more (Michelle)
+        for (const auto& [id, spot] : s_spots)
+            if (std::none_of(actors.begin(), actors.end(), [id = id](TESObjectREFR* a) { return a && RefId(a) == id; }))
+                if (TESObjectREFR* a = LookupRef(id); a && IsActor(a) && !(a->flags & (layout::kRefDeleted | layout::kRefDisabled)))
+                    actors.push_back(a);
         coop::Pose me{};
         if (!GetPose(Player(), me))
             return;
@@ -989,15 +1088,31 @@ namespace game
         for (TESObjectREFR* a : actors)
         {
             coop::Pose at{};
-            if (!a || a == Player() || !GetPose(a, at))
+            if (!a || a == Player())
                 continue;
             uint32_t id = RefId(a);
+            if (!GetPose(a, at))
+            {
+                // set down where nothing is loaded any more it is in no cell, but its position is that spot
+                auto was = s_spots.find(id);
+                if (a->parentCell || was == s_spots.end())
+                    continue;
+                at = {was->second.space, a->posX, a->posY, a->posZ, was->second.heading};
+            }
             // a friend's character beside us came with its player: put back, the friend vanished for us (2026-12-21)
             if (std::find(characters.begin(), characters.end(), id) != characters.end())
                 continue;
             bool inFar = InRunPlace(at.space, at.x, at.y);
-            if (auto was = s_spots.find(id); was != s_spots.end() && coop::JumpedOntoPlayer(was->second, at, inFar, me))
+            auto was = s_spots.find(id);
+            const bool ontoUs = was != s_spots.end() && coop::JumpedOntoPlayer(was->second, at, inFar, me);
+            if (ontoUs || (was != s_spots.end() && s_setDown.count(id) &&
+                coop::JumpedOntoOldSpot(was->second, at, inFar, s_setDown[id])))
             {
+                if (ontoUs)
+                    coop::NoteSetDown(s_setDown[id], at);
+                else
+                    LOG_INFO("Far cells: the game put %s (%08X) where we arrived before (%.0f, %.0f), not where we are",
+                        Name(a), id, at.x, at.y);
                 if (!coop::MayPutBack(s_tries[id], GetTickCount()))
                 {
                     LOG_WARN("Far cells: the game put %s (%08X) next to us %d times in a row; it stays with us", Name(a), id,
@@ -1015,6 +1130,7 @@ namespace game
                 CheckFreedPhysics("before an actor is put back in a far cell");
                 if (!MoveIntoPlace(a, was->second))
                     Move(a, was->second);
+                LeaveOldCell(a, was->second.space);
                 CheckFreedPhysics("an actor put back in a far cell");
                 if (g_keepFallHeight)
                     g_landings[id] = {was->second.z, GetTickCount64() + kLandsWithinMs, false};
@@ -1505,6 +1621,9 @@ namespace game
             LOG_ERROR("Far cells: the game's cell buffer isn't as expected; no far cells");
             return false;
         }
+        if (!GuardScriptsWithoutUs())
+            LOG_WARN("Far cells: the game's script blocks aren't as expected; scripts may take our player to be where only a "
+                "friend is");
         LOG_INFO("Far cells: %d calls guarded against missing land and water listed twice", GuardLandPasses());
         auto* p = reinterpret_cast<uint8_t*>(layout::kTesFillGridSlotCall);
         if (p[0] != 0xE8)

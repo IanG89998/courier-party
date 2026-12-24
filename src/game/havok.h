@@ -14,5 +14,6 @@ namespace game
     // where the node of that name is; false if there is none
     bool NodeWorldPos(TESObjectREFR* ref, const char* name, float (&xyz)[3]);
     std::string WeaponNodes(TESObjectREFR* ref);   // the lab: its nodes named after weapons, what they hang on, if drawn
+    std::string OwnBody();   // our own third-person body: is it there, drawn, and in the cell we stand in
     void RestBodies(TESObjectREFR* ref);   // stops every rigid body of a reference where it is
 }

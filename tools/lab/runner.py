@@ -341,6 +341,8 @@ class Copy:
         if "ERROR CRASH:" in text:
             m = re.search(r"ERROR CRASH: (.*)", text)
             raise Failure(f"copy {self.name} ({self.role}) crashed: {m.group(1) if m else ''}")
+        if "the game's list DIFFERS from the script's" in text:   # the mod counts them in a loop of NVSE's
+            raise Failure(f"copy {self.name} ({self.role}): a script's loop didn't find all plugins: a hook breaks NVSE's loops")
         if self.pid and not alive(self.pid):
             raise Failure(f"copy {self.name} ({self.role}) closed by itself")
 
@@ -362,7 +364,7 @@ class Copy:
             if re.search(pattern, last):
                 return last
             time.sleep(1)
-        raise Failure(f"copy {self.name}: timed out waiting for {what} (last status: {last})")
+        raise Failure(f"copy {self.name}: timed out waiting for {what} (last status: {last}); {hang_dump(self)}")
 
     def safe_to_load(self):
         """Saves must go to the test folder before anything loads or saves."""
@@ -680,10 +682,15 @@ def scenario_idle(host, friend, args, watch):
 def scenario_mismatch(host, friend, args, watch):
     """A deliberate difference the runner must catch: the friend's copy of an NPC gets a faction the host's doesn't."""
     sample(host, friend, args, watch, 4)
-    state = parse_items(friend.lab.ask("labstate npcs"))
-    npc = next((v for k, v in state.items() if k.startswith("npc ")), None)
-    if not npc:
+    state, hosts = parse_items(friend.lab.ask("labstate npcs")), parse_items(host.lab.ask("labstate npcs"))
+    me = next(v for k, v in state.items() if k.startswith("me "))
+    # one that is compared: the nearest that is alive, shown and in the friend's view (compare() leaves the others out)
+    near = [(math.dist(*([float(x) for x in w["pos"].split(",")] for w in (hosts[k], me))), v) for k, v in state.items()
+            if k.startswith("npc ") and k in hosts and v.get("dead") == "0" and v.get("shown") != "0" and v.get("there") != "0"
+            and in_view(hosts[k], me)]
+    if not near:
         raise Failure("mismatch scenario: no shared NPC near the friend")
+    npc = min(near, key=lambda n: n[0])[1]
     friend.lab.ask(f"on {npc['local']} addtofaction 0001B2A4 0")   # PlayerFaction: test copies only
     sample(host, friend, args, watch, args.seconds)
 
@@ -1026,7 +1033,11 @@ def scenario_farground(host, friend, args, watch):
 
 
 VERONICA, ALEXANDER = "000E32A9", "000E686E"   # at the 188 trading post, cell 7, 7
-PUT_BACK_DROPS = (3000,) * 6   # game units, until one hurts: the game doesn't notice every landing of an NPC (2026-12-22)
+PUT_BACK_DROPS = (3000,) * 6   # game units, until one hurts
+# Further than this from the camera (squared) the game sets a walking NPC on the navmesh instead of moving it by the
+# physics: it then sinks from a drop at 60 units a second, or lands without the game noticing (2026-12-23)
+NAVMESH_FROM = "fCharControllerWarpDistSqr:HAVOK"
+PUT_BACK_POST, PUT_BACK_NEAR, PUT_BACK_GONE = (28685, 30637), 6000, 20000   # the friend's spot; near it; too far to have walked
 PUT_BACK_WATCH = 180   # seconds after the last travel
 FALL_HURTS = 450.0   # game units; the game counts damage from there
 PUT_BACK_TRIPS = ((1, 4), (0, 6))   # a hired companion or not, and how often the host travels
@@ -1036,9 +1047,21 @@ def host_npc_row(host, ref):
     return parse_items(host.lab.ask("labstate npcs")).get(f"npc {ref}")
 
 
+def people_at_post(host, within):
+    """The living NPCs the host's game has within so many units of the 188 trading post: {ref: name}."""
+    found = {}
+    for key, row in parse_items(host.lab.ask("labstate npcs")).items():
+        if key.startswith("npc ") and row.get("dead") == "0" and row.get("pos") and row.get("space") == "000DA726":
+            x, y, _ = (float(v) for v in row["pos"].split(","))
+            if math.hypot(x - PUT_BACK_POST[0], y - PUT_BACK_POST[1]) <= within:
+                found[key.split(" ", 1)[1]] = row.get("name")
+    return found
+
+
 def scenario_putback(host, friend, args, watch):
     """The host travels while the friend is with Veronica and others at the 188 trading post. With area_warp.cpp off, as
-    here, the game sets the NPCs there down beside the host and the mod puts them back. Nobody may die of the fall that began beside the host; a
+    here, the game sets the NPCs there down beside the host, or later where the host arrived before, and the mod
+    puts them back. All of them must be there after each trip. Nobody may die of the fall that began beside the host; a
     fall of their own afterwards must still hurt."""
     for c in (host, friend):
         c.lab.ask("grouptravel off")
@@ -1050,15 +1073,20 @@ def scenario_putback(host, friend, args, watch):
     print("friend travels:", friend.lab.ask("cow WastelandNV 7 7"), flush=True)
     sample(host, friend, args, watch, 20)
     seen = args.extra["putback"] = {}
-    step = 0
+    step, lost, stood = 0, [], 0
     for hired, trips in PUT_BACK_TRIPS:
         host.lab.ask(f"on {VERONICA} setplayerteammate {hired}")
         for _ in range(trips):
             x, y = FAR_SPOTS[step % len(FAR_SPOTS)]
             where = f"coc {INTERIORS[step // 2 % len(INTERIORS)]}" if step % 2 else f"cow WastelandNV {x} {y}"
             step += 1
+            before = people_at_post(host, PUT_BACK_NEAR)
+            stood += len(before)
             host.lab.ask(where)
             sample(host, friend, args, watch, 8)
+            there = people_at_post(host, PUT_BACK_GONE)
+            lost += [f"{name} ({ref}), trip {step}: {where}" for ref, name in before.items()
+                     if ref not in there and ref not in watch.fall_deaths]
             print(f"hired {hired}, host: {where}; Veronica: {host_npc_row(host, VERONICA)}", flush=True)
         seen[f"hired {hired}"] = {"killed": dict(watch.fall_deaths), "veronica": host_npc_row(host, VERONICA),
                                   "put back": len(re.findall(rf"put Veronica \({VERONICA}\) next to us.*put it back",
@@ -1073,7 +1101,11 @@ def scenario_putback(host, friend, args, watch):
     seen["watched"] = {"seconds": PUT_BACK_WATCH, "changes": len(heights),
                        "highest": max((began - z for z, began in heights), default=0)}
     killed = args.extra["killed_by_fall"] = dict(watch.fall_deaths)
+    seen["lost"], seen["looked for"] = lost, stood
     falls = seen["own falls"] = []
+    # the host is in an interior here: navmesh_guard.cpp calls everyone outdoors far away then, whatever the setting
+    print("host:", host.lab.ask("holdup place off"), flush=True)
+    print("host:", host.lab.ask(f'SetNumericINISetting "{NAVMESH_FROM}" 1000000000000'), flush=True)
     for drop in PUT_BACK_DROPS:
         row = host_npc_row(host, ALEXANDER)
         if not row or row.get("dead") != "0":
@@ -1088,6 +1120,8 @@ def scenario_putback(host, friend, args, watch):
     watch.compared.add("putback")
     if killed:
         raise Failure(f"NPCs killed by a fall after the host travelled: {killed}")
+    if lost:
+        raise Failure(f"not put back beside the friend after the host travelled, {len(lost)} of {stood}: {lost}")
     if not seen["hired 0"]["put back"]:
         raise Failure(f"Veronica was never put back, so nothing was tested: {seen}")
     if not heights or seen["watched"]["highest"] > FALL_HURTS:
@@ -1441,6 +1475,43 @@ def scenario_cellclash(host, friend, args, watch):
     watch.compared.add("cellclash")
 
 
+def scenario_batchquery(host, friend, args, watch):
+    """Many bodies join the physics at once, as cells load, while another thread asks its list who is in a box (likely
+    +8FE046, +8FE112, +992745): the list is made longer before the new entries are filled in, so the search takes leftover
+    memory for body numbers and writes past its table. A thread of the lab reads the outdoor list as such a search does,
+    writes nothing, and counts how often the count changed meanwhile (count_moved) and a number didn't fit the table
+    (too_small). Both travel far apart and let go of all cells, which moves the most bodies. The lock gives up after
+    100 ms, which can happen on a PC that is full; only that many looks may be disturbed. --search-lock off: as before
+    the fix."""
+    for c in (host, friend):
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tgm")
+        c.lab.ask(f"searchlock {args.search_lock}")
+        print(f"{c.role}:", c.lab.ask("listreader on"), flush=True)
+    host.lab.ask("farareas on")
+    end, cycle, counts = time.time() + args.seconds, args.run_number - 1, {}
+    try:
+        while time.time() < end:
+            for c, (x, y) in ((host, FAR_SPOTS[cycle % len(FAR_SPOTS)]), (friend, CELLCLASH_FRIEND[cycle % len(CELLCLASH_FRIEND)])):
+                c.lab.ask(f"cow WastelandNV {x} {y}")
+                c.lab.ask("pcb")
+            sample(host, friend, args, watch, 8)
+            for c in (host, friend):
+                counts[c.role] = c.lab.ask("raylock")
+                print(f"cycle {cycle} {c.role}:", counts[c.role], flush=True)
+            cycle += 1
+    finally:
+        args.extra["batch_query"] = counts
+        for c in (host, friend):
+            c.lab.ask("listreader off")
+    seen = {role: {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", text)} for role, text in counts.items()}
+    if any(v["too_small"] + v["count_moved"] > v["gaveup"] for v in seen.values()):
+        raise Failure(f"the physics list changed under a search ({counts})")
+    if not all(v["reads"] and v["changes"] for v in seen.values()) or not any(v["waited"] for v in seen.values()):
+        raise Failure(f"no search and change had to wait for each other: nothing was tested ({counts})")
+    watch.compared.add("batchquery")
+
+
 # the farinterior scenario's interiors: the host's, then the friend's, swapped every other cycle
 # (qasmoke doesn't load by coc in the lab: the game stays where it was)
 FARINTERIOR_PAIRS = [("GSDocMitchellHouse", "NovacMotelLobby"), ("NovacGiftShop", "GSDocMitchellHouse")]
@@ -1601,6 +1672,107 @@ def scenario_halfloaded(host, friend, args, watch):
     watch.compared.add("halfloaded")
     if bad:
         raise Failure(f"halfloaded scenario, {len(bad)} faults: " + " | ".join(bad))
+
+
+TOPS_ROUNDS = 10
+
+
+# what the host's game lets go of before each round, so that it reads the casino from disk again
+TOPS_COLD = [("cells", "models"), ("models",), ("cells", "models", "textures")]
+
+
+def scenario_topsfloor(host, friend, args, watch, cold=False, late=False):
+    """2026-12-23, Breaker seed 410400: a living dealer sank through the floor of the Tops in the host's game, seconds after
+    that game attached the casino for the friend. The same again, 10 times in one game: the host goes into Novac's gift
+    shop while the friend goes into the Tops, every other time from Lonesome Road as then. dev/floor_watch.cpp notes
+    frame by frame whether each person there has a body and a floor under them. From the second round on the casino is
+    still in the host's memory and is there at once; `cold` (topsfloorcold) has the host's game forget it each time.
+    `late` (topsfloorlate): the floor and all else that stands still comes --floor-late ms after the attach, 4 rounds;
+    nobody may sink meanwhile, and somebody has to have been held up."""
+    for c in (host, friend):
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tgm")
+    host.lab.ask("farareas on")
+    print("host:", host.lab.ask("floors on"), host.lab.ask(f"holdup inside {args.hold_inside}"),
+          host.lab.ask(f"holdup place {args.hold_inside}"), flush=True)
+    rounds = 4 if late else TOPS_ROUNDS
+    if late:
+        host.lab.ask(f"floorhold {args.floor_late}")
+    seen, tell = args.extra.setdefault("topsfloor", []), re.compile(rf"Floors {HALF_LOADED_ID}: (.*)")
+
+    def count(what):
+        return len(re.findall(rf"Far interior {HALF_LOADED_ID}: {what}", host.log_text()))
+
+    def until(what, more_than, seconds):
+        end = time.time() + seconds
+        while time.time() < end and count(what) <= more_than:
+            sample(host, friend, args, watch, 0.5)
+        return count(what) > more_than
+
+    for n in range(rounds):
+        start = "cow NVDLC04Road01World 1 1" if n % 2 else "cow WastelandNV -18 3"
+        host.lab.ask("cow WastelandNV 4 -26")
+        friend.lab.ask(start)
+        sample(host, friend, args, watch, 14)   # the casino is let go of 10 s after the friend left it
+        if cold:
+            for what in TOPS_COLD[n % len(TOPS_COLD)]:
+                host.lab.ask(f"labpurge {what}")
+        was, told = count("attached"), len(tell.findall(host.log_text()))
+        go = threading.Thread(target=lambda: host.lab.ask("coc NovacGiftShop"))
+        go.start()
+        friend.lab.ask("coc TOPSCasino")
+        go.join()
+        if not until("attached", was, 40):
+            raise Failure(f"round {n + 1}: the host's game didn't attach the casino: nothing was tested")
+        sample(host, friend, args, watch, 10)
+        lines = tell.findall(host.log_text())[told:]
+        seen.append({"from": start, "found": lines})
+        print(f"round {n + 1}, the friend from {start[4:]}:", *lines, sep="\n    ", flush=True)
+    total, held = host.lab.ask("floors"), host.lab.ask("holdup")
+    print("host:", total, held, flush=True)
+    watch.compared.add("floors")
+    if f"attaches={rounds} " not in total or "people=0" in total:
+        raise Failure(f"not every round was watched: {total}")
+    if not total.endswith("sunk=0"):
+        raise Failure(f"people sank through the floor: {total}")
+    if late and (" heldbodies=0 " in total or " bare=0 " in total):
+        raise Failure(f"nobody was without a floor: nothing was tested ({total})")
+
+
+def scenario_nearbynumbers(host, friend, args, watch):
+    """2026-12-24: a living Powder Ganger outdoors near the friend fell through the ground while the host stood in the Tops,
+    2449 units from him by the coordinates alone: nearer than that the game moves people by the physics, further away
+    by the navmesh. Here the lab makes everybody who isn't where the host is count as near, on and off every 3 s."""
+    for c in (host, friend):
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tgm")
+    host.lab.ask("farareas on")
+    print("host:", host.lab.ask(f"holdup place {args.far_by_place}"), flush=True)
+    host.lab.ask("coc TOPSCasino")
+    falls, seen = Falls(), args.extra.setdefault("nearbynumbers", {})
+    for n, place in enumerate(("WastelandNV 0 1", "WastelandNV -18 3", "WastelandNV 0 1")):
+        friend.lab.ask(f"cow {place}")
+        sample(host, friend, args, watch, 10)
+        end, people = time.time() + 30, set()
+        while time.time() < end:
+            host.check_alive()
+            friend.check_alive()
+            host.lab.ask(f"holdup near {'on' if int(end - time.time()) // 3 % 2 else 'off'}")
+            state = {k: v for k, v in parse_items(host.lab.ask("labstate npcs")).items() if k.startswith("npc ")}
+            people |= {k for k, v in state.items() if v.get("space") == "000DA726" and v.get("dead") == "0"}
+            for f in falls.add(state, time.time(), n):
+                print("  FELL:", f, flush=True)
+            time.sleep(0.4)
+        host.lab.ask("holdup near off")
+        seen[f"{n + 1} {place}"] = len(people)
+        print(f"  {place}: {len(people)} living people outdoors seen", flush=True)
+        if len(people) < 2:
+            raise Failure(f"nobody outdoors at {place}: nothing was tested")
+    watch.compared.add("nearbynumbers")
+    living = [f for f in falls.falls if f["dead"] == "0"]
+    seen["fell"] = falls.falls
+    if living:
+        raise Failure(f"{len(living)} living people fell through the ground: {[(f['who'], f['name'], f['step']) for f in living]}")
 
 
 def scenario_farinterior(host, friend, args, watch):
@@ -1802,6 +1974,86 @@ def scenario_friendstays(host, friend, args, watch):
         raise Failure(f"{len(bad)} of {len(steps)} steps failed: " + " | ".join(bad))
 
 
+FOLLOW_START = "cow WastelandNV 7 7"
+FOLLOW_TRIPS = ("cow WastelandNV -18 3", "coc GSDocMitchellHouse", "cow WastelandNV 10 -7")   # one after the other
+FOLLOW_LEFT = 8     # seconds the friend stays behind
+FOLLOW_ARRIVE = 15  # seconds after the friend followed in which the companions must be there
+
+
+def scenario_companionsfollow(host, friend, args, watch):
+    """The companions only the host saw (session of 2026-12-23, mark 1): the host travels and its companions come along,
+    so the friend's game switches its own off where they stood; the friend follows. They must then be beside both players
+    in the friend's game too. --leave-hidden on: as it was, they stay off until the friend is back at the old place."""
+    for c in (host, friend):
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tgm")
+    print("friend:", friend.lab.ask(f"leavehidden {args.leave_hidden}"), flush=True)
+    host.lab.ask("farareas on")
+    host.lab.ask("tcai")
+    keys, trips, bad = (VERONICA, COMPANION), args.extra.setdefault("companionsfollow", []), []
+
+    def there(copy, ref):
+        rows = parse_items(copy.lab.ask("labstate npcs"))
+        me, v = next((r for k, r in rows.items() if k.startswith("me ")), None), rows.get(f"npc {ref}")
+        if not me or not v or not v.get("pos") or v.get("on") == "0" or v.get("space") != me["space"]:
+            return False
+        a, b = ([float(n) for n in r["pos"].split(",")][:2] for r in (me, v))
+        return math.dist(a, b) < 3000
+
+    def with_host():
+        for c in (host, friend):   # a companion that arrives greets its player, and the open screen stops everything
+            c.lab.ask("closemenu")
+        return all(there(host, r) for r in keys)
+
+    def go(copy, to):
+        """Sent there and arrived: until then everyone still stands together at the old place."""
+        start = len(copy.log_text())
+        copy.lab.ask(to)
+        if not wait_until(lambda: re.search(r"We went (to|through a door to) place", copy.log_text()[start:]), 30):
+            raise Failure(f"test setup: {to}: a player never arrived")
+
+    for c in (host, friend):
+        c.lab.ask(FOLLOW_START)
+    wait_quiet(host, friend, 8)
+    # not beside the host: a companion greets the nearest player, and stays with a friend it talked to
+    me = next(r for k, r in parse_items(friend.lab.ask("labstate npcs")).items() if k.startswith("me "))
+    friend.lab.ask(f"player.setpos x {float(me['pos'].split(',')[0]) + 1500:.0f}")
+    wait_quiet(host, friend, 2)
+    for ref in keys:
+        for line in ("enable", "moveto player", "setplayerteammate 1"):
+            host.lab.ask(f"on {ref} {line}")
+    if not wait_until(lambda: all(there(c, r) for c in (host, friend) for r in keys), 20):
+        raise Failure("test setup: the companions never stood beside both players")
+    for _ in range(6):   # their greetings done
+        with_host()
+        wait_quiet(host, friend, 1)
+    for to in FOLLOW_TRIPS:
+        with_host()
+        mark = len(friend.log_text())
+        go(host, to)
+        came = bool(wait_until(with_host, 10))
+        wait_quiet(host, friend, FOLLOW_LEFT)
+        if not with_host():   # they may walk out again, or follow the friend they talked to: fetched, they stand there too
+            for r in keys:
+                host.lab.ask(f"on {r} moveto player")
+            wait_until(with_host, 10)
+        hidden = sum(f"({r}) is out of our view in the host's game" in friend.log_text()[mark:] for r in keys)
+        go(friend, to)
+        _, took = wait_for(host, friend, FOLLOW_ARRIVE, lambda: all(there(friend, r) or not there(host, r) for r in keys))
+        with_host()
+        wait_quiet(host, friend, 5)   # and they stay
+        seen = {r: (there(host, r), there(friend, r)) for r in keys}   # in the host's game, in the friend's
+        trips.append({"trip": to, "came_along": came, "hidden": hidden, "seconds": took, "host, friend": seen})
+        print(f"trip: {trips[-1]}", flush=True)
+        if any(h and not f for h, f in seen.values()):
+            bad.append(f"{to}: with the host, not in the friend's game: {[r for r, (h, f) in seen.items() if h and not f]}")
+    watch.compared.add("companionsfollow")
+    if sum(bool(t["hidden"]) and any(h for h, _ in t["host, friend"].values()) for t in trips) < 1:
+        raise Failure("no companion switched off as the host left was with the host again: nothing was tested")
+    if bad:
+        raise Failure(" | ".join(bad))
+
+
 # npcgap: the host's cell, then the friend's, three cells apart: just past the host's own grid (5 by 5). The first is
 # the Boomer gate of 2026-12-21, the guard's home cell being 8, 31
 NPCGAP_SPOTS = [((7, 34), (8, 31)), ((19, 22), (22, 22)), ((10, -7), (10, -10))]
@@ -1969,6 +2221,254 @@ def scenario_npccopy(host, friend, args, watch):
         raise Failure(f"{NPCCOPY_REF} is back in the host's game and not in the friend's after {took} s (away)")
     check_put_backs(host, args)
     watch.compared.add("npccopy")
+
+
+ONLYHERE_SECONDS = 25   # the friend asks every 10 s about the ones it holds
+ONLYHERE_FAR = (7, 7)
+
+
+def scenario_onlyhere(host, friend, args, watch):
+    """An enemy only the friend sees (session of 2026-12-23, marks 4 and 6): the host's game doesn't have an NPC at all
+    though its cell is loaded, as when its levelled list gave nothing there. Here the host's game acts as if it had none (the
+    lab's "nothere": not shared, and not there when asked). The friend's own must go. --keep-only-here on: as it was, it stays, and then the check for
+    differences must say so."""
+    two_players(host, friend, args)
+    print("friend:", friend.lab.ask(f"keeponlyhere {args.keep_only_here}"), flush=True)
+    key, seen = f"npc {NPCCOPY_REF}", args.extra.setdefault("onlyhere", {})
+    home, far = ("cow WastelandNV %d %d" % c for c in (NPCCOPY_HOME, ONLYHERE_FAR))
+    friend.lab.ask(far)
+    host.lab.ask(home)
+    wait_quiet(host, friend, 8)
+    if key not in parse_items(host.lab.ask("labstate npcs")):
+        raise Failure(f"test setup: the host's game has no {NPCCOPY_REF}")
+    print("the host's goes:", host.lab.ask(f"nothere {NPCCOPY_REF}"), flush=True)
+    wait_quiet(host, friend, 2)
+    host.lab.ask(far)
+    wait_quiet(host, friend, 6)
+    marks = {c: len(c.log_text()) for c in (host, friend)}
+    host.lab.ask(home)
+    wait_quiet(host, friend, 6)
+    friend.lab.ask(home)
+
+    def alive_here():
+        """The friend's own stands there, held still and not switched off."""
+        f = parse_items(friend.lab.ask("labstate held")).get(f"held {NPCCOPY_REF}")
+        return bool(f and f.get("hidden") == "0")
+
+    end, stood = time.time() + ONLYHERE_SECONDS, 0
+    while time.time() < end:
+        wait_quiet(host, friend, 1)
+        stood += alive_here()
+    held = f"({NPCCOPY_REF}) is near us but the host's game doesn't share it" in friend.log_text()[marks[friend]:]
+    said = re.findall(rf"a friend holds {NPCCOPY_REF} still: here it is ([^;]*);", host.log_text()[marks[host]:])
+    told = re.findall(rf"Desync: NPC {NPCCOPY_REF} .*", friend.log_text()[marks[friend]:])
+    seen.update({"held": held, "host_said": said, "seconds_it_stood": stood, "still_there": alive_here(), "check_said": told[:2]})
+    print("onlyhere:", seen, flush=True)
+    watch.compared.add("onlyhere")
+    if not held or not any("though its cell is loaded" in s for s in said):
+        raise Failure(f"the friend never held one the host's game doesn't have: nothing was tested ({seen})")
+    if seen["still_there"]:
+        raise Failure(f"{NPCCOPY_REF} isn't in the host's game and still stands in the friend's; the check said {told[:1]}")
+
+
+# The session's own scorpion, at home in cell -5, 0, which the start save doesn't load. The loaded cells follow a walking
+# player only some 2000 units past a cell's border (a jump moves them at once): the friend walks west from cell -2, 0 to
+# 1100 units inside the next, and what its game has loaded still ends at x -16384
+EDGE_REF = "000F0A7E"
+EDGE_HOME, EDGE_FRIEND = (-5, 0), (-2, 0)
+EDGE_FRIEND_X, EDGE_STEP = -9300, 300
+EDGE_NPC_AT = (-16800, 2000)      # its own cell, 7500 units from the friend: near enough to be shown, not loaded
+EDGE_GRID = "centre=-2,0 half=2 cell=-3,0"
+EDGE_SECONDS = 15
+
+
+def scenario_edgecopies(host, friend, args, watch):
+    """An enemy just outside the friend's loaded cells (session of 2026-12-23, scorpions): no copy may be made there, as
+    the game unloads it at once and each comes back once the friend walks up. --lose-copies on: as it was."""
+    two_players(host, friend, args)
+    seen = args.extra.setdefault("edgecopies", {})
+    lost = stand_at_edge(host, friend, seen, args.lose_copies)
+    extra = walk_up(host, friend)
+    seen["extra"] = len(extra)
+    print("after the friend walked up:", len(extra), "extra held:", extra[:5], flush=True)
+    watch.compared.add("edgecopies")
+    if lost > 1 or extra:
+        raise Failure(f"{lost} copies lost at the edge and {len(extra)} extra NPCs stand in the friend's game")
+
+
+def walk_up(host, friend):
+    """The friend goes to where the enemy walks: the NPCs made while playing that its game then holds still there."""
+    friend.lab.ask("cow WastelandNV %d %d" % EDGE_HOME)
+    wait_quiet(host, friend, 12)
+    return [k for k in parse_items(friend.lab.ask("labstate held")) if "FF" in k]
+
+
+def stand_at_edge(host, friend, seen, lose):
+    """The host's enemy stands just outside what the friend's game has loaded; how many copies of it were lost there."""
+    print("friend:", friend.lab.ask(f"losecopies {lose}"), flush=True)
+    key = f"npc {EDGE_REF}"
+
+    def me():
+        rows = parse_items(friend.lab.ask("labstate npcs"))
+        return [float(v) for v in next(v for k, v in rows.items() if k.startswith("me "))["pos"].split(",")]
+
+    def own():
+        return "no such" not in friend.lab.ask(f"on {EDGE_REF} getrestrained")
+
+    friend.lab.ask("cow WastelandNV %d %d" % EDGE_FRIEND)
+    host.lab.ask("cow WastelandNV %d %d" % EDGE_HOME)
+    wait_quiet(host, friend, 10)
+
+    def put():
+        return [host.lab.ask(f"on {EDGE_REF} {w}") for w in ("setrestrained 1", *(f"setpos {a} {v}" for a, v in
+                                                                                  zip("xy", EDGE_NPC_AT)))]
+
+    print("the host's stands at the edge:", put(), flush=True)
+    has = {"before the walk": own()}
+    x = me()[0]
+    while x > EDGE_FRIEND_X:
+        x = max(x - EDGE_STEP, EDGE_FRIEND_X)
+        friend.lab.ask(f"player.setpos x {x:.0f}")
+        wait_quiet(host, friend, 0.6)
+    # the game loads the next cells ahead of a walking player, without attaching them: let go of again, or the enemy's
+    # own is there and no copy is called for
+    has["after it"] = own()
+    start = len(friend.log_text())
+    friend.lab.ask("pcb")
+    has["purged"] = own()
+    grid = friend.lab.ask("labstate grid")
+    for _ in range(EDGE_SECONDS // 3):   # it walks off at times, restrained or not
+        put()
+        wait_quiet(host, friend, 3)
+    row = parse_items(host.lab.ask("labstate npcs")).get(key)
+    at = [float(v) for v in (row or {"pos": "0,0,0"})["pos"].split(",")]
+    said = friend.log_text()[start:]
+    lost = said.count(f"our copy of {EDGE_REF} is gone; making another")
+    seen.update({"host": row, "friend_at": me(), "lost": lost, "own": has, "grid": (grid, friend.lab.ask("labstate grid"))})
+    seen["apart"] = round(math.dist(at[:2], seen["friend_at"][:2]))
+    print("edgecopies:", seen, flush=True)
+    if not row or not 7000 < seen["apart"] < 7900 or not all(EDGE_GRID in g for g in seen["grid"]):
+        raise Failure(f"test setup: the host's isn't at the edge of what the friend's game has loaded ({seen})")
+    if not re.search(rf"the host's {EDGE_REF} .*isn't in our game", said):
+        raise Failure(f"test setup: the friend's game has its own {EDGE_REF}, so no copy is called for")
+    return lost
+
+
+LEFTCOPIES_SAVE = "nvtest-leftcopies"
+LEFTCOPIES_FORGOTTEN = r"NPCs: switched off (\d+) copies of the host's NPCs an earlier version left"
+LEFTCOPIES_NOTED = r"a copy of ours the game had unloaded, is back: switched off"
+LEFTCOPIES_OTHER = "001689C1"     # another kind, that only the friend has there: it must stay
+
+
+def scenario_leftcopies(host, friend, args, watch):
+    """Lost copies in a friend's save (session of 2026-12-23: 300 scorpions). First as an older version left them, with
+    nothing in the save to say so, then noted in the save. After a load they must go once the friend is near them; the
+    save made then has none switched on, and another NPC the friend alone has stays. --lose-copies on: they stay."""
+    two_players(host, friend, args)
+    seen = args.extra.setdefault("leftcopies", {})
+
+    def save_and_rejoin(name):
+        print("host saves:", host.lab.ask(f'save "{name}"'), flush=True)
+        friend.wait_log(rf'ours is saved \(".*{name}"\)', 90, "the friend's save that goes with the host's")
+        save = next(f for f in friend.saves.rglob("Co-op - *.fos") if f.stem.endswith(name))
+        rejoin(host, friend, args, save=save.stem, first=f"losecopies {args.lose_copies}")
+        two_players(host, friend, args)
+        host.lab.ask("tgm")     # it still had it on
+
+    def switched_off(case):
+        said = LEFTCOPIES_FORGOTTEN if case == "forgotten" else LEFTCOPIES_NOTED
+        return sum(int(n) if n.isdigit() else 1 for n in re.findall(said, friend.log_text()))
+
+    def look(case, at, step):
+        """Where the copies stand, after a load there: how many still do, and how many were switched off."""
+        held = walk_up(host, friend)
+        at[step] = {"held": held, "switched_off": switched_off(case)}
+        print(f"leftcopies, {case}, {step}:", len(held), "held,", at[step]["switched_off"], "switched off", flush=True)
+        return at[step]
+
+    for case in ("forgotten", "noted"):
+        at = seen.setdefault(case, {})
+        if case == "noted":     # from the start again: by now the friend's game has its own there
+            host.lab.ask("coc GSDocMitchellHouse")
+            rejoin(host, friend, args)
+            two_players(host, friend, args)
+            host.lab.ask("tgm")     # it still had it on
+            wait_quiet(host, friend, 12)    # gone from there too soon after the load, it fell through the land
+        lost = stand_at_edge(host, friend, at, "on")
+        if lost < 10:
+            raise Failure(f"test setup: only {lost} copies were lost ({at})")
+        if case == "forgotten":     # they stand there, as in the session, and that is saved
+            extra = len(walk_up(host, friend))
+            if extra < 10:
+                raise Failure(f"test setup: only {extra} of the {lost} lost copies came back")
+        else:                       # saved while they are unloaded, and carried on in the next save
+            friend.lab.ask("losecopies off")
+            wait_quiet(host, friend, 3)
+            save_and_rejoin(f"{LEFTCOPIES_SAVE}-{case}-away")
+            walk_up(host, friend)
+        save_and_rejoin(f"{LEFTCOPIES_SAVE}-{case}")
+        friend.lab.ask(f"losecopies {args.lose_copies}")
+        first = look(case, at, "first load")
+        if first["held"] or first["switched_off"] < 10:
+            raise Failure(f"{case}: {len(first['held'])} of the {lost} lost copies stand there after the load, "
+                          f"{first['switched_off']} switched off")
+        print("the friend's own:", friend.lab.ask(f"player.placeatme {LEFTCOPIES_OTHER} 1"), flush=True)
+        wait_quiet(host, friend, 3)
+        save_and_rejoin(f"{LEFTCOPIES_SAVE}-{case}-after")
+        friend.lab.ask(f"losecopies {args.lose_copies}")
+        second = look(case, at, "second load")
+        if len(second["held"]) != 1 or second["switched_off"]:
+            raise Failure(f"{case}: after the second load {len(second['held'])} are held, not the friend's own one, or "
+                          f"more were switched off ({second})")
+        print("away with it:", friend.lab.ask(f"on {second['held'][0].split()[-1]} disable"), flush=True)
+    watch.compared.add("leftcopies")
+
+
+COPYDOOR_S = 15
+COPYDOOR_FROM, COPYDOOR = "HiddenValley01", "000D77D4"     # the bunker's first level, and the door to its second
+
+
+def scenario_copydoor(host, friend, args, watch):
+    """A copy of the host's NPC beside a door that leads away (session of 2026-12-23: ten copies of one scribe in two
+    seconds); between two interiors, as outdoors the game keeps it. The copy's own AI goes to use the door while the
+    host's NPC stays: it must stay too. --copy-doors on: as it was. The players themselves still leave through it."""
+    two_players(host, friend, args)
+    print("friend:", friend.lab.ask(f"copydoors {args.copy_doors}"), flush=True)
+    seen = args.extra.setdefault("copydoor", {})
+    for c in (host, friend):
+        c.lab.ask(f"coc {COPYDOOR_FROM}")
+    wait_quiet(host, friend, 8)
+
+    def copy():
+        rows = parse_items(friend.lab.ask("labstate npcs"))
+        return next(((k.split()[1], r["local"]) for k, r in rows.items() if k.startswith("npc FF") and r.get("there") != "0"
+                     and r.get("on") != "0" and r.get("dead") == "0" and r.get("local", "").startswith("FF")), None)
+
+    print("friend:", friend.lab.ask(f"copydoors use {COPYDOOR}"), flush=True)
+    start = len(friend.log_text())
+    print("host spawns:", host.lab.ask(f"player.placeatme {LEVELLED_BASES[0]} 1"), flush=True)
+    until = time.time() + COPYDOOR_S
+    while time.time() < until:   # rooms nobody is in are unloaded, as in a long session
+        friend.lab.ask("pcb")
+        wait_quiet(host, friend, 0.3)
+    friend.lab.ask("copydoors use 0")
+    log = friend.log_text()[start:]
+    lost = len(re.findall(r"our copy of [0-9A-F]{8} is gone; making another", log))
+    left = sum(a != b for a, b in re.findall(rf"used the door {COPYDOOR}: .*cell ([0-9A-F]+) > ([0-9A-F]+)", log))
+    seen.update({"door": COPYDOOR, "left": left, "lost": lost, "said": friend.lab.ask(f"copydoors {args.copy_doors}"), "at_the_end": copy()})
+    print("copydoor:", seen, flush=True)
+    watch.compared.add("copydoor")
+    if left or lost or not seen["at_the_end"]:
+        raise Failure(f"a copy left through the door {left} times and was made anew {lost} times: {seen}")
+    if "(0 stopped)" in seen["said"]:
+        raise Failure(f"test setup: no copy went to use the door ({seen})")
+    before = space_of(friend)
+    friend.lab.ask(f"activate {COPYDOOR}")
+    wait_quiet(host, friend, 8)
+    after = space_of(friend)
+    print("the friend itself:", before, "->", after, flush=True)
+    if before == after:
+        raise Failure("the friend can't leave through the door")
 
 
 AWAY_SPOTS = [("TheStripWorldNew", 0, 0), ("FreesideWorld", 0, 0)]
@@ -2522,9 +3022,6 @@ def scenario_gatezion(host, friend, args, watch):
 
     def free(copy):
         return "locked=0" in copy.lab.ask("labstate self")
-
-    def box_text(copy):
-        return copy.lab.ask("gatemessage")[len("message "):].strip()
 
     def both_free(play, seconds=20):
         play.note("both can move", wait_for(host, friend, seconds, lambda: free(host) and free(friend))[0],
@@ -4081,6 +4578,81 @@ def scenario_followload(host, friend, args, watch):
     watch.compared.add("followload")
 
 
+ITEMLOAD_DROPS = 24
+ITEMLOAD_KEPT = 3   # each player drops as many before the save: those must be there once in both games after each load
+
+
+def scenario_itemload(host, friend, args, watch, ids="new"):
+    """The friend's crashes in Johnny Guitar after a save load (+30D0D and +21896, 2026-12-23): the friend's game deleted
+    its copies of the host's items by the IDs they had before the load. The host saves, drops items, waits until the
+    friend has copies, and loads. After the load the friend may ask to delete nothing by an ID from before it, and nothing that isn't an item. What both dropped before
+    the save lies there once in both games after each load: neither doubled nor gone. "itemloadold" plays it as before the fix, and is meant to fail."""
+    for c in (host, friend):
+        print(f"{c.role}:", c.lab.ask(f"itemids {ids}"), flush=True)
+    for c in (host, friend):
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tgm")
+    sample(host, friend, args, watch, 5)
+    rounds = args.extra["itemload"] = []
+    for c in (host, friend):
+        c.lab.ask(f"player.additem {ITEM} {ITEMLOAD_KEPT}")
+        time.sleep(2)   # got and dropped within one look, our player never had them
+        for _ in range(ITEMLOAD_KEPT):
+            c.lab.ask(f"player.drop {ITEM} 1")
+    sample(host, friend, args, watch, 8)
+    start = [item_counts(c)["world"] for c in (host, friend)]
+    print(f"itemload: {start} of the item lie there before the save (host, friend)", flush=True)
+    if start[0] != start[1] or start[0] < 2 * ITEMLOAD_KEPT:
+        raise Failure(f"the two games don't agree on the items before the save: {start}")
+    for n in range(3):
+        print("host saves:", host.lab.ask('save "nvtest-itemload"'), flush=True)
+        time.sleep(4)
+        host.lab.ask(f"player.additem {ITEM} {ITEMLOAD_DROPS}")
+        for _ in range(ITEMLOAD_DROPS):
+            host.lab.ask(f"player.drop {ITEM} 1")
+        end = time.time() + 20
+        while time.time() < end and len(item_counts(friend)["refs"]) < ITEMLOAD_DROPS:
+            sample(host, friend, args, watch, 1)
+        old = {r for r in item_counts(friend)["refs"] if r.startswith("FF")}
+        mark = len(friend.log_text())
+        overlay = [friend.lab.ask("overlayrefs")]
+        soak_save_load(host, friend, args, watch, "nvtest-itemload", save=False)
+        overlay.append(friend.lab.ask("overlayrefs"))
+        sample(host, friend, args, watch, 15)
+        end = time.time() + 20   # items settle and are seen again within some seconds
+        while (lie := [item_counts(c)["world"] for c in (host, friend)]) != start and time.time() < end:
+            sample(host, friend, args, watch, 2)
+        after = friend.log_text()[mark:].partition("Save loaded")[2]
+        asked = " ".join(re.findall(r"Lab: to delete by ID:(.*)", after))
+        theirs = set(re.findall(r"FF\w{6}", overlay[1]))
+        print(f"  copies before the load: {' '.join(sorted(old))}\n  Johnny Guitar's before and after: {overlay}\n"
+              f"  asked to delete after it: {asked}", flush=True)
+        gone = re.findall(r"Lab: deleting (\w{8}) \((.*?)\)(: NOT AN ITEM)?", after)
+        rounds.append({"copies": len(old), "deleted": len(gone), "by_old_id": sorted({i for i, _, _ in gone} & old),
+                       "asked": len(asked.split()) // 2,
+                       "asked_for_nothing": re.findall(r"(FF\w{6}) \(none\)", asked), "plugin_had": sorted(theirs & old),
+                       "lie_there": lie, "left_alone": after.count("isn't the item we knew by that ID"),
+                       "not_items": [f"{i} ({what})" for i, what, bad in gone if bad]})
+        print(f"itemload {n + 1}: {rounds[-1]}", flush=True)
+        if not old:
+            raise Failure("the friend made no copies of what the host dropped")
+        for c in (host, friend):
+            c.lab.ask("grouptravel off")
+            c.lab.ask("tgm")
+    # "by_old_id" alone is no fault: the friend's save holds copies too, and those are taken away and made anew
+    # the game may give such an ID to anything again: what the friend asks to delete has to be there
+    if any(r["asked_for_nothing"] for r in rounds):
+        raise Failure("after a load the friend asked to delete by IDs from before it: "
+                      f"{[len(r['asked_for_nothing']) for r in rounds]} a load, {rounds}")
+    if any(r["deleted"] for r in rounds):   # deleting saved objects just after a load has crashed the game before
+        raise Failure(f"after a load the friend deleted copies that are in its save, to make them again: {rounds}")
+    if any(r["not_items"] for r in rounds):
+        raise Failure(f"after a load the friend deleted something that isn't an item: {rounds}")
+    if any(r["lie_there"] != start for r in rounds):
+        raise Failure(f"items doubled or went after a load, {start} lay there before (host, friend): {rounds}")
+    watch.compared.add("itemload")
+
+
 LEAVE_HOST = (-2, 0)      # the friend is out of these NPCs' reach here
 LEAVE_FRIEND = (4, 0)     # NCR troopers whose rolls differ
 LEAVE_FAR = (10, -10)     # where the host goes first, and the friend follows
@@ -4401,6 +4973,52 @@ def scenario_idlepair(host, friend, args, watch):
     watch.compared.add("idlepair")
 
 
+LEFT_PLACES = ("coc CampForlornHope02", "player.moveto 0011365E", "coc GSProspectorSaloonInterior")
+
+
+def left_bodies(c, *what):
+    """bodyguard's answer as numbers."""
+    return {k: int(v) for k, v in (part.split("=") for part in c.lab.ask(" ".join(("bodyguard",) + what)).split())}
+
+
+def scenario_leftbodies(host, friend, args, watch):
+    """The host's crash of 2026-12-23 (FalloutNV.exe+B6CF9): a jump leaves NPCs behind while another thread uses the model
+    loader. The game then keeps their bodies for later but frees the models those point at. Both games jump away from
+    NPCs again and again, and the lab makes the loader busy at that moment. --body-guard off: as the game does, so it
+    should crash, and fails without a crash too."""
+    said = args.extra["leftbodies"] = []
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        print(c.role, left_bodies(c, args.body_guard), flush=True)
+    for trip in range(args.body_trips):
+        for c in (host, friend):
+            c.lab.ask(LEFT_PLACES[trip % len(LEFT_PLACES)])
+        sample(host, friend, args, watch, 8)
+        for c in (host, friend):
+            before = left_bodies(c, "busy")
+            c.lab.ask(f"player.moveto {AWAY}")
+            until, emptied = time.time() + 25, False
+            now = before
+            while time.time() < until and not emptied:
+                time.sleep(0.2)
+                c.check_alive()
+                now = left_bodies(c)
+                emptied = now["busy"] > before["busy"] and not now["bodies"] and not now["models"]
+            said.append((trip + 1, c.role, emptied, now))
+            print(*said[-1], sep=" | ", flush=True)
+            if now["early"]:
+                raise Failure(f"{c.role}: models of NPCs left behind were freed before the bodies that use them: {now}")
+            if now["busy"] > before["busy"] and not emptied:
+                raise Failure(f"{c.role}: bodies or models of NPCs left behind were not deleted in 25 s: {now}")
+        sample(host, friend, args, watch, 3)
+    for c in (host, friend):
+        now = left_bodies(c)
+        if not now["busy"] or now["kept"] < now["busy"]:
+            raise Failure(f"{c.role}: no jump left bodies behind with the loader busy, so nothing was tested: {now}")
+    watch.compared.add("leftbodies")
+
+
 def scenario_nocell(host, friend, args, watch):
     """The host's crash of 2026-12-22 (FalloutNV.exe+25FDA): an object loads while the player has no cell. On purpose:
     the game's question is asked as if there were none, indoors and outdoors. --region-guard off: as the game does."""
@@ -4418,6 +5036,113 @@ def scenario_nocell(host, friend, args, watch):
     if not any(s.startswith("asked without a cell") for _, s in said):
         raise Failure(f"the game never got to the cell, so nothing was tested: {said}")
     watch.compared.add("nocell")
+
+
+def scenario_freeditem(host, friend, args, watch):
+    """The friend's crash at FalloutNV.exe+1E1CCE: a cell still lists an item the game has freed, and our look at the
+    items runs a script on it. On purpose: a freed weapon is listed for one look. --list-guard off: it is used."""
+    said = args.extra["freeditem"] = []
+    for c in (host, friend):
+        c.lab.ask(f"player.additem {GUN} 1")
+    sample(host, friend, args, watch, 3)
+    host.lab.ask(f"player.drop {GUN} 1")
+    sample(host, friend, args, watch, 5)
+    # with the guard on, what the games' own cells hold is counted too: an object left out by mistake would show here
+    before = [c.lab.ask("listguard") for c in (host, friend)]
+    print("before:", before, flush=True)
+    for c in (friend, host):
+        c.lab.ask(f"listguard {args.list_guard}")
+        for _ in range(3):
+            said.append((c.role, c.lab.ask("freeditem")))
+            print(said[-1], flush=True)
+            sample(host, friend, args, watch, 2)
+            c.check_alive()
+    end = args.extra["freeditem_end"] = {"before": before, "after": [c.lab.ask("listguard") for c in (host, friend)]}
+    print(end, flush=True)
+    if any(not s.startswith("the look left it out, 1 left alone") for _, s in said):
+        raise Failure(f"a freed item was used, or none was listed: {said}")
+    if any(not s.endswith(": 0") for s in before):
+        raise Failure(f"objects were left out before any was freed on purpose: {before}")
+    watch.compared.add("freeditem")
+
+
+def scenario_stripgates(host, friend, args, watch):
+    """The gates between the parts of the Strip stay where they are when used (mark 9 of 2026-12-23), and those that went
+    before the fix come back. The robots their script moves are not set in either lab game, as in the friend's then.
+    --empty-move off: as the game does it."""
+    two_players(host, friend, args)
+    said, bad = args.extra.setdefault("stripgates", []), []
+
+    def look(when, wrong):
+        for c in (host, friend):
+            for door, y, face in (("0016A14D", 5345, 180), ("0016A14E", 4595, 0)):
+                for axis, v in (("x", -151), ("y", y), ("z", 1030)):
+                    c.lab.ask(f"player.setpos {axis} {v}")
+                c.lab.ask(f"player.setangle z {face}")
+                c.lab.ask("player.setangle x 0")
+                for _ in range(4):   # somebody may walk by
+                    wait_quiet(host, friend, 1.5)
+                    aim = c.lab.ask("labaim").strip()
+                    if f"aimed={door}" in aim:
+                        break
+                said.append([when, c.role, door, aim])
+                print(f"  {when}, {c.role} at {door}: {aim}", flush=True)
+                if f"aimed={door}" not in aim:
+                    wrong.append(f"{when}: {c.role} doesn't aim at {door}")
+
+    def use_both():
+        for door in ("0016A14D", "0016A14E"):
+            print(f"  host uses {door}:", host.lab.ask(f"activate {door}"), flush=True)
+            wait_quiet(host, friend, 3)
+
+    for c in (host, friend):
+        c.lab.ask(f"emptymove {args.empty_move}")
+        c.lab.ask("set VStreetFluffNPC.NPCNormal to 1")   # its street people are about: the gates move them
+        c.lab.ask(f"player.moveto 0016A14D -114 {60 if c is host else 400} 20")   # not in the host's way
+    wait_quiet(host, friend, 12)
+    look("at the start", bad)
+    use_both()
+    look("after the host's use", bad)
+    if args.empty_move == "on":
+        for c in (host, friend):
+            c.lab.ask("emptymove off")
+        use_both()
+        gone = []
+        look("moved on purpose", gone)
+        if len(gone) != 4:
+            bad.append(f"only {len(gone)} of 4 gates went with the guard off: the test shows nothing")
+        for c in (host, friend):
+            c.lab.ask("emptymove on")
+        wait_quiet(host, friend, 4)
+        look("put back", bad)
+    watch.compared.add("stripgates")
+    if bad:
+        raise Failure("stripgates scenario: " + " | ".join(bad))
+
+
+def scenario_freeduser(host, friend, args, watch):
+    """The host's crash at FalloutNV.exe+44E3AA: a script asks an object who used it last, and the game has freed them.
+    On purpose, for a dropped weapon. --user-guard off: as the game does it."""
+    said = args.extra["freeduser"] = []
+    for c in (host, friend):
+        c.lab.ask(f"player.additem {GUN} 1")
+    sample(host, friend, args, watch, 3)
+    host.lab.ask(f"player.drop {GUN} 1")
+    sample(host, friend, args, watch, 5)
+    before = [c.lab.ask("freeduser") for c in (host, friend)]
+    print("before:", before, flush=True)
+    for c in (friend, host):
+        c.lab.ask(f"freeduser {args.user_guard}")
+        for n in range(1, 4):
+            said.append((c.role, c.lab.ask("freeduser ask"), n))
+            print(said[-1], flush=True)
+            sample(host, friend, args, watch, 2)
+            c.check_alive()
+    if any(s != f"users: 00000000 00000014 00000000 forgotten {2 * n}" for _, s, n in said):
+        raise Failure(f"a freed user was named, or a living one was not: {said}")
+    if any(s != "forgotten 0" for s in before):
+        raise Failure(f"users were forgotten before any was freed on purpose: {before}")
+    watch.compared.add("freeduser")
 
 
 def scenario_lostgroup(host, friend, args, watch):
@@ -4627,6 +5352,248 @@ def scenario_bodyswap(host, friend, args, watch):
     if args.swap_guard == "on" and args.swap_slow and not any(int(c["met"]) for c in counts):
         raise Failure(f"the two never met, so nothing was tested: {said}")
     watch.compared.add("bodyswap")
+
+
+DRESS_PLACE, DRESS_BODIES = "cow WastelandNV 4 0", ("000E35D5", "000E35D2")   # the crash's own: NCR troopers
+
+
+def scenario_bodydress(host, friend, args, watch):
+    """The friend's crash of 2026-12-24 (FalloutNV.exe+44E3AA, seed 523700 step 170): the game is putting a body's weapon on,
+    on a thread of its own, while our mod gives the body what the host's holds and so takes the weapon away. The friend's
+    game makes the body's model again, the lab makes that thread wait at the weapon, and meanwhile the host's body loses
+    the weapon. With --gear-wait on the friend's keeps it until the model is there, and then loses it too. off: as before;
+    the friend's game crashes."""
+    said = args.extra["bodydress"] = []
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        c.lab.ask(DRESS_PLACE)
+    print("friend:", friend.lab.ask(f"gearwait {args.gear_wait}"), flush=True)
+    wait_quiet(host, friend, 12)
+
+    def gear():
+        return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", friend.lab.ask("gearwait"))}
+
+    def friends(body):   # the friend's game may show a copy with an ID of its own
+        m = re.search(rf"npc {body} local=(\w+)", friend.lab.ask("labstate npcs"))
+        if not m:
+            raise Failure(f"bodydress: the friend's game doesn't have {body}, so nothing was tested: {said}")
+        return m.group(1)
+
+    def has(c, body):
+        return GUN.lstrip("0") in c.lab.ask(f"labstate box {body}")
+
+    def until(what, seconds, ask):
+        end = time.time() + seconds
+        while time.time() < end:
+            for c in (host, friend):
+                c.check_alive()
+            if ask():
+                return
+            time.sleep(0.2)
+        raise Failure(f"bodydress: {what} didn't happen within {seconds} s, so nothing was tested: {said}")
+
+    for body in DRESS_BODIES:
+        host.lab.ask(f"on {body} kill")
+    sample(host, friend, args, watch, 6)
+    for turn in range(args.dress_turns):
+        body = DRESS_BODIES[turn % len(DRESS_BODIES)]
+        ours = friends(body)
+        host.lab.ask(f"on {body} additem {GUN} 1")
+        host.lab.ask(f"on {body} equipitem {GUN}")
+        until("the friend's body getting the weapon", 20, lambda: has(friend, ours))
+        sample(host, friend, args, watch, 6)   # it is put on there too
+        before = gear()
+        friend.lab.ask("gearwait slow 6000")
+        friend.lab.ask(f"on {ours} disable")
+        time.sleep(0.5)
+        friend.lab.ask(f"on {ours} enable")
+        until("the weapon being put on", 10, lambda: gear()["slowed"] > before["slowed"])
+        host.lab.ask(f"on {body} removeitem {GUN} 1")
+        held = []
+        end = time.time() + 5
+        while time.time() < end:
+            held.append(has(friend, ours))
+            time.sleep(0.3)
+        friend.lab.ask("gearwait slow 0")
+        until("the friend's body losing the weapon too", 20, lambda: not has(friend, ours))
+        until("the game's thread going on", 10, lambda: time.time() > end + 3)   # it finds the slot empty, or crashes
+        now = gear()
+        said.append({"body": body, "ours": ours, "kept": sum(held), "looks": len(held), **now})
+        print(turn + 1, said[-1], flush=True)
+        if now["emptied"] > before["emptied"]:
+            raise Failure(f"bodydress: the weapon was taken away while the game was putting it on: {said}")
+        if now["waits"] == before["waits"]:
+            raise Failure(f"bodydress: nothing had to wait, so nothing was tested: {said}")
+        sample(host, friend, args, watch, 2)
+    watch.compared.add("bodydress")
+
+
+GUARD_CELL, GUARDED_DOOR, DOOR_GUARD = "Gomorrah00", "0011D21E", "0011D21D"   # the crash's own: an Omerta Thug's
+
+
+def scenario_guarddoor(host, friend, args, watch):
+    """The friend's crash of 2026-12-24 (FalloutNV.exe+504010, seed 530600 step 213): one player uses a door that somebody
+    guards, and the other's game sets it too, by nobody. The host and the friend use it in turn, guarded in both games
+    each time. The guard must be told in the game of whoever used it, and not in the other. --door-guards off: as the
+    game does it; the other's game crashes."""
+    said = args.extra["guarddoor"] = []
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tcai")   # no fight over the door
+        c.lab.ask(f"coc {GUARD_CELL}")
+        print(c.role, c.lab.ask(f"doorguards {args.door_guards}"), flush=True)
+    wait_quiet(host, friend, 12)
+    for c, offset in ((host, "120 120 0"), (friend, "-120 120 0")):   # out of the doorway
+        go_to(c, GUARDED_DOOR, host, friend, offset)
+    for c in (host, friend):
+        print(c.role, locks_of(c).get(GUARDED_DOOR), flush=True)
+    host.lab.ask(f"on {GUARDED_DOOR} unlock")
+    wait_quiet(host, friend, 3)
+    for c in (host, friend):
+        print(c.role, locks_of(c).get(GUARDED_DOOR), flush=True)
+
+    def told(copy):
+        return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", copy.lab.ask("doorguards"))}
+
+    def is_open(copy):
+        return locks_of(copy).get(GUARDED_DOOR, {}).get("open")
+
+    pair = (host, friend) if args.door_first == "host" else (friend, host)
+    for turn in range(args.door_turns):
+        user, other = pair if turn % 2 == 0 else pair[::-1]
+        if is_open(host) is None or is_open(host) != is_open(friend):
+            raise Failure(f"guarddoor: the door isn't the same in both games at the start of turn {turn + 1}: {said}")
+        for c in (host, friend):
+            answer = c.lab.ask(f"guarddoor {GUARDED_DOOR} {DOOR_GUARD}")
+            if answer != "guarded":
+                raise Failure(f"guarddoor: {c.role}: {answer}, so nothing was tested: {said}")
+        start, first = {c.role: told(c) for c in (host, friend)}, is_open(user)
+        user.lab.ask(f"on {GUARDED_DOOR} activate player")
+        end = time.time() + 12
+        while time.time() < end and not is_open(user) == is_open(other) != first:
+            for c in (host, friend):
+                c.check_alive()
+            time.sleep(0.3)
+        wait_quiet(host, friend, 2)
+        for c in (host, friend):
+            c.check_alive()
+        now = {c.role: {k: v - start[c.role][k] for k, v in told(c).items()} for c in (host, friend)}
+        said.append({"user": user.role, "open": [first, is_open(user), is_open(other)], "told": now})
+        print(turn + 1, said[-1], flush=True)
+        if not is_open(user) == is_open(other) != first:
+            raise Failure(f"guarddoor: the door didn't change in both games: {said}")
+        if now[user.role]["told"] != 1:
+            raise Failure(f"guarddoor: the guard wasn't told in the game of whoever used the door: {said}")
+        if now[other.role]["told"]:
+            raise Failure(f"guarddoor: the guard was told of somebody in the other game: {said}")
+        if not now[other.role]["nobody"]:
+            raise Failure(f"guarddoor: the other game didn't set a guarded door, so nothing was tested: {said}")
+    watch.compared.add("guarddoor")
+
+
+def scenario_listshrink(host, friend, args, watch):
+    """The host's crashes of 2026-12-23 and 24 in the lights and elsewhere (seed 522300, steps 175-207): the game gives a
+    list of more than 1,024 entries a smaller buffer and writes past its end. The lab has the game's own code take
+    entries out of lists made for this, with room behind them, so nothing breaks. --shrink-guard off: as the game does,
+    and the test fails."""
+    said = {}
+    for c in (host, friend):
+        print(c.role, c.lab.ask(f"shrinkguard {args.shrink_guard}"), flush=True)
+        said[c.role] = c.lab.ask("listcheck")
+        print(c.role, said[c.role], flush=True)
+    args.extra["listshrink"] = said
+    sample(host, friend, args, watch, 3)
+    for c in (host, friend):
+        c.check_alive()
+        seen = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", said[c.role])}
+        if seen.get("past") or seen.get("wrong"):
+            raise Failure(f"{c.role}: the game wrote past a list's end or mixed up its entries: {said[c.role]}")
+        if not seen.get("lists") or not seen.get("shrunk"):
+            raise Failure(f"{c.role}: no list got a smaller buffer, so nothing was tested: {said[c.role]}")
+    watch.compared.add("listshrink")
+
+
+ADDLOOP_TURRETS = (("5 -1", "000E07DD"), ("6 -25", "0013E780"))   # ARCHIMEDES' own (the crash's), Camp Searchlight's
+
+
+def scenario_addloop(host, friend, args, watch):
+    """The friend's crash of 2026-12-23 (a full stack, bhkRigidBody::Add over and over): a sentry turret's body is put in
+    a physics world that is locked just then, so its action finds it in no world and adds it again. Both go to a turret
+    again and again, and the lab puts its linked bodies back while the world is locked. --add-guard off: as the game
+    does; the lab stops the loop after 200 rounds and the test fails, unless the game crashes first."""
+    said = args.extra["addloop"] = {"host": [], "friend": []}
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        print(c.role, c.lab.ask(f"addguard {args.add_guard}"), flush=True)
+    for trip in range(args.add_trips):
+        place, turret = ADDLOOP_TURRETS[trip % len(ADDLOOP_TURRETS)]
+        for where in (f"coc {RESURRECT_AWAY}", f"cow WastelandNV {place}"):
+            for c in (host, friend):
+                c.lab.ask(where)
+            sample(host, friend, args, watch, 4)
+        for c in (host, friend):
+            text, until = "busy", time.time() + 5
+            while text == "busy" and time.time() < until:
+                text = c.lab.ask(f"addlocked {turret}")
+            said[c.role].append(text)
+            print(trip + 1, c.role, text, flush=True)
+        sample(host, friend, args, watch, 3)
+        for c in (host, friend):
+            c.check_alive()
+    for role, texts in said.items():
+        seen = [{k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", text)} for text in texts]
+        if any(s.get("loops") for s in seen):
+            raise Failure(f"{role}: a body was added over and over: {texts}")
+        if any(s.get("back", 0) != s.get("tried", 0) for s in seen):
+            raise Failure(f"{role}: a body didn't come back into its physics world: {texts}")
+        if not any(s.get("tried") for s in seen) or not seen[-1].get("again"):
+            raise Failure(f"{role}: no linked body was put in a locked world, so nothing was tested: {texts}")
+    watch.compared.add("addloop")
+
+
+def scenario_queueloop(host, friend, args, watch):
+    """The host's crash of 2026-12-23 (a full stack, hkpWorldOperationQueue::executeAllPending over and over): the
+    physics works off the changes that waited for its world, while another thread has that world locked again. That
+    thread waits for the lock for reference counts, which working off the list holds, so it never ends. Both go into the
+    saloon again and again, and the lab takes loose things there out of the world and puts them back through that list,
+    with a thread of its own that has the world locked. --queue-guard off: as the game does; the lab stops the loop
+    after 200 rounds and the test fails."""
+    said = args.extra["queueloop"] = {"host": [], "friend": []}
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        print(c.role, c.lab.ask(f"queueguard {args.queue_guard}"), flush=True)
+    for trip in range(args.queue_trips):
+        for where in (f"coc {RESURRECT_AWAY}", "coc GSProspectorSaloonInterior"):
+            for c in (host, friend):
+                c.lab.ask(where)
+            sample(host, friend, args, watch, 4)
+        for c in (host, friend):
+            text, until = "busy", time.time() + 5
+            while text == "busy" and time.time() < until:
+                text = c.lab.ask("queuelocked")
+            sample(host, friend, args, watch, 1)
+            after = c.lab.ask("queuecheck")   # the game itself has to have done the rest by now
+            said[c.role].append((text, after))
+            print(trip + 1, c.role, text, "| after:", after, flush=True)
+        sample(host, friend, args, watch, 2)
+        for c in (host, friend):
+            c.check_alive()
+    for role, texts in said.items():
+        seen = [[{k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", t)} for t in pair] for pair in texts]
+        if any(before.get("loops") for before, _ in seen):
+            raise Failure(f"{role}: waiting changes were tried again and again: {texts}")
+        if any(before.get("tried") and (after["back"] != after["bodies"] or after["waiting"] or after["waitingmerges"])
+               for before, after in seen):
+            raise Failure(f"{role}: a change that had to wait was never carried out: {texts}")
+        if not any(before.get("tried") and before.get("waiting") for before, _ in seen):
+            raise Failure(f"{role}: no change met a locked world, so nothing was tested: {texts}")
+        if not any(before.get("tried") and before.get("waitingmerges") for before, _ in seen):
+            raise Failure(f"{role}: no merge met a locked world, so that part wasn't tested: {texts}")
+    watch.compared.add("queueloop")
 
 
 def scenario_nobody(host, friend, args, watch):
@@ -5157,6 +6124,67 @@ def scenario_crashlog(host, friend, args, watch):
     friend.gone = True   # crashed on purpose
 
 
+def scenario_overlaycrash(host, friend, args, watch, how="overlay"):
+    """Johnny Guitar crashes in the friend's game as it did on 2026-12-23 (+21896), on a reference of its own that is gone,
+    or with the table of them unreadable. The crash log must name all 8 and the crash reporter must fault nowhere itself."""
+    sample(host, friend, args, watch, 10)
+    try:
+        print("friend:", friend.lab.ask(f"crashtest {how}"), flush=True)
+    except Failure:
+        pass   # the game died while answering
+    end = time.time() + DUMP_WAIT
+    while time.time() < end and not re.search(DUMP_DONE, friend.log_text()):
+        time.sleep(0.5)
+    text = friend.log_text().partition("ERROR CRASH:")[2]
+    found = {**crash_log_faults(friend.log_text()), "in_plugin": "johnnyguitar.dll" in text.split("\n", 1)[0],
+             "overlay": re.findall(r"ERROR (Overlay.*)", text)}
+    args.extra["crash_log"] = found
+    print("  crash:", text.split("\n", 1)[0], *found["overlay"], sep="\n    ", flush=True)
+    wrong = [k for k in ("crash", "in_plugin", "finished", "dump") if not found[k]]
+    rows = [r for r in found["overlay"] if re.match(r"Overlay \d:", r)]
+    whole = sum(" is a reference " in r for r in rows)
+    if wrong or found["own_faults"] or len(rows) != 8:
+        raise Failure(f"the crash report isn't right: missing {wrong}, own faults {found['own_faults']}, rows {len(rows)}")
+    if how == "overlay" and (whole != 7 or "can't be read (given back" not in rows[4]):
+        raise Failure(f"the report doesn't tell the broken reference from the 7 good ones: {rows}")
+    if how == "overlaytable" and sum("the table can't be read" in r for r in rows) != 8:
+        raise Failure(f"the report doesn't say that the table can't be read: {rows}")
+    host.check_alive()
+    friend.gone = True   # crashed on purpose
+
+
+LOAD_STALL = 40   # seconds; the threads are logged at 12 s, the dump is written at 30 s
+
+
+def scenario_loadreport(host, friend, args, watch):
+    """The host's game hung in the first load on 2026-12-23 and left nothing. A load of the host's stands still here for a
+    while, with another crash reporter put in front of ours (lab line loadstall): the log must name every thread's place,
+    a dump must be there, ours must be back in front before the load ends, and the load must then finish."""
+    sample(host, friend, args, watch, 10)
+    friend.leave()   # so long a stop would lose the friend anyway
+    print("host saves:", host.lab.ask('save "nvtest-loadreport"'), flush=True)
+    time.sleep(5)
+    print(host.lab.ask(f"loadstall {LOAD_STALL}"), flush=True)
+    start = len(host.log_text())
+    print("host loads:", host.lab.ask('load "nvtest-loadreport"'), flush=True)
+    end = time.time() + LOAD_STALL + 60
+    while time.time() < end and "Save loaded" not in host.log_text()[start:]:
+        host.check_alive()
+        time.sleep(1)
+    during, loaded, _ = host.log_text()[start:].partition("Save loaded")
+    args.extra["load_report"] = found = {
+        "stood": "Lab: this load stands still" in during, "loaded": bool(loaded),
+        "said": "Load: this save has been loading for" in during,
+        "threads": len(re.findall(r"Load: thread \d+", during)),
+        "main": bool(re.search(r"Load: thread \d+ \(the game's main one\) at \S+ \| \S+", during)),
+        "dump": "Crash dump written: NVCoop-crash-hang-" in during,
+        "in_front": "Something replaced our crash reporter" in during}
+    print(found, flush=True)
+    if not all(found.values()) or found["threads"] < 5:
+        raise Failure(f"the report of a load that stands still isn't as it should be: {found}")
+    host.wait_status(r"world loaded", 60, "the world after the load")
+
+
 def scenario_errorbox(host, friend, args, watch):
     """The friend's game puts up its C runtime's error box ("pure virtual function call") on a thread other than the main
     one (lab line crashtest box). Nobody sees such a box in the lab: its text, stack and dump must be in the log, and the
@@ -5177,8 +6205,8 @@ def scenario_errorbox(host, friend, args, watch):
     friend.gone = True   # ended on purpose
 
 
-def rejoin(host, friend, args, save=None):
-    """The friend leaves and joins again from the start save, or from <save>."""
+def rejoin(host, friend, args, save=None, first=None):
+    """The friend leaves and joins again from the start save, or from <save>; first: a lab line before it loads."""
     friend.leave()
     friend.pid = None
     with open(args.out_dir / "b-NVCoop-before-rejoin.log", "a", encoding="utf-8") as kept:   # one after the other
@@ -5187,6 +6215,8 @@ def rejoin(host, friend, args, save=None):
     friend.lab.connect(120)
     friend.safe_to_load()
     friend.wait_status(r"world not loaded", 180, "the main menu")
+    if first:
+        friend.lab.ask(first)
     friend.lab.ask(f'load "{save or SAVE_NAME}"')
     friend.wait_status(r"world loaded.*co-op joined", 300, "joining again")
     host.wait_status(r"\(1 others\)", 60, "the host seeing the friend again")
@@ -6570,6 +7600,170 @@ CATEYE = "0007EA1B"
 CATEYE_EFFECT = "0007EA1A"
 
 
+STEALTH_SUIT, STIMPAK, MED_X = "00C12F", "00015169", "00050F8F"   # the suit's number within Old World Blues
+SUIT_QUEST, SUIT_TESTS = "00BE3D", "NVDLC03X13Setup"
+SUIT_SAYS, SUIT_QUIET = 29, 47   # its quest's variables bSayDelay and bOverride
+AUTO_INJECT = "00917C"        # Lonesome Road's auto-inject stimpak: its number within that file
+SUIT_UPGRADES = (20, 30, 40, 50)   # the tests' objectives, each of which adds an effect to the suit
+SUIT_VALUES = ("Sneak", "Perception", "Agility")
+
+
+def scenario_stealthsuit(host, friend, args, watch):
+    """Old World Blues' stealth suit does the same for a friend as for the host: what it adds while they sneak, before
+    and after its upgrades, its voice, and the stimpaks and Med-X it gives its wearer, and nobody else, in a fight.
+    Lonesome Road's auto-inject stimpaks ask the same way about a fight."""
+    blues, road = (int(number_from(friend, f'GetModIndex "{f}.esm"')) for f in ("OldWorldBlues", "LonesomeRoad"))
+    inject = f"{road:02X}{AUTO_INJECT}"
+    suit, quest = f"{blues:02X}{STEALTH_SUIT}", f"{blues:02X}{SUIT_QUEST}"
+    found, problems = args.extra.setdefault("stealthsuit", {}), []
+    for c in (host, friend):
+        c.lab.ask("grouptravel off")
+        c.lab.ask("tgm")   # what a player loses here is what the scenario takes
+        c.lab.ask(f"cow WastelandNV {AGGRO_SPOT[0]} {AGGRO_SPOT[1]}")
+    sample(host, friend, args, watch, 10)
+
+    def note(what, value, ok):
+        found[what] = value
+        print(f"  {what}: {value}{'' if ok else '  <-- wrong'}", flush=True)
+        if not ok:
+            problems.append(f"{what}: {value}")
+
+    def values(c):
+        return [round(number_from(c, f"player.GetActorValue {v}")) for v in SUIT_VALUES]
+
+    def more(now, before):
+        return [a - b for a, b in zip(now, before)]
+
+    def has(c, item, count):
+        c.lab.ask(f"player.removeitem {item} {max(1, player_items(c).get(item, 0))}")
+        if count:
+            c.lab.ask(f"player.additem {item} {count}")
+
+    bare = {}
+    for c in (friend, host):
+        for _ in range(3):
+            if number_from(c, "player.IsSneaking"):
+                break
+            c.lab.ask("TapControl 8")
+            time.sleep(1.5)
+        bare[c.role] = values(c)
+        c.lab.ask(f"player.additem {suit} 1")
+        time.sleep(1.5)
+        if not player_items(c).get(suit):
+            raise Failure(f"stealthsuit scenario: the {c.role} has no suit")
+        c.lab.ask(f"player.equipitemalt {suit}")
+        spoke, end = False, time.time() + 8
+        while time.time() < end and not spoke:
+            spoke = script_var(c, quest, SUIT_SAYS) == 1
+            time.sleep(0.3)
+        note(f"the {c.role}'s suit speaks when put on", spoke, spoke)
+    for c in (friend, host):
+        sneaks, gained = bool(number_from(c, "player.IsSneaking")), more(values(c), bare[c.role])
+        note(f"the {c.role} sneaks in the suit, and gains {SUIT_VALUES}", [sneaks, gained], sneaks and gained == [15, 0, 0])
+    for o in SUIT_UPGRADES:
+        host.lab.ask(f"SetObjectiveDisplayed {SUIT_TESTS} {o} 1")
+        host.lab.ask(f"SetObjectiveCompleted {SUIT_TESTS} {o} 1")
+    sample(host, friend, args, watch, 8)
+    for c in (friend, host):
+        done = [int(number_from(c, f"GetObjectiveCompleted {SUIT_TESTS} {o}")) for o in SUIT_UPGRADES]
+        gained = more(values(c), bare[c.role])
+        note(f"the {c.role}'s upgrades, and gains {SUIT_VALUES}", [done, gained], all(done) and gained == [27, 1, 1])   # a point of Agility is 2 of Sneak
+
+    before = set(parse_items(host.lab.ask("labstate npcs")))
+    for k in before:   # nobody else in the fight
+        if k.startswith("npc "):
+            host.lab.ask(f"on {k[4:]} disable")
+    host.lab.ask(f"player.placeatme {AGGRO_BASE} 1")
+    enemy = wait_until(lambda: next((k[4:] for k, v in parse_items(friend.lab.ask("labstate npcs")).items()
+                                     if k.startswith("npc FF") and k not in before and v.get("local")), None), 20)
+    if not enemy:
+        raise Failure("stealthsuit scenario: the friend never saw the enemy the host spawned")
+    for line in ("setav health 5000", "setav confidence 4", "setav aggression 2"):
+        host.lab.ask(f"on {enemy} {line}")
+    standin = parse_items(host.lab.ask("labstate standins"))[f"standin {friend_player_id(friend)}"]["ref"]
+    names = {"host": "host", "friend": f"player {friend_player_id(friend)}"}
+
+    def stock(item, count):   # the host's first: its console lines are a script's to the mod, and friends follow them
+        for c in (host, friend):
+            has(c, item, count)
+            time.sleep(1)
+
+    def fights(who):
+        """Whether the enemy fights this player, who otherwise hits it: it doesn't see one who sneaks."""
+        if host.lab.ask(f"labtarget {enemy}") == names[who.role]:
+            return True
+        if who is host:
+            host.lab.ask(f"labhurt {enemy} 20")
+        else:
+            row = parse_items(friend.lab.ask("labstate npcs")).get(f"npc {enemy}", {})
+            friend.lab.ask(f"friendhit 20 {row.get('name', '')}")
+        host.lab.ask(f"on {enemy} startcombat {'player' if who is host else standin}")
+        return False
+
+    def drawn(who):
+        if not wait_until(lambda: time.sleep(0.5) or fights(who), 30):
+            raise Failure(f"stealthsuit scenario: the enemy never fought the {who.role}")
+
+    def hurt(who, other, what, items):
+        """Low on health in a fight: which of <items> what they wear or carry uses, what it does, what the other loses."""
+        for item in (STIMPAK, MED_X, inject):
+            stock(item, 2 if item in items else 0)
+        for c in (host, friend):
+            c.lab.ask("player.dispelallspells")
+            c.lab.ask("player.ResetHealth")
+            for limb in ("LeftMobilityCondition", "RightMobilityCondition"):
+                c.lab.ask(f"player.RestoreActorValue {limb} 100")
+        drawn(who)
+        full = number_from(who, "player.GetActorValue Health")
+        start = {c.role: [player_items(c).get(i, 0) for i in items] for c in (host, friend)}
+        who.lab.ask("tgm")   # nothing hurts in god mode, but only this may
+        who.lab.ask(f"player.DamageActorValue Health {round(full * 0.7)}")
+        if MED_X in items:
+            who.lab.ask("player.DamageActorValue LeftMobilityCondition 90")
+        who.lab.ask("tgm")
+        low, best, fought, used = number_from(who, "player.GetActorValue Health"), 0, 0, [0]
+        drugged, end = MED_X not in items, time.time() + 30
+        while time.time() < end and not (min(used) and best > low and drugged):
+            fought += fights(who)
+            used = [a - player_items(who).get(i, 0) for a, i in zip(start[who.role], items)]
+            drugged = drugged or bool(number_from(who, "player.HasMagicEffect ChemIncDmgResistPsycho"))
+            best = max(best, number_from(who, "player.GetActorValue Health"))
+            time.sleep(1)
+        others = [a - player_items(other).get(i, 0) for a, i in zip(start[other.role], items)]
+        if not fought or low > full * 0.45:
+            raise Failure(f"stealthsuit scenario: the {who.role} was in no fight, or not hurt ({low} of {full} health)")
+        note(f"the {who.role}, hurt in a fight, is given {what}",
+             {"used": used, "health": [round(full), round(low), round(best)], "med-x works": drugged},
+             min(used) >= 1 and best > low and drugged)
+        note(f"meanwhile the {other.role} lost", others, not any(others))
+
+    for who, other in ((friend, host), (host, friend)):
+        hurt(who, other, "the suit's stimpaks and Med-X", (STIMPAK, MED_X))
+        hurt(who, other, "an auto-inject stimpak", (inject,))
+        stock(inject, 0)
+        stock(STIMPAK, 6)
+        drawn(who)
+        if problem := go_down(host, friend, who.role):
+            raise Failure(f"stealthsuit scenario: {problem}")
+        for _ in range(8):   # a stimpak helps nobody who is down
+            host.lab.ask(f"on {enemy} startcombat {'player' if who is host else standin}")
+            time.sleep(1)
+        lost = 6 - player_items(who).get(STIMPAK, 0)
+        revive(host, friend, who.role)
+        note(f"stimpaks the {who.role}'s suit used up while they were down", lost, lost <= 1)
+    # the pick-up that starts the scorpions keeps the suit quiet for 27 s, and only the host's quest ends that
+    held = script_var(friend, quest, SUIT_QUIET, 1)
+    start = time.time()
+    while script_var(friend, quest, SUIT_QUIET) and time.time() - start < 50:
+        sample(host, friend, args, watch, 2)
+    quiet = round(time.time() - start)
+    note("the friend's suit, told to be quiet, works again after (s)", quiet, held == 1 and 20 <= quiet <= 45)
+    host.lab.ask(f"on {enemy} disable")
+    if problems:
+        raise Failure("stealthsuit scenario: " + "; ".join(problems))
+    watch.compared.add("stealthsuit")
+
+
 def scenario_owneffects(host, friend, args, watch):
     """A drug's screen effect (Cateye) is on the screen of the player who took it, and nobody else's."""
     found = args.extra["owneffects"] = {}
@@ -7902,6 +9096,82 @@ def condition_of(copy):
             "caps": player_items(copy).get(CAPS, 0)}
 
 
+CANTEEN, CANTEEN_QUEST, STORY_REST = "001735D2", "00174095", "001768BC"
+SINK_DRINK = "00F082"   # Old World Blues: the sink's line whose script gives the one who talks a drink
+
+
+def scenario_canteen(host, friend, args, watch):
+    """Spells that scripts cast on "the player". The Vault 13 canteen's sips go to the one who carries it and to nobody
+    else, the story's rest goes to everyone, and what a friend's own line casts goes to that friend."""
+    both_near(host, friend, USANAGI)
+    blues = int(number_from(friend, 'GetModIndex "OldWorldBlues.esm"'))
+    steps, problems = args.extra.setdefault("canteen", []), []
+
+    def step(what, do, wait, gains):
+        for c in (host, friend):
+            c.lab.ask("player.ResetHealth")
+            c.lab.ask("player.DamageActorValue Health 80")
+        sample(host, friend, args, watch, 2)
+        before = [number_from(c, "player.GetActorValue Health") for c in (host, friend)]
+        do()
+        sample(host, friend, args, watch, wait)
+        got = [round(number_from(c, "player.GetActorValue Health") - b) for c, b in zip((host, friend), before)]
+        steps.append({"what": what, "gained": {"host": got[0], "friend": got[1]}})
+        print(steps[-1], flush=True)
+        for c, n, wanted in zip((host, friend), got, gains):
+            if (n > 0) != wanted:
+                problems.append(f"{what}: the {c.role} gained {n} health")
+
+    def without(who):
+        have = player_items(who).get(CANTEEN, 0)
+        if have:
+            who.lab.ask(f"player.removeitem {CANTEEN} {have}")
+
+    def carries(who, other):
+        # the host's first: its console lines are a script's to the mod, so the friend's game follows them
+        give = lambda: who.lab.ask(f"player.additem {CANTEEN} 1")
+        for part in ((give, lambda: without(other)) if who is host else (lambda: without(other), give)):
+            part()
+            time.sleep(1.5)
+
+    # the game looks every 5 minutes, and a new delay counts only from the next look: wait for that one
+    for c in (host, friend):
+        c.lab.ask(f"player.additem {CANTEEN} 1")
+        c.lab.ask(f"setquestdelay {CANTEEN_QUEST} 3")
+        c.lab.ask("player.ResetHealth")
+        c.lab.ask("player.DamageActorValue Health 80")
+    low = {c.role: number_from(c, "player.GetActorValue Health") for c in (host, friend)}
+    first, start = {}, time.time()
+    while len(first) < 2 and time.time() - start < 360:
+        sample(host, friend, args, watch, 5)
+        for c in (host, friend):
+            if c.role not in first and number_from(c, "player.GetActorValue Health") > low[c.role]:
+                first[c.role] = round(time.time() - start)
+    print("first sip after:", first, flush=True)
+    args.extra["canteen_first"] = first
+    # who carries it changes before anything is measured: the one who gives it up may still sip until then
+    for who, other, gains in ((friend, host, (False, True)), (host, friend, (True, False))):
+        carries(who, other)
+        sample(host, friend, args, watch, 4)
+        holds = [player_items(c).get(CANTEEN, 0) for c in (host, friend)]
+        if [n > 0 for n in holds] != list(gains):
+            raise Failure(f"canteen scenario: the {who.role} alone should carry it, but host and friend have {holds}")
+        step(f"the {who.role} carries the canteen", lambda: None, 12, gains)
+    for c in (host, friend):
+        without(c)
+        c.lab.ask(f"setquestdelay {CANTEEN_QUEST} 300")
+    step("the story lets everyone rest", lambda: host.lab.ask(f"player.CastImmediateOnSelf {STORY_REST}"), 4, (True, True))
+    line = f"{blues:02X}{SINK_DRINK}"
+    step("the friend's own line gives a drink", lambda: print(friend.lab.ask(f"labline {USANAGI} {line} 0"),
+         friend.lab.ask(f"labline {USANAGI} {line} 1"), flush=True), 6, (False, True))
+    refused = re.findall(r"couldn't do the host's command \d+ \(\w+", friend.log_text())
+    if refused:
+        problems.append(f"the friend was sent {len(refused)} commands it can't do: {sorted(set(refused))}")
+    if problems:
+        raise Failure("; ".join(problems))
+    watch.compared.add("canteen")
+
+
 def scenario_doctor(host, friend, args, watch):
     """Both players are hurt, irradiated and addicted; one pays a doctor. That player, and only that player, must be
     cured of what was paid for and lose the price once; the screen fade and held controls of the treatment are theirs
@@ -8768,6 +10038,245 @@ def scenario_bodydrag(host, friend, args, watch):
     watch.compared.add("bodydrag")
     if failed:
         raise Failure(f"{len(failed)} things wrong with the body: " + " | ".join(failed))
+
+
+VAULT_DOOR_IN, VAULT_DOOR_OUT = "000E6485", "000E5F86"   # Vault 11's door from the Mojave (cell 6, 5), and from inside
+
+
+def scenario_doorahead(host, friend, args, watch):
+    """The friend goes out through a door, and the host after them into a cell the mod already runs around the friend:
+    at once, then once all the cells round there run, then right behind the friend, so that the cell is attached while
+    the host is on the way. The host's own body must be drawn, in third person. First the host goes out alone, as it is
+    without us."""
+    rows, bad = args.extra.setdefault("own_body", []), []
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+    host.lab.ask("farareas on")
+    friend.lab.ask(f"coc {VAULT}")
+    host.lab.ask("cow WastelandNV 6 5")
+    wait_quiet(host, friend, 10)
+    host.lab.ask("TapKey 33")   # F: third person
+    if not wait_until(lambda: re.search(r"third=\d*1", host.lab.ask("labstate mybody")), 5):
+        raise Failure(f"doorahead scenario broken, no result: still first person: {host.lab.ask('labstate mybody')}")
+
+    def through(c, door, what):
+        trips = len(re.findall(r"We went (?:through a door )?to place", c.log_text()))
+        c.lab.ask(f"activate {door}")
+        if not wait_until(lambda: len(re.findall(r"We went (?:through a door )?to place", c.log_text())) > trips, 30):
+            raise Failure(f"doorahead scenario broken, no result: the {c.role} didn't go {what}")
+
+    behind = {f"{n / 10:.1f} s behind": n / 10 for n in range(13)}
+    for what in ("alone", "at once", "later", *behind):
+        if what == "0.0 s behind":   # as in the session: in first person, with the gun out
+            host.lab.ask("TapKey 33")
+            time.sleep(1)
+            host.lab.ask("TapKey 19")
+            time.sleep(2)
+        through(host, VAULT_DOOR_IN, "in")
+        wait_quiet(host, friend, 6)
+        since = len(host.log_text())
+        ran = lambda: len(re.findall(r"Far cells: cell \S+ \S+ attached around a friend", host.log_text()[since:]))
+        if what in behind:
+            friend.lab.ask(f"activate {VAULT_DOOR_OUT}")
+            time.sleep(behind[what])
+        elif what != "alone":
+            through(friend, VAULT_DOOR_OUT, "out")
+            wanted = 1 if what == "at once" else 9
+            if not wait_until(lambda: "cell 6, 5 attached around a friend" in host.log_text()[since:]
+                              and ran() >= wanted, 40):
+                raise Failure(f"doorahead scenario broken, no result: {ran()} cells ran around the friend, not {wanted}")
+        through(host, VAULT_DOOR_OUT, "out")
+        wait_quiet(host, friend, 4)
+        said = host.lab.ask("labstate mybody")
+        handed = "cell 6, 5 is one of the player's grid cells now" in host.log_text()[since:]
+        rows.append({"when": what, "is": said, "cells": ran(), "handed": handed})
+        print(f"doorahead: {what}: {rows[-1]}", flush=True)
+        take_shot(host, args, f"doorahead-{what.replace(' ', '-')}")
+        n = dict(re.findall(r"(\w+)=(\S*)", said))
+        over = said.partition("over=")[2].split("/")   # what his body hangs from, up to the scene's root
+        if what == "alone":
+            root = over[-1]
+        if what in behind:
+            if n["incell"] != "1" or n["arms"] != "1":
+                bad.append(f"{what}: he isn't in the scene ({said})")
+        elif said == "mybody none" or n["drawn"] == "0" or "*" in "".join(over) or int(n["flags"], 16) & 1:
+            bad.append(f"{what}: his body isn't drawn ({said})")
+        elif not 0 <= int(n["unseen"]) < 10 or float(n["fade"]) < 0.9 or float(n["faint"]) < 0.9:
+            bad.append(f"{what}: his body isn't seen ({said})")
+        elif over[-1] != root or n["incell"] != "1":
+            bad.append(f"{what}: his body isn't in the scene ({said})")
+        if what != "alone":
+            through(friend, VAULT_DOOR_IN, "in")
+    # what the log says when his own character isn't drawn, in both views, and when he presses the mark key
+    for view in ("first", "third"):
+        if view == "third":
+            host.lab.ask("TapKey 33")
+            time.sleep(2)
+        since = len(host.log_text())
+        time.sleep(3)
+        if "Our own character isn't drawn" in host.log_text()[since:]:
+            bad.append(f"the log says he isn't drawn when he is ({view} person)")
+        since = len(host.log_text())
+        host.lab.ask("hidebody on")
+        time.sleep(3)
+        take_shot(host, args, f"doorahead-hidden-{view}")
+        host.lab.ask("hidebody off")
+        lines = re.findall(r"Our own character isn't drawn.*", host.log_text()[since:])
+        rows.append({"when": f"hidden, {view} person", "log": lines})
+        print("doorahead:", rows[-1], flush=True)
+        if len(lines) != 1 or f"({view} person)" not in lines[0]:
+            bad.append(f"hidden in {view} person, the log said {lines}")
+        time.sleep(1)
+    watch.compared.add("own body")
+    if bad:
+        raise Failure(" | ".join(bad))
+
+
+PALADINS = ("000E2973", "000E2975", "000E2979")   # at Hidden Valley's bunker: their AI wants the weapon out
+BROTHERS = PALADINS + ("000E280A", "000E280E", "000A41DA", "000E280F", "000E2808", "0010A6FF")   # others near them
+
+
+def scenario_paladins(host, friend, args, watch):
+    """Both players stand with the Paladins at Hidden Valley. The friend's copies must hold their weapon as the host's
+    do, also when the game here wants them out: first with the guard off (it draws them again each time we put them
+    away), then with it on."""
+    rows, bad = args.extra.setdefault("paladins", []), []
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        c.lab.ask(f"player.moveto {PALADINS[1]} 200 0 20")
+    wait_quiet(host, friend, 15)
+
+    def out(c, ref):
+        got = c.lab.ask(f"evalon {ref} IsWeaponOut").split()
+        return got and got[-1].startswith("1")
+    for guard in ("off", "on"):
+        friend.lab.ask(f"weaponwish {guard}")
+        time.sleep(5)
+        since, asked, seen = len(friend.log_text()), 0, {ref: 0 for ref in BROTHERS}
+        end = time.time() + 30
+        while time.time() < end:
+            for c in (host, friend):
+                c.check_alive()
+            for ref in BROTHERS:
+                if not out(host, ref):   # what their package does now and then: the game here wants it out
+                    asked += 1
+                    friend.lab.ask(f"on {ref} SetAlert 1")
+                    seen[ref] += bool(out(friend, ref))
+            time.sleep(1)
+        again = len(re.findall(rf"\((?:{'|'.join(BROTHERS)})\): its weapon is out but should be away", friend.log_text()[since:]))
+        rows.append({"guard": guard, "asked": asked, "told_again": again, "out_but_not_on_host": seen})
+        print("paladins:", rows[-1], flush=True)
+    watch.compared.add("weapons out")
+    if rows[1]["told_again"] > 3 or max(rows[1]["out_but_not_on_host"].values()) > 3:
+        raise Failure(f"the Paladins' weapons are not as on the host: {rows[1]}")
+    if rows[0]["told_again"] < 5 or rows[1]["asked"] < 5:
+        raise Failure(f"paladins scenario broken, no result: nothing was wrong without the guard either, or nobody was asked: {rows}")
+
+
+NECK_LONGEST = 35       # a whole one is 23
+NECK_BODIES = 5
+
+
+def neck_of(copy, ref):
+    """How far the head is from the top of the back, in this game."""
+    b = bones_of(copy, ref)
+    return apart(b["Spine2"], b["Head"]) if "Spine2" in b and "Head" in b else None
+
+
+def scenario_neckstretch(host, friend, args, watch):
+    """NPCs lose their heads in the host's game only (copies are never cut). The host's loose head rolls away; the
+    friend's whole body must keep its own on its neck."""
+    for c in (host, friend):
+        c.lab.ask("tgm")
+    rows = args.extra["necks"] = []
+    for n in range(NECK_BODIES):
+        before = set(parse_items(host.lab.ask("labstate npcs")))
+        host.lab.ask("player.placeatme 001689C1 1")
+        time.sleep(4)
+        key = next((k.split(" ", 1)[1] for k in parse_items(host.lab.ask("labstate npcs"))
+                    if k not in before and k.startswith("npc FF")), None)
+        local = key and wait_until(lambda: parse_items(friend.lab.ask("labstate npcs")).get(f"npc {key}", {}).get("local"), 15)
+        if not local:
+            raise Failure("neckstretch scenario broken, no result: the spawned NPC never showed in the friend's game")
+        whole = neck_of(friend, local)
+        cut = host.lab.ask(f"labcut {key} 1")
+        end, longest, off = time.time() + 12, 0.0, 0.0
+        while time.time() < end:
+            for c in (host, friend):
+                c.check_alive()
+            longest = max(longest, neck_of(friend, local) or 0)
+            off = max(off, neck_of(host, key) or 0)
+            time.sleep(0.2)
+        rows.append({"body": key, "host": cut, "neck_before": whole and round(whole), "longest_neck": round(longest),
+                     "neck_at_the_end": round(neck_of(friend, local) or 0), "hosts_head_away": round(off)})
+        print("neckstretch:", rows[-1], flush=True)
+        if args.shots:
+            head = bones_of(friend, local)["Head"]
+            for axis, at in zip("xyz", (head[0] + 50, head[1] + 60, head[2] + 40)):
+                friend.lab.ask(f"player.setpos {axis} {at:.0f}")
+            time.sleep(1)
+            aim_at(friend, head)
+            take_shot(friend, args, f"neck-friend-{n + 1}")
+    watch.compared.add("necks")
+    if not all(r["host"].endswith("0002") for r in rows):   # the head's node stays: only its physics body rolls away
+        raise Failure(f"neckstretch scenario broken, no result: no head came off in the host's game: {rows}")
+    bad = [r for r in rows if r["longest_neck"] > NECK_LONGEST]
+    if bad:
+        raise Failure(f"stretched necks in the friend's game: {bad}")
+
+
+VAULT = "Vault11a"
+VAULT_HALL = (1536, -470, 7425)      # the corridor beside the bathroom door
+VAULT_CORNER = (1300, -372)          # behind the corner a player went through
+VAULT_VOID = (848, -323, 7000)       # outside the rooms, above nothing
+
+
+def scenario_fellout(host, friend, args, watch):
+    """The friend falls out of an interior and the game puts them back at its entrance; the host must stay where he
+    is. The other way round too."""
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        c.lab.ask(f"coc {VAULT}")
+    wait_quiet(host, friend, 10)
+    for c in (host, friend):
+        put_at(c, VAULT_HALL)
+    wait_quiet(host, friend, 3)
+    walks = args.extra["corner"] = []
+    for name, y in (("into the corner", -372), ("into the corner", -390), ("beside it", -420)):
+        friend.lab.ask(f"labwalk {VAULT_CORNER[0]},{y}")
+        time.sleep(4)
+        friend.lab.ask("labwalk stop")
+        walks.append({"walk": name, "y": y, "ends": [round(v) for v in own_place(friend)[1]]})
+        print("fellout:", walks[-1], flush=True)
+        put_at(friend, VAULT_HALL)
+        time.sleep(2)
+    for c in (host, friend):
+        c.lab.ask("grouptravel on")
+    time.sleep(6)
+    bad = []
+    for faller, stayer in ((friend, host), (host, friend)):
+        put_at(stayer, VAULT_HALL)
+        time.sleep(6)
+        start = own_place(stayer)[1]
+        put_at(faller, VAULT_VOID)
+        end, back = time.time() + 20, None
+        while time.time() < end and not back:
+            at = own_place(faller)[1]
+            back = at if at[1] > 2000 else None
+            time.sleep(0.1)
+        if not back:
+            raise Failure(f"fellout scenario broken, no result: the {faller.role} was never put back: {at}")
+        time.sleep(9)
+        moved = math.dist(start, own_place(stayer)[1])
+        print(f"fellout: the {faller.role} fell and was put back at {back}; the {stayer.role} moved {moved:.0f}", flush=True)
+        if moved > 500:
+            bad.append(f"the {faller.role} fell out and the {stayer.role} was moved {moved:.0f} units after them")
+    watch.compared.add("fell out")
+    if bad:
+        raise Failure(" | ".join(bad))
 
 
 # The Novac motel's stairs (x, y, z): ground, up the stairs, along the balcony. Through the middles of the edges
@@ -10175,7 +11684,235 @@ def scenario_officers(host, friend, args, watch):
 CAUGHT_VICTIMS = OFFICER_TROOPERS[:2]
 CAUGHT_PLANTED = OFFICER_TROOPERS[2:4]
 CAUGHT_SAVE = "nvtest-caught"
+PLAIN_FIGHTS = 3   # for each player: who helps is partly chance
 FRAG_GRENADE, FRAG_MINE = "00004330", "0000433C"
+
+
+def box_text(copy):   # the message box that is open
+    return copy.lab.ask("gatemessage").removeprefix("message").strip()
+
+
+def sneak(who, wanted=True):
+    for _ in range(4):
+        if box_text(who):   # as one that tells of a new reputation: no key gets past it
+            print("  a box:", box_text(who), who.lab.ask("messagepress 0"), flush=True)
+            time.sleep(1)
+        if bool(number_from(who, "player.IsSneaking")) == wanted:
+            return
+        who.lab.ask("TapControl 8")
+        time.sleep(1.5)
+    raise Failure(f"the {who.role} {'does not sneak' if wanted else 'keeps sneaking'} (menus: {menus_of(who) or 'none'})")
+
+
+# a lone NCR sentry, a door 2200 units from him, a bin 4600 from him and 3800 from the door, and the others about
+SENTRY, SENTRY_BASE, SENTRY_CELL = "000FCEB1", "000FCEB0", "cow WastelandNV -7 18"
+SENTRY_NEAR, SENTRY_FAR = "000EEEE1", "000F9D82"
+SENTRY_OTHERS = ("00160844", "000FF56B", "000FF56A", "000FF569")
+# who else is about when the sentry dies, and whether the kill must cost the party its standing with the NCR
+HIDDEN_KILLS = {"the other player looks on": False, "a trooper sees the killer": True,
+                "a trooper sees only the other player": False}
+
+
+# A murder that is seen costs 30. The game adds 2 to any kill while the host is in a fight and noticed by someone, also to
+# a friend's kill: known, and left alone.
+MINOR_CRIME = 2
+
+
+RELOADS_SAVE = "nvtest-reloads"
+
+
+def scenario_reloads(host, friend, args, watch):
+    """The friend's crash of 2026-12-23 (+F154A, +159456): the host loads the same save again and again where it stands,
+    with NPCs about that rolled differently in the two games, so the friend has copies of the host's. After each load no
+    cell may still list an object the game has freed: running that cell's scripts crashed the friend's game seconds later."""
+    for c in (host, friend):
+        c.lab.ask("tgm")   # once: it turns over, and a load leaves it
+        c.lab.ask("grouptravel off")
+        c.lab.ask(SENTRY_CELL)
+    wait_quiet(host, friend, 12)
+    host.lab.ask("set gamehour to 12")
+    print("host saves:", host.lab.ask(f'save "{RELOADS_SAVE}"'), flush=True)
+    time.sleep(6)
+    problems, seen = [], args.extra.setdefault("reloads", [])
+    for n in range(1, 7):
+        soak_save_load(host, friend, args, watch, RELOADS_SAVE, save=False)
+        lists = {c.role: c.lab.ask("celllists") for c in (host, friend)}
+        near, far = (host, friend) if n % 2 else (friend, host)
+        near.lab.ask(f"player.moveto {SENTRY_NEAR} 0 -150 20")
+        far.lab.ask(f"player.moveto {SENTRY_FAR if n > 2 else SENTRY_NEAR} 0 -400 20")
+        time.sleep(10)
+        for c in (host, friend):
+            lists[f"{c.role}, 10 s on"] = c.lab.ask("celllists")
+        print(f"load {n}: " + json.dumps(lists), flush=True)
+        bad = {k: int(re.search(r"bad=(\d+)", v).group(1)) for k, v in lists.items()}
+        seen.append(bad)
+        problems += [f"load {n}: {b} freed objects are still listed ({k})" for k, b in bad.items() if b]
+    watch.compared.add("reloads")
+    if problems:
+        raise Failure(f"reloads scenario, {len(problems)} faults: " + " | ".join(problems))
+
+
+def scenario_hiddenkill(host, friend, args, watch):
+    """The host and then the friend kill an NCR sentry from far off. That must cost reputation when a trooper sees the one
+    who did it, and only then: another player who looks on is no witness, nor is a trooper who sees only that player."""
+    problems, seen = [], {}
+
+    def in_host(who):   # the player as the host's game has them
+        return "14" if who is host else \
+            parse_items(host.lab.ask("labstate standins"))[f"standin {friend_player_id(friend)}"]["ref"]
+
+    def infamy():
+        return float(reputation_of(host, NCR_REP_FORM)[1] or 0)
+
+    def senses(watcher):   # whom it has noticed, and how things stand with each
+        said = host.lab.ask(f"labsenses {watcher}")
+        out = re.findall(r"player (\d+) distance=\d+ los=\d noticed=(\d)", said)
+        return sorted("friend" if n == str(friend_player_id(friend)) else "host" for n, yes in out if yes == "1"), said
+
+    def place(near, away):   # a new trooper
+        there = lambda: {k.split(" ", 1)[1] for k in parse_items(host.lab.ask("labstate npcs"))}
+        before = there()
+        host.lab.ask(f"on {near} placeatme {SENTRY_BASE} 1 {away}")
+        if not wait_until(lambda: there() - before, 10):
+            raise Failure(f"hiddenkill scenario: no trooper came at {near}")
+        return sorted(there() - before)[0]
+
+    def kill(who, what):
+        other = friend if who is host else host
+        host.lab.ask(f"setreputation {NCR_REP_FORM} 0 0")
+        looks_on = what == "the other player looks on"
+        go_to(who, SENTRY_NEAR, host, friend, "0 -150 20")
+        go_to(other, SENTRY_NEAR if looks_on else SENTRY_FAR, host, friend, "0 -400 20" if looks_on else "0 -150 20")
+        by = None if looks_on else who if what == "a trooper sees the killer" else other
+        for c in (host, friend):
+            sneak(c, c is not by)
+        victim = place(SENTRY, 10)
+        host.lab.ask(f"on {victim} setrestrained 1")
+        placed, looks, said = [victim], [], ""
+        if by:
+            spots = ("0 -200 20", "200 -100 20", "-200 -100 20", "0 -350 40")
+            for n, spot in enumerate(spots * 2):   # something may be in between, or the trooper or the player badly placed
+                if n == len(spots):
+                    go_to(by, SENTRY_NEAR if by is who else SENTRY_FAR, host, friend, "0 -450 20")
+                if n:
+                    host.lab.ask(f"on {placed[-1]} disable")
+                trooper = place(in_host(by), 150)
+                placed.append(trooper)
+                host.lab.ask(f"on {trooper} moveto {in_host(by)} {spot}")
+                for _ in range(8):   # until it has noticed that player and no other
+                    host.lab.ask(f"labface {trooper} {in_host(by)}")
+                    time.sleep(1)
+                    looks, said = senses(trooper)
+                    if looks == [by.role]:
+                        break
+                print(f"  the trooper at {spot}:", said, flush=True)
+                if looks == [by.role]:
+                    break
+        for c in (host, friend):
+            if menus_of(c):
+                problems.append(f"{what}, the {who.role}: a menu holds the {c.role}'s game ({menus_of(c)}), so this tests nothing")
+        if not wait_until(lambda: friend.lab.ask("labstate npcs").find(victim) >= 0, 15):
+            raise Failure(f"hiddenkill scenario: the friend has no copy of the sentry {victim}")
+        start = infamy()
+        print("  ", host.lab.ask(f"on {victim} kill player") if who is host else
+              friend.lab.ask(f"labkill {victim}"), flush=True)
+        if not wait_until(lambda: dead_in(host, victim), 10):
+            raise Failure(f"hiddenkill scenario: the sentry lives ({what}, the {who.role})")
+        time.sleep(3)
+        out = {"infamy": round(infamy() - start, 2), "before": start, "the trooper noticed": looks}
+        print("  " + json.dumps(out), flush=True)
+        if box_text(host):
+            print("  a box:", box_text(host), host.lab.ask("messagepress 0"), flush=True)
+        for ref in placed:
+            host.lab.ask(f"on {ref} disable")
+        time.sleep(3)
+        return out
+
+    no_level_ups(host, friend)   # for the kills
+    for c in (host, friend):
+        c.lab.ask("tgm")
+        c.lab.ask("grouptravel off")
+        c.lab.ask(SENTRY_CELL)
+    wait_quiet(host, friend, 12)
+    host.lab.ask("set gamehour to 12")
+    for n in (SENTRY, *SENTRY_OTHERS):
+        host.lab.ask(f"on {n} disable")
+    for what, costs in HIDDEN_KILLS.items():
+        for who in (host, friend):
+            print(f"{what}: the {who.role} kills", flush=True)
+            out = seen.setdefault(what, {})[who.role] = kill(who, what)
+            if (out["infamy"] > MINOR_CRIME) != costs or who is host and not costs and out["infamy"]:
+                problems.append(f"{what}: the {who.role}'s kill gave {out['infamy']} infamy")
+            if out["before"]:
+                problems.append(f"{what}, the {who.role}: infamy was {out['before']} before the kill, not 0")
+            other = friend if who is host else host
+            wanted = [] if what == "the other player looks on" else [who.role if costs else other.role]
+            if out["the trooper noticed"] != wanted:
+                problems.append(f"{what}, the {who.role}: the trooper noticed {out['the trooper noticed']}, so this tests nothing")
+    args.extra["hiddenkill"] = seen
+    watch.compared.add("hiddenkill")
+    h, f = (seen["a trooper sees the killer"][r]["infamy"] for r in ("host", "friend"))
+    if abs(h - f) > MINOR_CRIME:
+        problems.append(f"a kill that is seen costs {f} for the friend, {h} for the host")
+    if problems:
+        raise Failure(f"hiddenkill scenario, {len(problems)} faults: " + " | ".join(problems))
+
+
+SHOP_CHESTS = {"the Gun Runners' Vendortron": "000ED4D0", "Chet in Goodsprings": "00104C7B", "an NCR trader": "00167AC9"}
+WORLD_BOX = "00167A1E"   # a gun cabinet
+CHESTS_EACH = 60
+
+
+def scenario_shopstock(host, friend, args, watch):
+    """Fills many of a few shops' chests and of a gun cabinet, with the game's own balance and with co-op balanced. Shops
+    must have as many kinds of guns, armour and other goods as in the plain game but fewer of ammo, food and medicine, and
+    the cabinet less of everything."""
+    problems, seen = [], {}
+    # the Vendortron sells next to no ammo, food or medicine
+    bases = {**SHOP_CHESTS, "a gun cabinet": WORLD_BOX}
+
+    def stock(base):
+        said = host.lab.ask(f"labstock {base}")
+        m = re.fullmatch(r"stock boxes=(\d+) gear=(\d+) supplies=(\d+) other=(\d+)", said.strip())
+        if not m:
+            raise Failure(f"shopstock scenario: {said}")
+        return [int(v) for v in m.groups()]
+
+    for mode in ("off", "on"):
+        print("co-op balanced", mode + ":", host.lab.ask(f"labbalance {mode}"), flush=True)
+        for name, base in bases.items():
+            before = stock(base)
+            for _ in range(CHESTS_EACH // 20):
+                host.lab.ask(f"player.placeatme {base} 20 200")
+                time.sleep(0.5)
+            if not wait_until(lambda: stock(base)[0] - before[0] >= CHESTS_EACH, 20):
+                raise Failure(f"shopstock scenario: only {stock(base)[0] - before[0]} chests of {name} came")
+            time.sleep(1)
+            got = [a - b for a, b in zip(stock(base), before)]
+            seen.setdefault(name, {})[mode] = dict(zip(("boxes", "gear", "supplies", "other"), got))
+            print(f"  {name}: {seen[name][mode]}", flush=True)
+    args.extra["shopstock"] = seen
+    watch.compared.add("shopstock")
+
+    def kept(name, kind):
+        return seen[name]["on"][kind] / max(1, seen[name]["off"][kind])
+
+    for name in bases:
+        for kind in ("gear", "supplies", "other"):
+            of = seen[name]["off"][kind]
+            if of < 100:   # too few to tell
+                continue
+            share, shop = kept(name, kind), name in SHOP_CHESTS
+            print(f"  {name}: {share:.2f} of the {kind} left", flush=True)
+            if shop and kind != "supplies" and not 0.85 < share < 1.15:
+                problems.append(f"{name} has {share:.2f} of the {kind} it has in the plain game")
+            if (not shop or kind == "supplies") and share > 0.8:
+                problems.append(f"{name} still has {share:.2f} of the {kind}, which should be scarce")
+    for name, kind in (("the Gun Runners' Vendortron", "gear"), ("Chet in Goodsprings", "supplies"), ("a gun cabinet", "gear")):
+        if seen[name]["off"][kind] < 100:
+            problems.append(f"{name} has {seen[name]['off'][kind]} of the {kind} in the plain game, so this tests nothing")
+    if problems:
+        raise Failure(f"shopstock scenario, {len(problems)} faults: " + " | ".join(problems))
 
 
 def scenario_caught(host, friend, args, watch):
@@ -10250,14 +11987,6 @@ def scenario_caught(host, friend, args, watch):
             raise Failure(f"caught scenario: {said}")
         return had - player_items(who).get(item, 0)
 
-    def sneak(who):   # the game plants an explosive only for a player who sneaks
-        for _ in range(3):
-            if number_from(who, "player.IsSneaking"):
-                return
-            who.lab.ask("TapControl 8")
-            time.sleep(1.5)
-        raise Failure(f"caught scenario: the {who.role} doesn't sneak")
-
     def joining(who, seconds=15):   # when each was first seen fighting this player: bystanders come in one by one
         joined, start = {}, time.time()
         while time.time() - start < seconds:
@@ -10299,7 +12028,7 @@ def scenario_caught(host, friend, args, watch):
                 who.lab.ask("setgs fPickPocketMaxChance 100")
             who.lab.ask(f"player.additem {item} 1")
             time.sleep(1)
-            sneak(who)
+            sneak(who)   # the game plants an explosive only for a player who sneaks
             gone = in_pocket(who, victim, item)
             dead = bool(wait_until(lambda: dead_in(host, victim), 15))
             in_box = f"item {item} " in host.lab.ask(f"labstate box {victim}")
@@ -10372,7 +12101,12 @@ def scenario_caught(host, friend, args, watch):
     time.sleep(5)
     print("host saves:", host.lab.ask(f'save "{CAUGHT_SAVE}"'), flush=True)
     time.sleep(6)
-    for what in (plainly, pockets, planted, disguised):
+    for _ in range(PLAIN_FIGHTS):
+        for who in (host, friend):
+            print(f"plainly: the {who.role}", flush=True)
+            again()
+            seen.setdefault("plainly", {}).setdefault(who.role, []).append(plainly(who)["joined after"])
+    for what in (pockets, planted, disguised):
         for who in (host, friend):
             print(f"{what.__name__}: the {who.role}", flush=True)
             again()
@@ -10392,11 +12126,12 @@ def scenario_caught(host, friend, args, watch):
         victim = CAUGHT_VICTIMS[n - 1]
         if (victim in h["attackers"]) != (victim in f["attackers"]):
             problems.append(f"caught {n}: {f['attackers']} attacked the friend, {h['attackers']} the host")
-        # more bystanders join any fight against a friend than against the host; a theft may bring in no others
-        if more := set(f["attackers"]) - set(seen["plainly"]["friend"]["joined after"]):
-            problems.append(f"caught {n}: {sorted(more)} attacked the friend, who don't join a fight without a theft")
-    if any(CAUGHT_VICTIMS[1] not in seen["plainly"][r]["joined after"] for r in ("host", "friend")):
-        problems.append(f"the plain fight never started: {seen['plainly']}")
+    if any(CAUGHT_VICTIMS[1] not in fight for r in ("host", "friend") for fight in seen["plainly"][r]):
+        problems.append(f"a plain fight never started: {seen['plainly']}")
+    h, f = (sum(OFFICER in fight for fight in seen["plainly"][r]) for r in ("host", "friend"))
+    if f - h > 1:   # now and then the ranger helps against the host too
+        problems.append(f"a trooper attacks without a theft: the ranger, who watches, fought the friend {f} times of "
+                        f"{PLAIN_FIGHTS}, the host {h} times")
     if not seen["pockets"]["host"][1]["attackers"]:
         problems.append("nobody attacked the host caught twice, so this tests nothing")
     for what, h, f in zip(("grenade", "mine"), *(seen["planted"][r] for r in ("host", "friend"))):
@@ -10420,6 +12155,174 @@ def scenario_caught(host, friend, args, watch):
         problems.append(f"seen through: {f['seen through']} would attack the friend, {h['seen through']} the host")
     if problems:
         raise Failure(f"caught scenario, {len(problems)} faults: " + " | ".join(problems))
+
+
+# Where, who starts it, who is near, and whether the player hits the first one
+GANGERS = ("000E81D3", "000D7036", "000A5AD7", "000A5ADA", "000D7037", "000E81D2")   # Eddie's room in the prison
+ONLOOKER_FIGHTS = {"a settler attacks": ("cow WastelandNV -18 -1", ("00104F03", "00104C80", "00104F0A"), False),
+                   "a Powder Ganger attacks": ("coc NCRPrisonAdministration", GANGERS, False),
+                   "a Powder Ganger is hit": ("coc NCRPrisonAdministration", GANGERS, True)}
+# groups whose script moves a quest too, and that quest
+VAN_GRAFFS = ("0010D8E5", "0010D8E7", "001183A8", "001183AA", "001183AC", "001183AE", "001183B0")   # the Silver Rush
+TROOPERS = ("0010C6D6", "001541C4", "0010C6D5", "0010C6DF", "0010C6DC")   # of the NCR, in Boulder City
+GROUP_FIGHTS = {"Jean-Baptiste is hit": ("coc FreesideSilverRush", VAN_GRAFFS, True, "00124123"),
+                "a trooper in Boulder City is hit": ("cow BoulderCityWorld 1 1", TROOPERS, True, "0010E908")}
+# that quest is under way first; what moves is its bEnemyNCR, not its stage
+QUEST_FIRST = {"0010E908": ("SetStage VMS20 10",)}
+QUEST_VAR = {"0010E908": 37}
+TALK_FIGHTS = {"a Powder Ganger in a talk is hit": ("coc NCRPrisonAdministration", GANGERS, True)}
+GANGS = {GANGERS: 4, VAN_GRAFFS: 4, TROOPERS: 3}   # and how many must fight the host
+
+
+def quest_state(copy, quest):
+    """The quest's stage, and the variable that tells of the fight where the stage doesn't."""
+    stage = quest_stage(copy, quest)
+    return (stage, script_var(copy, quest, QUEST_VAR[quest])) if quest in QUEST_VAR else stage
+
+
+def scenario_groupquests(host, friend, args, watch):
+    """The same with groups whose script moves a quest when one of them starts to fight: the group must turn on the friend
+    as on the host, and the quest must come as far in both games."""
+    scenario_onlookers(host, friend, args, watch, GROUP_FIGHTS)
+
+
+def scenario_talkhit(host, friend, args, watch):
+    """The same with somebody who is hit while another NPC talks with them: they must fight the friend as the host."""
+    scenario_onlookers(host, friend, args, watch, TALK_FIGHTS)
+
+
+def scenario_onlookers(host, friend, args, watch, tried=ONLOOKER_FIGHTS):
+    """Who joins a fight, for the host and then for the friend: a settler of Goodsprings attacks the player with two others
+    near, one of a group of Powder Gangers does, and the player hits that one. The settlers must keep out of it for both, and
+    the whole gang must turn on the friend as on the host."""
+    problems, seen = [], args.extra.setdefault("onlookers", {})
+    save = "nvtest-onlookers"
+    for c in (host, friend):   # once: it turns over, and a load leaves it
+        print("god mode:", c.lab.ask("tgm"), flush=True)
+
+    def load(name):
+        print("host loads:", host.lab.ask(f'load "{name}"'), flush=True)
+        time.sleep(3)
+        host.wait_status(r"world loaded.*co-op hosting", 240, "hosting after the load")
+        friend.wait_status(r"world loaded.*co-op joined", 240, "the friend after the load")
+        host.wait_status(r"\(1 others\)", 240, "the friend back after the load")
+
+    # Each fight begins in the same world: a group stays hostile, and the end of the Van Graffs' quest pleases the NCR,
+    # whose troopers then let a hit pass.
+    print("host saves:", host.lab.ask(f'save "{save}-start"'), flush=True)
+    time.sleep(6)
+    for number, what in enumerate(tried):
+        if number:
+            load(f"{save}-start")
+        way, people, hit, *quest = tried[what]
+        stages, hostile = {}, {}
+        first = people[0]
+        for c in (host, friend):
+            c.lab.ask("grouptravel off")
+            c.lab.ask(way)
+        if people not in GANGS:
+            host.lab.ask("set gamehour to 12")
+        for q in quest:
+            for line in QUEST_FIRST.get(q, ()):
+                print("  ", line, host.lab.ask(line), flush=True)
+            print("  the quest:", quest_state(host, q), flush=True)
+        wait_quiet(host, friend, 12)
+        print("host saves:", host.lab.ask(f'save "{save}"'), flush=True)
+        time.sleep(6)
+        for who in (host, friend):
+            print(f"{what}: the {who.role}", flush=True)
+            log_from = {c.role: len(c.log_text()) for c in (host, friend)}
+            load(save)
+            # Both are there, as in play; whom the NPCs fight must depend on who did it, not on who is near
+            spots = {who.role: "0 150 20", (friend if who is host else host).role: "90 190 20"}
+            senses = lambda n: [(float(d), los == "1") for d, los in re.findall(
+                r"distance=(\d+) los=(\d)", host.lab.ask(f"labsenses {n}"))]
+            away = lambda n: [d for d, _ in senses(n)]
+            if people not in GANGS:   # they walk about, in and out of houses: brought to the players, who stand where they came in
+                for _ in range(4):   # one may be put back where it was
+                    for n, spot in zip(people, ("0 200 20", "350 250 20", "-350 250 20")):
+                        if max(away(n), default=9999) > 450:
+                            host.lab.ask(f"on {n} moveto player {spot}")
+                    wait_quiet(host, friend, 4)
+                    if all(max(away(n), default=9999) < 1000 for n in people):
+                        break
+            for turn in range(8 if people in GANGS else 1):
+                # That one walks on, and just after a load the friend's game may still have it somewhere else. Someone who
+                # is hit by a player it can't see may not fight back.
+                if people in GANGS:
+                    for c in (host, friend):   # from another side each time: they may be behind a wall
+                        x, y, z = map(int, spots[c.role].split())
+                        for _ in range(turn % 4):
+                            x, y = -y, x
+                        go_to(c, first, host, friend, f"{x} {y} {z}")
+                me = "14" if who is host else \
+                    parse_items(host.lab.ask("labstate standins"))[f"standin {friend_player_id(friend)}"]["ref"]
+                for n in people:
+                    host.lab.ask(f"labface {n} {me}")
+                time.sleep(3)
+                now = senses(first)
+                if len(now) == 2 and max(d for d, _ in now) < 500 and now[0 if who is host else 1][1]:
+                    break
+            for n in people:
+                near = away(n)
+                if (n == first or people not in GANGS) and (len(near) != 2 or max(near) > (500 if n == first else 1500)):
+                    problems.append(f"{what}, the {who.role}: {n} is {near} from the players, so this tests nothing")
+            sides = {"host": "host", f"player {friend_player_id(friend)}": "friend"}
+            fights = lambda: {n: sides[t] for n in people if (t := host.lab.ask(f"labtarget {n}").strip()) in sides}
+            if early := fights():
+                problems.append(f"{what}, the {who.role}: {early} fought before it began")
+            before = quest_state(host, quest[0]) if quest else None
+            print("  ", first, "at first:", host.lab.ask(f"labsenses {first}"), flush=True)
+            if tried is TALK_FIGHTS:
+                for talker in people[1:] * 2:
+                    host.lab.ask(f"on {talker} startconversation {first} GREETING")
+                    if talks := wait_until(lambda: host.lab.ask(f"labintalk {first}") == "yes", 4):
+                        break
+                print("   in a talk with", talker if talks else "nobody", flush=True)
+                if not talks:
+                    problems.append(f"{what}, the {who.role}: {first} is in no talk, so this tests nothing")
+            print("  ", who.lab.ask(f"labhurt {first} 5") if hit else host.lab.ask(f"labattack {first} {me}"), flush=True)
+            joined, whom, start = {}, {"host": set(), "friend": set()}, time.time()
+            while time.time() - start < 20:
+                for n, side in fights().items():
+                    joined.setdefault(n, round(time.time() - start, 1))
+                    whom[side].add(n)
+                time.sleep(0.2)
+            seen.setdefault(what, {})[who.role] = joined
+            for q in quest:
+                stages[who.role] = [before, *(quest_state(c, q) for c in (host, friend))]
+                print("  the quest before, then the host's and the friend's:", stages[who.role], flush=True)
+            print("  joined after", json.dumps(joined), "against", {k: len(v) for k, v in whom.items()}, flush=True)
+            # Friends of the one attacked come to help in any case. A group that has turned would attack every player.
+            hostile[who.role] = sorted(n for n in people if (would := [int(v) for v in re.findall(
+                r"(?:me|player \d+) (\d+)", host.lab.ask(f"labfight {n}"))]) and len(would) == 2 and all(would))
+            print("  would attack both players now:", hostile[who.role], flush=True)
+            print("  ", first, "at last:", host.lab.ask(f"labsenses {first}"), flush=True)
+            for n in people:   # who stood by, and why
+                if n not in joined:
+                    print("  ", n, "would attack", host.lab.ask(f"labfight {n}"), "|", host.lab.ask(f"labsenses {n}"), flush=True)
+            for c in (host, friend):
+                if re.search(r"Game over", c.log_text()[log_from[c.role]:]):
+                    problems.append(f"{what}, the {who.role}: the {c.role}'s game was over, so this tests nothing")
+            if first not in joined:
+                rows = parse_items(host.lab.ask("labstate npcs"))
+                print("  they are", {n: rows.get(f"npc {n}") for n in people}, flush=True)
+        h, f = (set(seen[what][r]) for r in ("host", "friend"))
+        gang = GANGS.get(people)   # they all turn on the player; the last one may still be on the way
+        if first not in f or (len(f) < len(h) - 1 if gang else h != f):
+            problems.append(f"{what}: {sorted(f)} joined the friend's fight, {sorted(h)} the host's")
+        if gang and (len(hostile["host"]) < gang or set(hostile["friend"]) != set(hostile["host"])):
+            problems.append(f"{what}: {hostile['friend']} are hostile to both players after the friend's fight, "
+                            f"{hostile['host']} after the host's")
+        if stages and (stages["host"] != stages["friend"] or len(set(stages["friend"][1:])) > 1):
+            problems.append(f"{what}: the quest went {stages['friend']} for the friend, {stages['host']} for the host")
+        if stages and stages["host"][0] == stages["host"][1]:
+            problems.append(f"{what}: the quest didn't move for the host, so this tests nothing")
+        if first not in h or gang and len(h) < gang:
+            problems.append(f"{what}: only {sorted(h)} fought the host, so this tests nothing")
+    watch.compared.add("onlookers")
+    if problems:
+        raise Failure(f"onlookers scenario, {len(problems)} faults: " + " | ".join(problems))
 
 
 CLINIC_QUEST = "001474CB"
@@ -10509,8 +12412,8 @@ def scenario_implants(host, friend, args, watch):
 
 
 # scenarios that pass or fail on crashes alone; their differences are kept as findings
-REPORT_ONLY = {"breaker", "weaponclash", "farplanes", "farreload", "farcompany", "farbody", "damfloor", "damledge", "copychurn", "idlepair", "bodyswap", "lostwalk", "lightqueue", "putback", "copyrace", "deadgroup", "gonegroup", "lostgroup", "lostfollower", "latehelmet", "nocell", "farground", "nobody", "farmem", "videotextures", "devicelost", "farahead", "alttab", "fartight", "far", "arrivebeside", "fargrid", "gridpush", "cellclash", "fightrevive", "patrolgone",
-               "scriptload", "soak", "texturetable", "purgeclash", "instep", "followload", "farinterior", "halfloaded"}
+REPORT_ONLY = {"breaker", "guarddoor", "listshrink", "bodydress", "batchquery", "addloop", "queueloop", "weaponclash", "farplanes", "farreload", "farcompany", "farbody", "damfloor", "damledge", "copychurn", "idlepair", "leftbodies", "bodyswap", "lostwalk", "lightqueue", "putback", "copyrace", "deadgroup", "gonegroup", "lostgroup", "lostfollower", "latehelmet", "nocell", "freeditem", "freeduser", "farground", "nobody", "farmem", "videotextures", "devicelost", "farahead", "alttab", "fartight", "far", "arrivebeside", "fargrid", "gridpush", "cellclash", "fightrevive", "patrolgone",
+               "scriptload", "soak", "texturetable", "purgeclash", "instep", "followload", "itemload", "itemloadold", "farinterior", "halfloaded", "topsfloorlate", "nearbynumbers"}
 REPEAT_SECONDS = 20
 REPEATS_MAX = REPEAT_SECONDS // 2 + 2   # an animation played all the time counts once in 2 s
 
@@ -10895,6 +12798,169 @@ def scenario_rangerradio(host, friend, args, watch):
     watch.compared.add("rangerradio")
 
 
+def scenario_boxanswers(host, friend, args, watch):
+    """A script's box that only the friend answers does its work in the host's game: the ranger's radio rigged, a solar
+    array at Nellis repaired, a hostage in Nelson untied, a wounded trooper treated. The host has none of the skills and is
+    far away, except at Nellis. No box, fade or cost reaches the host's player."""
+    problems, got = [], args.extra.setdefault("boxanswers", {})
+    for c in (host, friend):
+        for line in ("grouptravel off", "tgm"):
+            c.lab.ask(line)
+    for skill in ("explosives", "repair", "science", "medicine"):
+        host.lab.ask(f"player.setav {skill} 5")
+        friend.lab.ask(f"player.setav {skill} {10 if skill == 'science' else 80}")
+
+    def value(c, form, var):
+        return script_var(c, form, var)
+
+    def on(c, ref, what):
+        m = re.search(r"-?\d+(\.\d+)?\s*$", c.lab.ask(f"evalon {ref} {what}"))
+        return float(m.group(0)) if m else None
+
+    def done_with_boxes():   # "The radio is rigged" and the like stay open until someone presses OK
+        for _ in range(8):
+            if friend.lab.ask("messageopen") != "open":
+                return
+            friend.lab.ask("messagepress 0")
+            wait_quiet(host, friend, 2)
+
+    def answer(name, ref, button, uses=6):
+        done_with_boxes()
+        for c in (host, friend):
+            c.lab.ask("CloseAllMenus")
+        shows = False
+        for _ in range(uses):
+            used = friend.lab.ask(f"activate {ref}")
+            wait_quiet(host, friend, 3)   # a button pressed at once is lost
+            shows = friend.lab.ask("messageopen") == "open"
+            if shows:
+                break
+            wait_quiet(host, friend, 4)
+        text = friend.lab.ask("gatemessage")[len("message "):].strip()   # the hostage's box has buttons only
+        if not shows:
+            problems.append(f"{name}: no box for the friend ({used})")
+        pressed = friend.lab.ask(f"messagepress {button}")
+        print(f"  {name}: {text[:70]!r}, button {button}: {pressed}", flush=True)
+        wait_quiet(host, friend, 1)
+        if host.lab.ask("messageopen") == "open":
+            shown = host.lab.ask("gatemessage")[len("message "):].strip()
+            problems.append(f"{name}: the host got a box: {shown[:80]!r}")
+        done_with_boxes()   # what the script says next: left open, travelling closes it and it comes back later
+        return text
+
+    def expect(name, what, seconds=8):
+        wait_for(host, friend, seconds, lambda: all(want == have() for _, want, have in what))
+        for label, want, have in what:
+            now = have()
+            got[f"{name}: {label}"] = now
+            if now != want:
+                problems.append(f"{name}: {label} is {now}, not {want}")
+
+    def go(ref, x=60, y=60, z=10, host_too=False):
+        host.lab.ask(f"player.moveto {ref} {x} {-y} {z}" if host_too else f"player.moveto {AWAY}")
+        friend.lab.ask(f"player.moveto {ref} {x} {y} {z}")
+        wait_quiet(host, friend, 18)
+
+    parts = args.areas.split(",") if args.areas else ["radio", "array", "hostage", "trooper"]
+    if "radio" in parts:
+        ranger, radio, quest = "000ACD6F", "000ACDA3", "000E327C"
+        for c in (host, friend):
+            script_var(c, quest, 3, 3)
+        go(radio)
+        for line in (f"on {ranger} enable", f"on {radio} enable", f"on {ranger} moveto HVRangerRadioREF 150 100 0"):
+            host.lab.ask(line)
+        wait_quiet(host, friend, 10)
+        answer("radio", radio, 1)
+        expect("radio", [("rigged at the host", 3, lambda: value(host, quest, 6)),
+                         ("the radio's own step at the host", 3, lambda: value(host, radio, 2)),
+                         ("rigged at the friend", 3, lambda: value(friend, quest, 6))])
+    if "array" in parts:
+        quest, broken, whole = "000FED44", "001064AE", "00105035"
+        before, fixed = value(host, quest, 17), value(host, quest, 33)
+        go(broken, 300, 300, 60, host_too=True)
+        answer("array", broken, 1)
+        expect("array", [("counted at the host", before + 1, lambda: value(host, quest, 17)),
+                         ("arrays left at the host", fixed - 1, lambda: value(host, quest, 33)),
+                         ("counted at the friend", before + 1, lambda: value(friend, quest, 17)),
+                         ("the broken one gone at the host", 1, lambda: on(host, broken, "GetDisabled")),
+                         ("the whole one there at the host", 0, lambda: on(host, whole, "GetDisabled")),
+                         ("the whole one there at the friend", 0, lambda: on(friend, whole, "GetDisabled"))])
+    if "hostage" in parts:
+        quest, hostage = "00129445", "0011F917"
+        before = value(host, quest, 15)
+        go(hostage, 80, 80, 10)
+        answer("hostage", hostage, 1)
+        expect("hostage", [("freed at the host", 1, lambda: value(host, hostage, 2)),
+                           ("counted at the host", before + 1, lambda: value(host, quest, 15)),
+                           ("counted at the friend", before + 1, lambda: value(friend, quest, 15)),
+                           ("untied at the host", 0, lambda: on(host, hostage, "GetRestrained"))])
+    if "trooper" in parts:
+        quest, trooper = "001214AA", "00122B74"
+        kit = ("SurgicalTubing", "Morphine", "Whiskey")
+        for c in (host, friend):
+            script_var(c, quest, 4, 1)
+            for item in kit:
+                c.lab.ask(f"player.additem {item} 1")
+        go(trooper, 60, 60, 10)
+        before = value(host, quest, 1)
+        carried = {(c.role, i): number_from(c, f"player.GetItemCount {i}") for c in (host, friend) for i in kit}
+        answer("trooper", trooper, 2)
+        expect("trooper", [("treated at the host", 1, lambda: value(host, trooper, 1)),
+                           ("counted at the host", before + 1, lambda: value(host, quest, 1)),
+                           ("counted at the friend", before + 1, lambda: value(friend, quest, 1))] +
+               [(f"{i} left with the {c.role}", carried[c.role, i] - (c is friend),
+                 lambda c=c, i=i: number_from(c, f"player.GetItemCount {i}")) for c in (host, friend) for i in kit], 20)
+    print(f"  {got}", flush=True)
+    if problems:
+        raise Failure("boxanswers scenario: " + "; ".join(problems))
+    watch.compared.add("boxanswers")
+
+
+SHORT_CELL = "-16 2"           # Goodsprings Cemetery, open ground
+SHORT_OFF = 2400               # more than counts as there already (1500), less than a teleport (3000)
+
+
+def scenario_shortfollow(host, friend, args, watch):
+    """The 53 s the friend's game stood still on 2026-12-23: one player fast travels to a spot near the other, whom the group
+    then takes along over a short way. That is an arrival too: the leader must not wait for them until the gate gives up."""
+    got = args.extra.setdefault("shortfollow", {})
+    bad = []
+
+    def waits():
+        text = host.log_text()
+        return text.count("Loading: waiting for"), text.count("Loading: everyone is here")
+
+    for leader, follower in ((friend, host), (host, friend)):
+        for c in (host, friend):
+            c.lab.ask("grouptravel off")
+            c.lab.ask("tgm")
+        leader.lab.ask("cow WastelandNV 10 -7")
+        follower.lab.ask(f"cow WastelandNV {SHORT_CELL}")
+        wait_quiet(host, friend, 12)
+        x = number_from(follower, "player.getpos x")
+        print(f"  {follower.role} steps aside from x {x}:", follower.lab.ask(f"player.setpos x {x + SHORT_OFF}"), flush=True)
+        wait_quiet(host, friend, 20)   # past the time in which a group that just moved isn't led elsewhere
+        host.lab.ask("grouptravel on")
+        before = waits()
+        leader.lab.ask(f"cow WastelandNV {SHORT_CELL}")
+        start, frozen = time.time(), None
+        while time.time() - start < 75:
+            wait_quiet(host, friend, 0.5)
+            now = waits()
+            if now[0] > before[0] and now[1] >= now[0]:
+                frozen = round(time.time() - start, 1)
+                break
+        got[f"{leader.role} leads"] = {"everyone there after s": frozen, "waits": waits()[0] - before[0]}
+        print(f"  {leader.role} leads: {got[f'{leader.role} leads']}", flush=True)
+        if waits()[0] == before[0]:
+            raise Failure(f"the group didn't wait for anyone as {leader.role} led: nothing was tested")
+        if frozen is None or frozen > 25:
+            bad.append(f"{leader.role} led and stood still for {frozen or 'over 75'} s")
+    if bad:
+        raise Failure("shortfollow scenario: " + " | ".join(bad))
+    watch.compared.add("shortfollow")
+
+
 def scenario_swimmers(host, friend, args, watch):
     """The host comes to a friend at Lake Mead, where animals swim, and leaves again, four times. Both games must go on.
     Tells how often the game's own table of swimmers' places would have run over a lock."""
@@ -11166,8 +13232,6 @@ def scenario_areasweep(host, friend, args, watch, piece):
 
 
 SHOW = "UpgradeSecuritronsObjectREF"   # Lucky 38 basement: moves "the player" up to Mr. House after the Securitrons' show
-MOORE = "001206FE"
-MOORE_LAST_LINE = "001374A6"
 
 
 # Places whose scripts take, hold or give back what "the player" has: who that is with two players
@@ -11427,8 +13491,8 @@ def scenario_arenaduelhost(host, friend, args, watch):
 
 
 def scenario_friendrooms(host, friend, args, watch):
-    """The friend alone in a room whose script moves "the player" or asks them something: it's the friend's, and the
-    host, far away, stays where they are, with their controls and no question on their screen."""
+    """The friend alone in a room whose script moves "the player": it's the friend's, and the host, far away, stays where
+    they are, with their controls and no question on their screen. (Colonel Moore's last line asks both: gatebattle.)"""
     found, bad = args.extra.setdefault("friendrooms", {}), []
 
     def look():
@@ -11446,8 +13510,7 @@ def scenario_friendrooms(host, friend, args, watch):
     for what, room, lines in (
             ("the Securitrons' show", "Lucky38BasementFloorB2",
              ["SetObjectiveDisplayed VMQHouse1 27 1", f"set {SHOW}.bDoOnce to 1", f"set {SHOW}.Slide to 5",
-              f"set {SHOW}.runtimer to 1"]),
-            ("Colonel Moore's last line", "HooverDamIntPowerPlant01b", [])):
+              f"set {SHOW}.runtimer to 1"]),):
         friend.lab.ask(f"coc {room}")
         wait_quiet(host, friend, 15)
         for c in (host, friend):
@@ -11456,8 +13519,6 @@ def scenario_friendrooms(host, friend, args, watch):
         before = look()
         for line in lines:
             print(f"  {line}:", [c.lab.ask(line) for c in (host, friend)], flush=True)
-        if not lines:
-            print("  the friend says it:", friend.lab.ask(f"labline {MOORE} {MOORE_LAST_LINE} 1"), flush=True)
         wait_quiet(host, friend, 10)
         after = look()
         found[what] = [before, after]
@@ -11466,7 +13527,7 @@ def scenario_friendrooms(host, friend, args, watch):
             c.lab.ask("CloseAllMenus")
         if moved(before, after, "host"):
             bad.append(f"{what}: the host was moved")
-        if lines and not moved(before, after, "friend"):
+        if not moved(before, after, "friend"):
             bad.append(f"{what}: the friend wasn't moved")
         for role in ("host", "friend"):
             if after[role]["locked"] != "0":
@@ -12010,11 +14071,34 @@ BREAKER_SPACES = {"GSDocMitchellHouse": 0x103DF9, "GSProspectorSaloonInterior": 
                   "NovacMotelLobby": 0xB83FE, "TOPSCasino": 0x10D2D4, "Gomorrah00": 0x10D629, "RepconHQ01": 0xE5A84,
                   "RepconHQ02": 0xE5A8D, "WastelandNV": 0xDA726, "FreesideWorld": 0x10BEEA, "TheStripWorldNew": 0x13B308,
                   **{world: int(low, 16) for world, low, _ in SECOND_PLACES.values()}}   # without the plugin's place
+# tour: the cells of the Mojave's map markers, and interiors with many people, small and large
+TOUR_CELLS = [
+    (-28, 27), (-27, 23), (-22, -16), (-21, -25), (-21, -21), (-20, 19), (-19, -12), (-19, 7), (-19, 16), (-19, 23), (-18, -21),
+    (-18, -8), (-18, 0), (-18, 11), (-17, -25), (-17, -15), (-17, 22), (-16, -27), (-16, -5), (-16, 3), (-15, 9), (-15, 15),
+    (-14, -19), (-14, -13), (-14, -1), (-13, -24), (-13, 4), (-13, 13), (-13, 21), (-12, 0), (-11, 17), (-11, 27), (-10, -18),
+    (-10, -10), (-10, 20), (-9, -26), (-9, -7), (-9, -3), (-9, 3), (-9, 9), (-9, 25), (-8, -13), (-8, 16), (-6, -28), (-6, -20),
+    (-6, 13), (-6, 25), (-5, -2), (-5, 18), (-4, -27), (-4, -15), (-4, 7), (-3, -8), (-3, 3), (-3, 20), (-3, 27), (-2, -21),
+    (-1, -4), (-1, 6), (0, 26), (1, -26), (1, -18), (1, -13), (1, 21), (2, 0), (4, 18), (4, 29), (5, -13), (5, -3), (6, -24),
+    (6, 5), (7, -12), (7, 2), (7, 7), (7, 25), (8, -29), (8, -17), (8, 30), (9, -25), (9, 20), (10, -5), (10, 0), (11, 23),
+    (12, -28), (12, 5), (12, 15), (13, -18), (13, -9), (14, -26), (14, -3), (14, 13), (15, -22), (16, -17), (16, -6), (16, 18),
+    (18, -27), (18, 6), (19, 13), (22, 11), (22, 17), (24, 23)]
+TOUR_INSIDE = {
+    "HooverDamIntPowerPlant01": 0x1206D8, "OVCentralSewers01": 0x12BE12, "Vault34a": 0x129E5B, "Gomorrah01": 0x10CC8F,
+    "Vault11c": 0xE6A6E, "HiddenValley01": 0xD7506, "HiddenValley02": 0xD7505, "Vault22c": 0xE6090, "FreesideKingsHouse": 0x10E03B,
+    "OVNorthSewers01": 0x12BE35, "Vault3a": 0xEC3A2, "NellisHangar2": 0x105238, "VikkiAndVance": 0xD7845, "ULGourmand": 0x1188ED,
+    "FreesideAtomicWrangler": 0x110F2B, "NiptonTownHallInterior": 0x130C7C, "TechatticupMineInterior": 0xE70AA, "Vault19c": 0x13BC28,
+    "Lucky38BasementFloorB2": 0x1221C4, "CampMCTermInt01": 0xF1893, "JacobstownLodge": 0x13CA81, "BisonSteve01": 0xD6FAF,
+    "2ENCREmbassy01": 0x113C66, "MojaveOutpostBarracks01": 0x141AA5}
+TOUR_STOPS = 110        # stops before the same ones come again: about an hour and a half
+TOUR_MEMORY = 5         # stops between two readings of the memory
+BREAKER_SPACES.update(TOUR_INSIDE)
 BREAKER_HURRY = 10.0    # an order this soon after the one before may have come before the game carried that one out
 BREAKER_BLASTS = ["000179DA", "000E397F", "0007078B"]   # the game's own frag grenade, dynamite and frag mine
 FALL_STEP = 1500.0      # game units an NPC drops between two looks, nearly straight down: it is falling through the ground
 FALL_ASIDE = 1000.0
 FALL_LOOKS = 4.0        # seconds two looks may be apart for that
+FALL_ELSEWHERE = 4 * 4096.0   # an NPC this far from where it was first seen was moved, and the ground is another there (Aurelius
+                        # of Phoenix, from the mountains to his post at Cottonwood Cove, 2026-12-23)
 FALL_STAYS = 2.0        # seconds an NPC first seen far below must stay there: the game can show one there for a moment
                         # while it puts it somewhere else (a raven at 1024 and a second later on the ground, 2026-12-22)
 FROZEN_ASKS = ANSWER_TRIES         # times 30 s without an answer from a game
@@ -12030,6 +14114,7 @@ class BreakerDraw:
 
     def __init__(self, rng):
         self.rng = rng
+        self.stops, self.stop = [], 0   # tour
 
     def who(self):
         return self.rng.choice(("host", "friend"))
@@ -12190,6 +14275,35 @@ class BreakerDraw:
             out += [f"go {who} {first}", self.wait(2, 10)]
         return out
 
+    # tour: play at a player's pace, for hours: always on to a place not seen yet, together or apart, walking, a fight now and
+    # then. After TOUR_STOPS the same places come again in the same order, so what the memory still loses then isn't what
+    # new places bring. After the second time round the games let go of what they only keep in case it is needed again
+
+    def tour(self):
+        if not self.stops:
+            places = [f"cell WastelandNV {x} {y}" for x, y in TOUR_CELLS] + [f"in {name}" for name in TOUR_INSIDE]
+            self.rng.shuffle(places)
+            self.stops = [self.tour_stop(place) for place in places[:TOUR_STOPS]]
+        turn, n = divmod(self.stop, TOUR_STOPS)
+        self.stop += 1
+        out = list(self.stops[n])
+        if n % TOUR_MEMORY == TOUR_MEMORY - 1:
+            out.append(f"memory {turn + 1} {n + 1}")
+        if (turn, n) == (1, TOUR_STOPS - 1):
+            for what in ("models", "textures", "cells"):
+                out += [f"purge {what}", "wait 5", f"memory {turn + 1} {what}"]
+        return out
+
+    def tour_stop(self, place):
+        r = self.rng
+        friend = place if place.startswith("in ") or r.random() < 0.7 else r.choice((self.beside(place, 8), self.cell()))
+        out = [f"cross host {place} friend {friend} {r.choice((0, 0.5, 2)):g}", self.wait(8, 14)]
+        if place.startswith("cell"):
+            out += [f"walk both {r.randrange(8)} {r.randint(10, 20)}"]
+        if r.random() < 0.4:
+            out += [f"fight host {r.randint(3, 8)}", self.wait(5, 12)]
+        return out + [self.wait(4, 14)]
+
     # console: what no player can do. Off by default, and a crash after one of these is marked
 
     def console(self):
@@ -12200,7 +14314,7 @@ class BreakerDraw:
                 self.wait(0.5, 5)]
 
 
-BREAKER_GROUPS = ("travel", "fight", "bodies", "saves", "tight", "areas", "zion", "apart", "console")
+BREAKER_GROUPS = ("travel", "fight", "bodies", "saves", "tight", "areas", "zion", "apart", "tour", "console")
 
 
 def breaker_mix(text):
@@ -12296,7 +14410,8 @@ class Falls:
             at = tuple(float(n) for n in v["pos"].split(","))
             before = self.last.get(key)
             self.last[key] = (now, v.get("space"), at)
-            if key not in self.first or self.first[key][0] != v.get("space"):   # through a door: other heights
+            if (key not in self.first or self.first[key][0] != v.get("space")   # through a door: other heights
+                    or math.dist(self.first[key][1][:2], at[:2]) > FALL_ELSEWHERE):
                 self.first[key] = (v.get("space"), at)
                 self.under.discard(key)
             first = self.first[key][1]
@@ -12372,6 +14487,7 @@ class Breaker:
         self.orders = {}   # who: the last travel order, until the player is seen there
         self.travels = {"ordered": 0, "arrived": 0}
         self.missed = []   # orders after which the player was somewhere else
+        self.books = []    # step_memory's readings
 
     def copy(self, who):
         return self.host if who == "host" else self.friend
@@ -12470,8 +14586,37 @@ class Breaker:
                     out.append((apart(at, [float(n) for n in v["pos"].split(",")]), k.split(" ", 1)[1], v))
         return [(ref, v) for d, ref, v in sorted(out, key=lambda o: o[:2]) if d < 8000][:most]
 
+    def end_talk(self, copy):
+        """Nobody can travel in the middle of a talk in play, and the console can: the host crashed in
+        RealTimeMenus.dll+2C27 that way (2026-12-23, seed 12700 step 183). So an open talk is closed first."""
+        for n in range(20):
+            if not self.ask(copy, "eval MenuMode 1009").startswith("1"):   # 1009: the dialogue menu
+                return
+            if n % 5 == 0:
+                self.ask(copy, "closemenu")
+                print(f"    the {copy.role} was in a talk: closed before the travel", flush=True)
+            time.sleep(0.25)
+
+    def end_box(self, copy):
+        """A player who dies behind an open message box stays dead: the game loads the last save only once it is closed.
+        Travelling dead crashed the host at +2296BF (2026-12-23, seed 202100 step 289). So a box is closed first, as a
+        player would, and a dead player's load is waited for."""
+        for _ in range(4):
+            text = self.ask(copy, "gatemessage").removeprefix("message").strip()
+            if not text:
+                break
+            print(f"    a box was open for the {copy.role}, closed before the travel: {text[:100]!r}", flush=True)
+            self.ask(copy, "messagepress 0")
+            time.sleep(0.5)
+        end = time.time() + 40
+        while time.time() < end and self.ask(copy, "eval player.GetDead").startswith(("1", "no world")):
+            self.alive()
+            time.sleep(0.5)
+
     def go(self, who, kind, *where):
         self.settle(who)
+        self.end_box(self.copy(who))
+        self.end_talk(self.copy(who))
         self.travels["ordered"] += 1
         if where[0] not in BREAKER_SPACES:   # an own list of steps
             print(f"    can't check whether the {who} arrives in {where[0]}: not in BREAKER_SPACES", flush=True)
@@ -12652,6 +14797,20 @@ class Breaker:
         self.mismatches += [{"step": self.number, "what": k, "values": list(v)} for k, v in sorted(quiet.lasting.items())]
         return f"{len(quiet.compared)} compared, {len(quiet.lasting)} differ"
 
+    def step_memory(self, turn, stop):
+        """What both games hold now: the address space, what is in it, and who holds it."""
+        book = {"t": round(time.time(), 1), "turn": int(turn), "stop": stop}
+        for c in (self.host, self.friend):
+            self.settle(c.role)
+            book[c.role] = {"memory": memory_of(c), "counts": counts_of(c), "owners": owners_of(c)}
+        self.books.append(book)
+        with open(self.args.out_dir / "memory.jsonl", "a", encoding="utf-8") as t:
+            t.write(json.dumps(book) + "\n")
+        return ", ".join(f"{who} {book[who]['memory']['free']} MB free" for who in ("host", "friend"))
+
+    def step_purge(self, what):
+        return "; ".join(self.ask(c, f"labpurge {what}")[:60] for c in (self.host, self.friend))
+
     def step_raise(self, who, count):   # console only
         refs = [ref for ref, _ in self.near(who, most=int(count))]
         for ref in refs:
@@ -12761,7 +14920,25 @@ class Breaker:
                 "freed_cells": freed_cells(self.host.log_text()), "grid_cells_kept": grid_cells_kept(self.host.log_text()),
                 "guards": {c.role: self.guards(c) for c in (self.host, self.friend)},
                 "memory": {"first": free[0], "least": min(free), "last": free[-1], "smallest_block": min(m[1] for m in self.memory)}
-                if free else {}}
+                if free else {}, "tour": tour_memory(self.books)}
+
+
+def tour_memory(books):
+    """Free memory at each reading of a tour, and what grew: the first time round from its second reading, when the games'
+    own stores are begun, and the second time from the same stop as the first ended with. In MB; holders in KB."""
+    out = {"free": [[b["turn"], b["stop"], b["host"]["memory"]["free"], b["friend"]["memory"]["free"]] for b in books]}
+    for turn in sorted({b["turn"] for b in books}):
+        mine = [b for b in books if b["turn"] == turn and b["stop"].isdigit()]
+        before = [b for b in books if b["turn"] == turn - 1 and b["stop"].isdigit()]
+        first = before[-1] if before else mine[1] if len(mine) > 1 else None
+        if mine and first and first is not mine[-1]:
+            last = mine[-1]
+            out[f"grew_{turn}"] = {who: {"minutes": round((last["t"] - first["t"]) / 60, 1),
+                                         "memory": biggest_growth(first[who]["memory"], last[who]["memory"], 12),
+                                         "counts": what_grew(first[who]["counts"], last[who]["counts"], 15),
+                                         "owners_kb": biggest_growth(first[who]["owners"], last[who]["owners"], 15)}
+                                   for who in ("host", "friend")}
+    return out
 
 
 # the physics worker's checks (physics_guard.cpp, sweepcheck): freed memory used again, or a physics list left wrong
@@ -12782,7 +14959,7 @@ def scenario_breaker(host, friend, args, watch):
     travel while the other loads, fights and bodies in cells that come and go, saves and rejoins in the middle, little
     memory. --seed repeats a run, --steps a part of it, --groups picks and weighs the groups. Fails on a crash, a freeze,
     someone falling through the ground in the host's game, or a finding of --physics-guard."""
-    args.this_seed = args.first_seed + args.run_number - 1
+    args.this_seed = seed_of(args, args.run_number)
     b = Breaker(host, friend, args, watch)
     print(f"breaker: seed {args.this_seed}, groups {args.groups}, build {args.build}; again with --scenario breaker --seed "
           f"{args.this_seed} --groups {args.groups} --seconds {args.seconds:.0f}", flush=True)
@@ -12805,6 +14982,12 @@ def scenario_breaker(host, friend, args, watch):
         raise Failure(f"{len(r['falls'])} fell through the ground in the host's game: {[f['who'] for f in r['falls']][:8]}")
 
 
+def seed_of(args, number):
+    """The seed of a Breaker run. A seed somebody gives is played again in every run; without one each run has its own."""
+    step = args.seed_step if args.seed_step is not None else 0 if args.seed is not None else 1
+    return args.first_seed + (number - 1) * step
+
+
 def breaker_report(rows):
     """Breaker results together: minutes, steps and crashes per hour, by build and mix."""
     out = []
@@ -12819,6 +15002,8 @@ def breaker_report(rows):
                    f"{sum(bool(r.get('freed_cells')) for r in mine)} runs that used freed cells, "
                    f"{sum(bool(r.get('grid_cells_kept')) for r in mine)} that kept a grid cell from being pushed out, "
                    f"{sum(len(r['mismatches']) for r in mine)} mismatches")
+        out.append("  seeds: " + ", ".join(f"{r['seed']} ({r['minutes']} min{', ' + ' '.join(c['at'] for c in r['crashes']) if r['crashes'] else ''})"
+                                           for r in mine))
         spent = {}
         for r in mine:
             for g, v in r["groups"].items():
@@ -12846,10 +15031,60 @@ def breaker_report(rows):
 
 
 
+VULPES, VULPES_NAME = "00131F78", "VVulpesIncultaStripRef"
+TOPS_DOOR_OUTSIDE = "0013BADE"
+
+
+def scenario_vulpes(host, friend, args, watch):
+    """Mark 10 of 2026-12-23: Benny has fled, both leave the Tops, the friend a moment earlier. The Strip's script moves
+    Vulpes to the player once: he must come to someone on the Strip, not stay inside the Tops."""
+    two_players(host, friend, args)
+    trips, bad = args.extra.setdefault("vulpes", []), []
+    host.lab.ask("cow WastelandNV 10 -7")
+    friend.lab.ask("cow WastelandNV 10 -7")
+    wait_quiet(host, friend, 6)
+    for gap in (0.8, 4.0, 8.0):
+        for c in (host, friend):
+            print(f"  {c.role} in the Tops:", c.lab.ask("coc TOPSCasino"), flush=True)
+        wait_quiet(host, friend, 10)
+        for c in (host, friend):
+            for line in ("set VStoryEventVulpesDead to 0", "set VStoryEventBennyFled to 1", f"on {VULPES} enable",
+                         f"set VStripMQCodeBox.bMoveOnce to 0"):
+                print(f"  {c.role}: {line}:", c.lab.ask(line), flush=True)
+        for c in (host, friend):
+            print(f"  {c.role}:", {what: number_from(c, what) for what in (
+                "getstagedone VMQ02 110", "VStoryEventVulpesDead", "VStoryEventBennyFled", "VStripMQCodeBox.bMoveOnce")}, flush=True)
+        host.lab.ask(f"on {VULPES} moveto VStripMark9")
+        friend.lab.ask(f"player.moveto {TOPS_DOOR_OUTSIDE}")
+        time.sleep(gap)
+        host.lab.ask(f"player.moveto {TOPS_DOOR_OUTSIDE}")
+        wait_quiet(host, friend, 12)
+        at = {c.role: [round(number_from(c, f"{VULPES_NAME}.getpos {a}")) for a in "xyz"] for c in (host, friend)}
+        me = [round(number_from(host, f"player.getpos {a}")) for a in "xyz"]
+        moved = number_from(host, "VStripMQCodeBox.bMoveOnce") == 1
+        away = max(abs(at["host"][i] - me[i]) for i in range(3))
+        trips.append({"gap": gap, "vulpes": at, "host": me, "away": away, "moved": moved})
+        print(f"  the host {gap} s after the friend: {trips[-1]}", flush=True)
+        if not moved:
+            bad.append(f"{gap} s: the script never moved him in the host's game: nothing was tested")
+        elif away > 3000:
+            bad.append(f"{gap} s: he is {away} from the host, who is on the Strip")
+    watch.compared.add("vulpes")
+    if bad:
+        raise Failure("vulpes scenario: " + " | ".join(bad))
+
+
 SCENARIOS = {"phantom": scenario_phantom, "condition": scenario_condition, "repeats": scenario_repeats,
-             "idle": scenario_idle, "breaker": scenario_breaker, "weaponclash": scenario_weaponclash, "farplanes": scenario_farplanes, "farreload": scenario_farreload, "farcompany": scenario_farcompany, "farbody": scenario_farbody, "copychurn": scenario_copychurn, "idlepair": scenario_idlepair, "bodyswap": scenario_bodyswap, "lostwalk": scenario_lostwalk, "lightqueue": scenario_lightqueue, "putback": scenario_putback, "copyrace": scenario_copyrace, "deadgroup": scenario_deadgroup, "gonegroup": scenario_gonegroup, "lostgroup": scenario_lostgroup, "lostfollower": scenario_lostfollower, "latehelmet": scenario_latehelmet, "nocell": scenario_nocell, "nobody": scenario_nobody, "mismatch": scenario_mismatch, "far": scenario_far, "arrivebeside": scenario_arrivebeside, "farground": scenario_farground, "damfloor": scenario_damfloor, "damledge": scenario_damledge, "bufferfail": scenario_bufferfail, "texturetable": scenario_texturetable, "purgeclash": scenario_purgeclash, "fargrid": scenario_fargrid, "gridpush": scenario_gridpush, "cellclash": scenario_cellclash,
+             "vulpes": scenario_vulpes,
+             "idle": scenario_idle, "batchquery": scenario_batchquery, "addloop": scenario_addloop, "listshrink": scenario_listshrink, "guarddoor": scenario_guarddoor, "bodydress": scenario_bodydress, "queueloop": scenario_queueloop, "breaker": scenario_breaker, "weaponclash": scenario_weaponclash, "farplanes": scenario_farplanes, "farreload": scenario_farreload, "farcompany": scenario_farcompany, "farbody": scenario_farbody, "copychurn": scenario_copychurn, "idlepair": scenario_idlepair, "leftbodies": scenario_leftbodies, "bodyswap": scenario_bodyswap, "lostwalk": scenario_lostwalk, "lightqueue": scenario_lightqueue, "putback": scenario_putback, "copyrace": scenario_copyrace, "deadgroup": scenario_deadgroup, "gonegroup": scenario_gonegroup, "lostgroup": scenario_lostgroup, "lostfollower": scenario_lostfollower, "latehelmet": scenario_latehelmet, "nocell": scenario_nocell, "freeditem": scenario_freeditem, "freeduser": scenario_freeduser, "stripgates": scenario_stripgates, "nobody": scenario_nobody, "mismatch": scenario_mismatch, "far": scenario_far, "arrivebeside": scenario_arrivebeside, "farground": scenario_farground, "damfloor": scenario_damfloor, "damledge": scenario_damledge, "bufferfail": scenario_bufferfail, "texturetable": scenario_texturetable, "purgeclash": scenario_purgeclash, "fargrid": scenario_fargrid, "gridpush": scenario_gridpush, "cellclash": scenario_cellclash,
              "friendstays": scenario_friendstays,
+             "shortfollow": scenario_shortfollow, 
              "leavecopies": scenario_leavecopies,
+             "companionsfollow": scenario_companionsfollow,
+             "onlyhere": scenario_onlyhere,
+             "edgecopies": scenario_edgecopies,
+             "copydoor": scenario_copydoor,
+             "leftcopies": scenario_leftcopies,
              "npcgap": scenario_npcgap,
              "npccopy": scenario_npccopy,
              "awaymessage": scenario_awaymessage,
@@ -12865,21 +15100,26 @@ SCENARIOS = {"phantom": scenario_phantom, "condition": scenario_condition, "repe
              "secondbox": scenario_secondbox, "secondsave": scenario_secondsave,
              "levelled": scenario_levelled, "deadhere": scenario_deadhere,
              "fightrevive": scenario_fightrevive, "progress": scenario_progress,
-             "scriptkill": scenario_scriptkill, "hostdeaths": scenario_hostdeaths, "crashlog": scenario_crashlog, "errorbox": scenario_errorbox,
+             "scriptkill": scenario_scriptkill, "hostdeaths": scenario_hostdeaths, "overlaycrash": scenario_overlaycrash,
+             "overlaytable": functools.partial(scenario_overlaycrash, how="overlaytable"), "crashlog": scenario_crashlog, "loadreport": scenario_loadreport, "errorbox": scenario_errorbox,
              "copyhealth": scenario_copyhealth, "patrolgone": scenario_patrolgone,
              "dialogue": scenario_dialogue, "items": scenario_items, "locks": scenario_locks,
              "questtalk": scenario_questtalk, "talkbring": scenario_talkbring,
              "questitem": scenario_questitem, "cashout": scenario_cashout,
              "silverrush": scenario_silverrush, "soak": scenario_soak, "scriptload": scenario_scriptload,
-             "followload": scenario_followload, "farinterior": scenario_farinterior, "halfloaded": scenario_halfloaded, "downed": scenario_downed,
-             "doorflag": scenario_doorflag, "itemmoves": scenario_itemmoves, "bodydrag": scenario_bodydrag,
+             "followload": scenario_followload, "itemload": scenario_itemload,
+             "itemloadold": functools.partial(scenario_itemload, ids="old"), "farinterior": scenario_farinterior, "halfloaded": scenario_halfloaded, "topsfloor": scenario_topsfloor,
+             "topsfloorcold": functools.partial(scenario_topsfloor, cold=True),
+             "nearbynumbers": scenario_nearbynumbers,
+             "topsfloorlate": functools.partial(scenario_topsfloor, late=True), "downed": scenario_downed,
+             "doorflag": scenario_doorflag, "itemmoves": scenario_itemmoves, "neckstretch": scenario_neckstretch, "fellout": scenario_fellout, "paladins": scenario_paladins, "doorahead": scenario_doorahead, "bodydrag": scenario_bodydrag,
              "darkening": scenario_darkening, "owneffects": scenario_owneffects, "artillery": scenario_artillery,
              "artillerylate": scenario_artillerylate,
              "stairs": scenario_stairs, "stairsplay": scenario_stairsplay, "stairspair": scenario_stairspair,
              "floorclip": scenario_floorclip, "floormany": scenario_floormany,
              "friendprogress": scenario_friendprogress, "hostscenes": scenario_hostscenes,
              **{f"areasweep{p}": functools.partial(scenario_areasweep, piece=p) for p in SWEEP},
-             "friendtalks": scenario_friendtalks, "farleave": scenario_farleave, "rangerradio": scenario_rangerradio, "swimmers": scenario_swimmers,
+             "friendtalks": scenario_friendtalks, "farleave": scenario_farleave, "rangerradio": scenario_rangerradio, "boxanswers": scenario_boxanswers, "swimmers": scenario_swimmers,
              "friendareas": scenario_friendareas, "globedrop": scenario_globedrop, "friendrooms": scenario_friendrooms,
              "mccarranroom": scenario_mccarranroom, "hiddenvalley": scenario_hiddenvalley,
              "arenaduel": scenario_arenaduel, "arenaduelhost": scenario_arenaduelhost,
@@ -12900,10 +15140,11 @@ SCENARIOS = {"phantom": scenario_phantom, "condition": scenario_condition, "repe
              "regard": scenario_regard,
              "disguise": scenario_disguise,
              "officers": scenario_officers,
-             "caught": scenario_caught,
+             "caught": scenario_caught, "hiddenkill": scenario_hiddenkill, "reloads": scenario_reloads,
+             "caught": scenario_caught, "shopstock": scenario_shopstock,
              "leftovers": scenario_leftovers,
-             "doctor": scenario_doctor, "bodyguard": scenario_bodyguard,
-             "orris": scenario_orris,
+             "doctor": scenario_doctor, "canteen": scenario_canteen, "bodyguard": scenario_bodyguard,
+             "stealthsuit": scenario_stealthsuit, "orris": scenario_orris, "onlookers": scenario_onlookers, "groupquests": scenario_groupquests, "talkhit": scenario_talkhit,
              "implants": scenario_implants,
              **{name: scenario_casino(name) for name in CASINOS}}
 
@@ -13213,6 +15454,9 @@ def one_run(args, number, out):
         if patrols_without_ref(host, friend):
             result["patrols_without_ref"] = patrols_without_ref(host, friend)
         result["seconds"] = round(time.time() - t0)
+        result["folder"] = str(out)
+        if not result["passed"] and (seen := [c for c in map(crash_of, (host, friend)) if c]):
+            result["crashed"] = seen
         for c in (host, friend):
             for log in c.folder.glob("NVCoop*"):
                 if log.suffix in (".log", ".dmp", ".walk"):
@@ -13247,6 +15491,9 @@ def main():
     p.add_argument("--backup", type=Path, required=True, help="folder holding MyGames-FalloutNV and LocalAppData-FalloutNV")
     p.add_argument("--scenario", default="idle", choices=sorted(SCENARIOS))
     p.add_argument("--runs", type=int, default=1)
+    p.add_argument("--first-run", type=int, default=1, help="the number of the first run: several scenarios play another "
+                   "variant in each run, so a second batch goes on where the first ended")
+    p.add_argument("--stop-file", type=Path, help="no further run begins once this file is there")
     p.add_argument("--seconds", type=float, default=30)
     p.add_argument("--physics-guard", nargs="?", const="on", choices=("on", "off"), default="off",
                    help="any scenario: the physics memory checks in the host's game (physicsguard, sweepcheck), to see who "
@@ -13272,10 +15519,16 @@ def main():
                         "and nobody can start a scene in a fight")
     p.add_argument("--places", default="north,mormon", help="secondplaces, secondspots: which of SECOND_PLACES, with commas between")
     p.add_argument("--keep-going", action="store_true")
+    p.add_argument("--keep-only-here", choices=("on", "off"), default="off", help="onlyhere: on, as before the fix")
+    p.add_argument("--copy-doors", choices=("on", "off"), default="off", help="copydoor: on, as before the fix")
+    p.add_argument("--lose-copies", choices=("on", "off"), default="off", help="edgecopies, leftcopies: on, as before the fix")
+    p.add_argument("--leave-hidden", choices=("on", "off"), default="off", help="companionsfollow: on, as before the fix")
     p.add_argument("--kill-by", choices=("friend", "host"), default="friend", help="levelled scenario: who kills")
     p.add_argument("--startup-tries", type=int, default=6, help="tries after a crash before the games meet")
     p.add_argument("--far-forget", choices=("on", "off"), default="on",
                    help="a far cell the game itself unloads stops being the mod's at once (off: as before the fix)")
+    p.add_argument("--search-lock", choices=("on", "off"), default="on",
+                   help="batchquery scenario: searches of the physics list and changes to it take turns (off: as before the fix)")
     p.add_argument("--load-guard", choices=("on", "off", "stall"), default="on",
                    help="cellclash scenario: far cells and the game's loading thread take turns (off: as before the fix)")
     p.add_argument("--cell-lock", choices=("on", "off"), default="on",
@@ -13302,6 +15555,11 @@ def main():
     p.add_argument("--hold-up", choices=("on", "off", "throwonly", "nothrow"), default="on",
                    help="damfloor: people with no navmesh and no floor loaded stay at their height, and a cell loaded again gets its navmesh "
                         "(off: as the game does; throwonly, nothrow: one of the two)")
+    p.add_argument("--hold-inside", choices=("on", "off"), default="on",
+                   help="topsfloor scenarios: people in a friend's interior stay up until their floor is loaded (off: as the game does)")
+    p.add_argument("--far-by-place", choices=("on", "off"), default="on",
+                   help="nearbynumbers: whoever isn't where the host is counts as far away (off: by the coordinates alone, as the game does)")
+    p.add_argument("--floor-late", type=int, default=4500, help="topsfloorlate: ms from the attach to the floor being there")
     p.add_argument("--far-ground", choices=("on", "off"), default="on",
                    help="farground scenario: the far ground is put right when the physics area moves (off: as the game does)")
     p.add_argument("--far-land", choices=("on", "off"), default="on",
@@ -13325,6 +15583,12 @@ def main():
                    help="scriptload scenario: distant land's loads are cancelled only once they have begun")
     p.add_argument("--region-guard", choices=("on", "off"), default="on",
                    help="scenario nocell: off lets the game ask a missing cell for its regions")
+    p.add_argument("--empty-move", choices=("on", "off"), default="on",
+                   help="scenario stripgates: off lets a script move its own object when the one it names isn't set")
+    p.add_argument("--user-guard", choices=("on", "off"), default="on",
+                   help="scenario freeduser: off lets a script ask for a user the game has freed")
+    p.add_argument("--list-guard", choices=("on", "off"), default="on",
+                   help="scenario freeditem: off uses a freed item that a cell still lists")
     p.add_argument("--group-guard", choices=("on", "off"), default="on",
                    help="off lets an NPC's fight use a combat group the game has deleted")
     p.add_argument("--group-case", default="target,end",
@@ -13339,6 +15603,21 @@ def main():
                    help="scenario latehelmet: off puts on a helmet that came too late, as the game does")
     p.add_argument("--helmet-case", choices=("all", "empty", "cancelled", "gone"), default="all",
                    help="scenario latehelmet: what the next helmet to be put on finds")
+    p.add_argument("--gear-wait", choices=("on", "off"), default="on",
+                   help="scenario bodydress: off changes a body's things while its model is loading, as before")
+    p.add_argument("--dress-turns", type=int, default=4, help="bodydress: how often a body loses its weapon")
+    p.add_argument("--door-guards", choices=("on", "off"), default="on",
+                   help="scenario guarddoor: off tells the guards of a door that nobody used, as the game does")
+    p.add_argument("--door-first", choices=("host", "friend"), default="host", help="guarddoor: who uses the door first")
+    p.add_argument("--door-turns", type=int, default=6, help="guarddoor: how often the door is used")
+    p.add_argument("--shrink-guard", choices=("on", "off"), default="on",
+                   help="scenario listshrink: off makes long lists smaller as the game does, past the end of the new buffer")
+    p.add_argument("--add-guard", choices=("on", "off"), default="on",
+                   help="scenario addloop: off adds a turret's body over and over while its world is locked, as the game does")
+    p.add_argument("--add-trips", type=int, default=6, help="addloop: how often both go to a turret")
+    p.add_argument("--queue-guard", choices=("on", "off"), default="on",
+                   help="scenario queueloop: off tries waiting changes again and again while the world is locked, as the game does")
+    p.add_argument("--queue-trips", type=int, default=6, help="queueloop: how often both go into the saloon")
     p.add_argument("--swap-guard", choices=("on", "off"), default="on",
                    help="scenario bodyswap: off lets a model be copied while its body is changed, as the game does")
     p.add_argument("--swap-slow", type=int, default=300, help="bodyswap: the first copy of each model takes this many ms more")
@@ -13350,6 +15629,9 @@ def main():
     p.add_argument("--idle-guard", choices=("on", "off"), default="on",
                    help="scenario idlepair: off lets a freed idle play on, as the game does")
     p.add_argument("--idle-trips", type=int, default=4, help="idlepair: how often the NPCs load again")
+    p.add_argument("--body-guard", choices=("on", "off"), default="on",
+                   help="scenario leftbodies: off frees models before the bodies that use them, as the game does")
+    p.add_argument("--body-trips", type=int, default=6, help="leftbodies: how often both jump away from NPCs")
     p.add_argument("--copy-guard", choices=("on", "off"), default="on",
                    help="scenario copyrace: off lets a physics body be copied while it changes, as the game does")
     p.add_argument("--walk-guard", choices=("on", "off"), default="on",
@@ -13380,7 +15662,9 @@ def main():
     p.add_argument("--step", type=float, default=0.4, help="scriptload scenario: seconds for each quarter of a cell")
     p.add_argument("--old-npcs", choices=("on", "off"), default="off",
                    help="npcgap, npccopy: on leaves out the fixes of 2026-12-21 (shows the bugs)")
-    p.add_argument("--seed", type=int, help="breaker: the first run's seed, one higher for each next run (default: the clock)")
+    p.add_argument("--seed", type=int, help="breaker: the seed of every run (default: the clock, and one higher for each next run)")
+    p.add_argument("--seed-step", type=int, help="breaker: with --seed, how much higher each next run's seed is (default 0: "
+                   "every run repeats the seed)")
     p.add_argument("--groups", default=BREAKER_MIX, help="breaker: groups and their weights, as travel=6,fight=4 "
                    f"(of {', '.join(BREAKER_GROUPS)}; default {BREAKER_MIX})")
     p.add_argument("--int-buffer", choices=("on", "off"), default="on",
@@ -13388,7 +15672,7 @@ def main():
     p.add_argument("--half-way", choices=("both", "memory", "visits"), default="both", help="halfloaded: how the interior is unloaded")
     p.add_argument("--steps", default="", help="breaker: only these steps of the seed's, as 40-62 (each player is put where "
                    "the steps before left them), or a file with one step a line")
-    p.add_argument("--budget-minutes", type=float, default=0, help="breaker: new runs with the next seed after a crash, "
+    p.add_argument("--budget-minutes", type=float, default=0, help="breaker: new runs after a crash (with --seed-step 1 of the next seed), "
                    "until this many minutes are used, start-up included; --runs and --seconds don't count then")
     p.add_argument("--mem-part", choices=("outdoors", "interiors"), default="outdoors", help="farmem scenario: which far areas")
     p.add_argument("--ini", action="append", default=[], help="a setting for both games' NVCoop.ini in this batch: Key=value")
@@ -13492,15 +15776,15 @@ def main():
     stamp = time.strftime("%Y%m%d-%H%M%S")
     results = []
     startup_crashes = 0
-    begun, n = time.time(), 0
-    while True:
+    begun, n, last = time.time(), args.first_run - 1, args.first_run - 1 + args.runs
+    while not (args.stop_file and args.stop_file.exists()):
         n += 1
         if args.budget_minutes and args.scenario == "breaker":
             args.seconds = begun + args.budget_minutes * 60 - time.time() - BREAKER_OVERHEAD
-            if n > 1 and args.seconds < BREAKER_SHORTEST:
+            if n > args.first_run and args.seconds < BREAKER_SHORTEST:
                 break
-            args.runs = n
-        elif n > args.runs:
+            args.runs = n - args.first_run + 1
+        elif n > last:
             break
         out = args.root / "runs" / f"{stamp}-{args.scenario}-{n}"
         out.mkdir(parents=True, exist_ok=True)

@@ -218,6 +218,12 @@ namespace game
     }
 
 #ifdef NVCOOP_LAB
+    bool LabMessageOpen()
+    {
+        auto* menu = *reinterpret_cast<uint8_t* const*>(addr::kMessageMenu);
+        return menu && *reinterpret_cast<uint8_t* const*>(menu + addr::kMessageMenuButtons + 4);
+    }
+
     bool LabPressMessage(int index)
     {
         auto* menu = *reinterpret_cast<uint8_t* const*>(addr::kMessageMenu);

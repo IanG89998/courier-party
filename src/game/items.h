@@ -11,6 +11,11 @@ class TESObjectREFR;
 
 namespace game
 {
+#ifdef NVCOOP_LAB
+    void LabOldItemIds(bool on);   // true: as before the fix, a load leaves the old IDs known
+    bool LabOldItemIds();
+#endif
+
     class WorldItems
     {
     public:

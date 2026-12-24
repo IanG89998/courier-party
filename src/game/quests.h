@@ -46,6 +46,7 @@ namespace game
         void Host(coop::Coop& coop, uint32_t now);
         void Friend(coop::Coop& coop, uint32_t now);
         void SendVars(coop::Coop& coop);
+        void EndSuitQuiet(uint32_t now);
         void AnswerVarAsks(coop::Coop& coop);
         void Progress(coop::Coop& coop, uint32_t now, bool host);
         bool m_notingProgress = false;
@@ -77,5 +78,6 @@ namespace game
         uint32_t m_quietUntil = 0;
         double m_lookMs = 0;
         uint32_t m_looks = 0, m_sent = 0, m_set = 0, m_nextLog = 0, m_nextImplantLook = 0;
+        uint32_t m_nextSuitLook = 0, m_suitQuietSince = 0;
     };
 }

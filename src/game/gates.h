@@ -16,6 +16,7 @@ namespace game
     bool GateHoldsScript(const TESObjectREFR* owner);
     bool GateHoldsQuest(uint32_t script);      // a quest's own script
     bool GateHoldsUse(const TESObjectREFR* ref);   // "IsActionRef Player" is no there
+    bool IsGateRef(uint32_t ref);              // one of those that start these scenes
     void UsedGate(uint32_t ref);               // our player used something
     void TalkedAtGate(const TESObjectREFR* speaker);   // our player said a line to them
     void SaidAtGate(uint32_t line);            // a friend's game: our player's line has ended

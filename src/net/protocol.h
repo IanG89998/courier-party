@@ -14,7 +14,7 @@
 
 namespace net
 {
-    constexpr uint32_t kProtocolVersion = 118;
+    constexpr uint32_t kProtocolVersion = 120;
     constexpr size_t kMaxNameLength = 32;
     constexpr size_t kMaxReasonLength = 200;
     constexpr size_t kMaxMessageSize = 64 * 1024;
@@ -121,6 +121,7 @@ namespace net
         GateSay = 124,
         GateState = 125,
         HostScreen = 126,
+        BoxAnswer = 128,
         Pickpocket = 127,
     };
 
@@ -500,9 +501,15 @@ namespace net
         ItemCount change;
     };
     constexpr size_t kMaxNpcSpotAsks = 16;
+    struct HeldNpc
+    {
+        uint32_t ref = 0;
+        uint32_t space = 0;   // where the friend's own stands
+        float x = 0, y = 0;
+    };
     struct NpcSpotAsk
     {
-        std::vector<uint32_t> refs;
+        std::vector<HeldNpc> held;
     };
     // what the host's game says about an NPC a friend holds still (NpcSpot::state)
     constexpr uint8_t kSpotExists = 1;   // the reference is in the host's game (one of an unloaded cell may not be)
@@ -510,7 +517,8 @@ namespace net
     constexpr uint8_t kSpotDead = 4;
     constexpr uint8_t kSpotLoaded = 8;   // its 3D is loaded there
     constexpr uint8_t kSpotRun = 16;     // it is somewhere the host's game runs
-    constexpr uint8_t kKnownSpotState = kSpotExists | kSpotOff | kSpotDead | kSpotLoaded | kSpotRun;
+    constexpr uint8_t kSpotHereRun = 32; // the host's game runs the cell the friend's stands in, all of it loaded
+    constexpr uint8_t kKnownSpotState = kSpotExists | kSpotOff | kSpotDead | kSpotLoaded | kSpotRun | kSpotHereRun;
     struct NpcSpot
     {
         uint32_t ref = 0;
@@ -750,6 +758,29 @@ namespace net
     };
     Bytes Encode(const QuestCommand& m);
     bool Decode(Reader& r, QuestCommand& m);
+    // A friend pressed a button of a box that an object's script had shown. The host's game runs that script once as if
+    // the button had been pressed there, with what the script asked about the friend's player.
+    constexpr uint8_t kPlayerQuestions = 7;   // game/box_answers.cpp
+    constexpr uint8_t kMaxBoxButton = 9;
+    constexpr size_t kMaxAnswerVars = 64, kMaxPlayerFacts = 48, kMaxAnswerCommands = 16;
+    struct PlayerFact
+    {
+        uint8_t what = 0;    // which question
+        uint32_t arg = 0;    // about which actor value or form
+        double value = 0;
+        bool operator==(const PlayerFact& o) const { return what == o.what && arg == o.arg && value == o.value; }
+    };
+    struct BoxAnswer
+    {
+        uint32_t ref = 0;
+        uint32_t script = 0;
+        uint8_t button = 0;
+        std::vector<ScriptVar> own;            // the object's own variables as the button was read
+        std::vector<PlayerFact> facts;
+        std::vector<QuestCommand> commands;    // what followed, for when the host's game can't run the script
+    };
+    Bytes Encode(const BoxAnswer& m);
+    bool Decode(Reader& r, BoxAnswer& m);
     constexpr int32_t kMaxXpGain = 100000;
     constexpr int32_t kMaxKarmaChange = 10000;
     struct Progress
@@ -1061,7 +1092,8 @@ namespace net
         ChangeHealth,   // n[0]: health the player's own line restores (more than 0) or takes
         CureStage,   // form: a doctors' quest; n[0]: the stage to run for that player (coop/doctors.h)
         CureValue,   // n[0]: an actor value, n[1]: how much of it a doctor restores; n[0] -1: all health
-        Last = CureValue
+        ShowBox,   // form: a message that follows the player's own answer to another one
+        Last = ShowBox
     };
     constexpr uint8_t kCommandOnlyIfEmpty = 0x01;
     constexpr uint8_t kCommandArgsShift = 4, kCommandArgsMask = 0x70;

@@ -146,6 +146,11 @@ namespace game
     extern Script* g_madeAdd;
     extern Script* g_madeCount;
     extern Script* g_madeGet;
+    extern Script* g_lostClear;
+    extern Script* g_lostAdd;
+    extern Script* g_lostCount;
+    extern Script* g_lostGet;
+    extern Script* g_lostGetBase;
     extern Script* g_resurrect;
     extern Script* g_unconscious;
     extern Script* g_ghost;

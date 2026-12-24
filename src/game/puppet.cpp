@@ -6,6 +6,7 @@
 #include "dev/inspect_text.h"
 #include "game/game.h"
 #include "game/mover.h"
+#include "game/weapon_wish.h"
 #include "log.h"
 
 #include <algorithm>
@@ -240,6 +241,7 @@ namespace game
 
     void Puppet::UpdateWeaponOut(TESObjectREFR* actor, bool want, uint32_t now)
     {
+        WishWeapon(actor, want, GetTickCount());
         if (want != m_weaponOut)
         {
             m_weaponOut = want;

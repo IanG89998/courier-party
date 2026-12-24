@@ -13,6 +13,7 @@ import tempfile
 import time
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -519,6 +520,15 @@ class BreakerRuns(unittest.TestCase):
                          (600, "1962,4388,1024")):   # the second time counts anew
             self.assertEqual(f.add(row(pos), now, 1), [])
 
+    def test_an_npc_moved_far_away_has_not_fallen(self):
+        f = runner.Falls()
+        row = lambda pos: {"npc 1": {"pos": pos, "space": "A", "dead": "0", "name": "Aurelius of Phoenix"}}
+        self.assertEqual(f.add(row("33456,-46244,6617"), 0, 1), [])
+        for now in (600, 601, 602, 603):   # at his post, which lies low
+            self.assertEqual(f.add(row("63713,-89016,-1542"), now, 2), [])
+        self.assertEqual(f.add(row("63713,-89016,-12000"), 700, 3), [])
+        self.assertEqual(len(f.add(row("63713,-89016,-12000"), 703, 3)), 1)   # from there he can still fall
+
     def test_one_still_falling_after_the_first_look_counts_at_the_next(self):
         f = runner.Falls()
         row = lambda pos: {"npc 1": {"pos": pos, "space": "A", "dead": "0"}}
@@ -589,6 +599,28 @@ class BreakerRuns(unittest.TestCase):
         late = {"form3B": 1900, "form3A": 50200, "heapskb": 900, "same": 5, "new": 40}
         self.assertEqual(list(runner.what_grew(early, late)), ["form3B", "new", "form3A"])
         self.assertEqual(runner.what_grew(early, late)["new"], (0, 40))
+
+    def test_a_tour_comes_to_the_same_places_again(self):
+        steps = [s for g, s in self.drawn(3, "tour", 2600) if g == "tour"]
+        ends = [n for n, s in enumerate(steps) if s in (f"memory 1 {runner.TOUR_STOPS}", f"memory 2 {runner.TOUR_STOPS}")]
+        self.assertEqual(len(ends), 2)
+        plain = lambda part: [s for s in part if not s.startswith("memory")]
+        self.assertEqual(plain(steps[:ends[0]]), plain(steps[ends[0] + 1:ends[1]]))
+        self.assertEqual(steps[ends[1] + 1], "purge models")
+        self.assertEqual(len({runner.breaker_moves(s)["host"] for s in steps[:ends[0]] if s.startswith("cross")}), runner.TOUR_STOPS)
+        self.assertNotIn("tour", {g for g, _ in self.drawn(4, runner.BREAKER_MIX, 3000)})
+
+    def test_a_tours_growth_is_told_apart_by_turn(self):
+        def book(turn, stop, t, free):
+            game = {"memory": {"free": free}, "counts": {"form3B": 5000 - free}, "owners": {"heap": 9000 - free}}
+            return {"turn": turn, "stop": stop, "t": t, "host": game, "friend": game}
+        r = runner.tour_memory([book(1, "5", 0, 2000), book(1, "10", 60, 1900), book(1, "110", 660, 1500),
+                                book(2, "110", 1260, 1490), book(2, "models", 1270, 1700)])
+        self.assertEqual(r["grew_1"]["host"]["memory"], {"free": -400})
+        self.assertEqual(r["grew_2"]["host"], {"minutes": 10.0, "memory": {"free": -10}, "counts": {"form3B": (3500, 3510)},
+                                               "owners_kb": {"heap": 10}})
+        self.assertEqual(r["free"][-1], [2, "models", 1700, 1700])
+        self.assertEqual(runner.tour_memory([]), {"free": []})
 
     def test_a_lift_is_told_from_a_walk(self):
         before = {"A": (0, 0, 1000), "B": (0, 0, 1000), "C": (0, 0, 1000)}
@@ -728,6 +760,29 @@ class BreakerRuns(unittest.TestCase):
         self.assertGreater(sum("ZionCanyon" in p for p in friend), len(friend) * 0.7)
         self.assertGreater(len({p for p in friend if "ZionCanyon" in p}), len(runner.BREAKER_ZION))
         self.assertNotIn("zion", {g for g, _ in self.drawn(4, runner.BREAKER_MIX, 3000)})
+
+    def test_an_open_talk_is_closed_before_a_travel(self):
+        said, answers = [], iter(("1", "0"))
+        breaker = types.SimpleNamespace(ask=lambda copy, line: said.append(line) or (next(answers) if line.startswith("eval") else "closed"))
+        runner.Breaker.end_talk(breaker, types.SimpleNamespace(role="host"))
+        self.assertEqual(said, ["eval MenuMode 1009", "closemenu", "eval MenuMode 1009"])
+
+    def test_an_open_box_is_closed_and_a_dead_player_waited_for_before_a_travel(self):
+        said, boxes, dead = [], iter(("message You are now Vilified.", "message ")), iter(("1", "no world loaded", "0"))
+        def ask(copy, line):
+            said.append(line)
+            return next(boxes) if line == "gatemessage" else next(dead) if line.startswith("eval") else "pressed"
+        breaker = types.SimpleNamespace(ask=ask, alive=lambda: None)
+        with unittest.mock.patch.object(runner.time, "sleep"):
+            runner.Breaker.end_box(breaker, types.SimpleNamespace(role="host"))
+        self.assertEqual(said, ["gatemessage", "messagepress 0", "gatemessage"] + ["eval player.GetDead"] * 3)
+
+    def test_a_given_seed_is_played_in_every_run(self):
+        seeds = lambda **given: [runner.seed_of(types.SimpleNamespace(**{"seed": None, "seed_step": None, "first_seed": 7, **given}), n)
+                                 for n in (1, 2, 3)]
+        self.assertEqual(seeds(seed=7), [7, 7, 7])
+        self.assertEqual(seeds(seed=7, seed_step=1), [7, 8, 9])
+        self.assertEqual(seeds(), [7, 8, 9])
 
     def test_apart_puts_them_a_few_cells_apart_then_one_goes_far(self):
         def gap(a, b):

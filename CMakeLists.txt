@@ -129,13 +129,21 @@ add_library(NVCoop SHARED
     src/game/navmesh_guard.cpp
     src/game/ground_guard.cpp
     src/game/attach_lock.cpp
+    src/game/own_body.cpp
+    src/game/weapon_wish.cpp
     src/game/follower_guard.cpp
     src/game/move_guard.cpp
     src/game/region_guard.cpp
     src/game/combat_group_guard.cpp
     src/game/copy_guard.cpp
+    src/game/add_loop_guard.cpp
+    src/game/queue_loop_guard.cpp
+    src/game/model_loading.cpp
+    src/game/list_shrink_guard.cpp
+    src/game/door_guards.cpp
     src/game/body_swap_guard.cpp
     src/game/weapon_guard.cpp
+    src/game/body_guard.cpp
     src/game/idle_guard.cpp
     src/game/walk_guard.cpp
     src/game/patrol_guard.cpp
@@ -171,6 +179,7 @@ add_library(NVCoop SHARED
     src/game/scene_graph.cpp
     src/game/shot_world.cpp
     src/game/npc_takes.cpp
+    src/game/copy_doors.cpp
     src/game/load_items.cpp
     src/game/doors.cpp
     src/game/locks.cpp
@@ -179,6 +188,9 @@ add_library(NVCoop SHARED
     src/game/activations.cpp
     src/game/mines.cpp
     src/game/companions.cpp
+    src/game/onlookers.cpp
+    src/game/witnesses.cpp
+    src/game/shop_stock.cpp
     src/game/dialogue.cpp
     src/game/steam.cpp
     src/game/sleepwait.cpp
@@ -190,6 +202,7 @@ add_library(NVCoop SHARED
     src/game/quests.cpp
     src/game/script_vars.cpp
     src/game/friend_progress.cpp
+    src/game/box_answers.cpp
     src/game/gates.cpp
     src/game/party_items.cpp
     src/game/screen.cpp
@@ -212,6 +225,7 @@ if(NVCOOP_LAB)
         src/dev/mem_map.cpp
         src/dev/heap_watch.cpp
         src/dev/half_loaded.cpp
+        src/dev/floor_watch.cpp
         src/dev/video_watch.cpp
         src/dev/talk_lab.cpp)
     target_link_libraries(NVCoop PRIVATE ole32 dxguid)   # test_mute (COM), focus_input (DirectInput)

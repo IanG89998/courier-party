@@ -76,6 +76,12 @@ namespace game
         }
     }
 
+    namespace { bool g_labOldIds = false; }   // tests only: old IDs outlive a load and are deleted unlooked at, as before the fix
+#ifdef NVCOOP_LAB
+    void LabOldItemIds(bool on) { g_labOldIds = on; }
+    bool LabOldItemIds() { return g_labOldIds; }
+#endif
+
     void WorldItems::Update(coop::Coop& coop, uint32_t now)
     {
         if (!coop.InGame())
@@ -247,9 +253,32 @@ namespace game
                 else
                     LOG_WARN("Items: couldn't place a copy of the host's %08X (%d of %08X)", h.ref, h.count, h.base);
             }
+#ifdef NVCOOP_LAB
+            if (!actions.remove.empty())
+            {
+                std::string asked;
+                for (uint32_t id : actions.remove)
+                {
+                    const TESObjectREFR* ref = LookupRef(id);
+                    char one[48];
+                    std::snprintf(one, sizeof(one), ref ? " %08X (%08X)" : " %08X (none)", id,
+                        ref && ref->baseForm ? ref->baseForm->refID : 0);
+                    asked += one;
+                }
+                LOG_INFO("Lab: to delete by ID:%s", asked.c_str());
+            }
+#endif
             for (uint32_t id : actions.remove)
             {
-                RemoveWorldItem(LookupRef(id));
+                TESObjectREFR* ref = LookupRef(id);
+                auto kind = actions.removeKinds.find(id);
+                if (!g_labOldIds && ref && (kind == actions.removeKinds.end() || !ref->baseForm || ref->baseForm->refID != kind->second))
+                {
+                    LOG_WARN("Items: %08X isn't the item we knew by that ID any more (now of %08X); left alone", id,
+                        ref->baseForm ? ref->baseForm->refID : 0);
+                    continue;
+                }
+                RemoveWorldItem(ref);
                 ++m_removed;
             }
             for (const coop::ItemActions::Parent& p : actions.parents)

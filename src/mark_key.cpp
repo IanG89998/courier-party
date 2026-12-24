@@ -10,6 +10,8 @@
 #include "coop/recorder.h"
 #include "coop/video.h"
 #include "crash.h"
+#include "game/game.h"
+#include "game/havok.h"
 #include "log.h"
 #include "recorder_rows.h"
 #include "version.h"
@@ -427,6 +429,8 @@ void UpdateMarks()
     for (uint32_t at : presses)
     {
         LOG_INFO("Marks: the key was pressed %u ms ago", a.now - at);
+        if (!game::InLoadingScreen())
+            LOG_INFO("Marks: our own character: %s", game::OwnBody().c_str());
         g_marks.Press(a, a.now - at, s_ids());
         game::PlayPingSound(2);   // where the message isn't seen (some menus), this still says it worked
     }

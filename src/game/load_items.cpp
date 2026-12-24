@@ -11,12 +11,15 @@
 
 #include "coop/call_scan.h"
 #include "game/addresses.h"
+#include "game/game.h"
+#include "game/hook_code.h"
 #include "log.h"
 
 #include "nvse/GameForms.h"
 #include "nvse/NiTypes.h"
 
 #include <windows.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <cstdio>
@@ -152,10 +155,14 @@ namespace game
         {
             if (form && !LooksAlive(form))
             {
-                uint32_t id = 0;
+                uint32_t id = 0, base = 0, flags = 0;
+                int type = -1;
                 __try
                 {
                     id = form->refID;
+                    type = form->typeID;
+                    flags = form->flags;
+                    base = reinterpret_cast<uint32_t>(static_cast<const TESObjectREFR*>(form)->baseForm);
                 }
                 __except (EXCEPTION_EXECUTE_HANDLER)
                 {
@@ -164,6 +171,10 @@ namespace game
                 ++g_freedSkipped;
                 LOG_WARN("Saves: the game's list of forms still held %08X after it was freed; left alone%s, the save's "
                     "own is made afresh", id, dropped ? " and its entry dropped" : "");
+                LOG_DEBUG("Saves: %08X was at %08X: type %02X, flags %08X, base %08X, first word %s; the list has %08X; "
+                    "asked from %08X", id, reinterpret_cast<uint32_t>(form), type, flags, base,
+                    ClassOf(*reinterpret_cast<const uintptr_t*>(form)), reinterpret_cast<uint32_t>(LookupForm(id)),
+                    reinterpret_cast<uint32_t>(_ReturnAddress()));
                 return;
             }
             reinterpret_cast<ClearFormFn>(addr::kSaveLoadClearForm)(saveLoad, form);
@@ -186,6 +197,50 @@ namespace game
             FlushInstructionCache(GetCurrentProcess(), p, 5);
             return true;
         }
+    }
+
+    // A load deletes an object it can't bring to the saved state, such as our copies of NPCs: their base was made in play.
+    // The destructor empties the object before it takes it out of its cell. By then it has no script any more, so the cell
+    // leaves it on its list of objects with scripts. Where the load keeps the cell (the same place again), the cell's next
+    // scripts run on the freed object (+F154A, +159456). So the object leaves its cell first, while it is whole; the
+    // game's own load does just that in the one other place where it deletes an object.
+    namespace
+    {
+        using DeleteFormFn = void(__thiscall*)(void* saveLoad, TESForm* form);
+        DeleteFormFn g_deleteForm = nullptr;
+
+        void __fastcall DeleteFormHook(void* saveLoad, void*, TESForm* form)
+        {
+            if (form && LooksAlive(form) && form->GetIsReference())
+            {
+                auto* ref = static_cast<TESObjectREFR*>(form);
+                if (TESObjectCELL* cell = ref->parentCell)
+                {
+                    if (IsActor(ref))
+                        LOG_DEBUG("Saves: %08X is deleted by the load; out of cell %08X first", ref->refID, cell->refID);
+                    reinterpret_cast<void(__thiscall*)(TESObjectCELL*, TESObjectREFR*)>(addr::kCellRemoveReference)(cell,
+                        ref);
+                }
+            }
+            g_deleteForm(saveLoad, form);
+        }
+    }
+
+    bool InstallLoadDeleteFix()
+    {
+        if (g_deleteForm)
+            return true;
+        FindReadOnlyData();
+        static const uint8_t kStart[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
+        if (!g_rdataFrom || !HookStart(addr::kSaveLoadDeleteForm, kStart, sizeof(kStart),
+            reinterpret_cast<const void*>(&DeleteFormHook), g_deleteForm))
+        {
+            LOG_WARN("Saves: the game's save loading isn't as expected; an object a load deletes can stay in its cell's "
+                "list of scripts and crash the game (FalloutNV.exe+F154A)");
+            return false;
+        }
+        LOG_INFO("Saves: an object that a load deletes leaves its cell first");
+        return true;
     }
 
     bool InstallFreedFormGuard()

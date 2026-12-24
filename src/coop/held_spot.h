@@ -11,18 +11,22 @@
 namespace coop
 {
     // An NPC a friend holds that isn't there for the host's players: switched off, or dead with its body cleaned up or
-    // in a place not loaded. A loaded body isn't "gone": it is shared as dead a moment later.
+    // in a place that isn't loaded or run. A loaded body the host's game runs isn't "gone": it is shared as dead a moment
+    // later. Nor is one there that the host's game doesn't have at all while it runs the place: its levelled list gave
+    // nothing there, or its body was cleaned up (the ants and cazadores of 2026-12-23, seen by the friend alone).
     inline bool GoneForHost(const net::NpcSpot& s)
     {
-        return (s.state & net::kSpotExists) && ((s.state & net::kSpotOff) ||
-            ((s.state & net::kSpotDead) && !(s.state & net::kSpotLoaded)));
+        if (!(s.state & net::kSpotExists))
+            return (s.state & net::kSpotHereRun) != 0;
+        return (s.state & net::kSpotOff) || ((s.state & net::kSpotDead) &&
+            (s.state & (net::kSpotLoaded | net::kSpotRun)) != (net::kSpotLoaded | net::kSpotRun));
     }
 
     // The host's answer about an NPC a friend holds still, in words for both logs.
     inline std::string SpotText(const net::NpcSpot& s)
     {
         if (!(s.state & net::kSpotExists))
-            return "not loaded there (its cell isn't)";
+            return s.state & net::kSpotHereRun ? "not there, though its cell is loaded" : "not loaded there (its cell isn't)";
         std::string text = s.state & net::kSpotOff ? "switched off" : s.state & net::kSpotDead ? "dead" : "alive";
         if ((s.state & net::kSpotOff) && (s.state & net::kSpotDead))
             text += " and dead";

@@ -58,6 +58,10 @@ namespace coop
             {"FalloutNV.esm", 0x14B0C8},      // the cave entrances' fade
             {"FalloutNV.esm", 0x16511C},      // the Friend of the Night perk's night sight
             {"OldWorldBlues.esm", 0x004172},  // the Big MT's radar fence
+            // Each uses up something that one player carries, for that player
+            {"FalloutNV.esm", 0x174095},      // the Vault 13 canteen's sips (from Classic Pack, under the game's own number)
+            {"LonesomeRoad.esm", 0x00CDCE},   // the auto-inject stimpaks and the tourniquet
+            {"OldWorldBlues.esm", kStealthSuitQuest},   // the stealth suit's voice, stimpaks and Med-X
         };
         size_t index = formId >> 24;
         if (index >= loadOrder.size())
@@ -65,6 +69,39 @@ namespace coop
         for (const PerPlayer& q : kQuests)
             if ((formId & 0xFFFFFF) == q.id && _stricmp(loadOrder[index].c_str(), q.file) == 0)
                 return true;
+        return false;
+    }
+
+    bool HealsEveryone(uint32_t spell, const std::vector<std::string>& loadOrder)
+    {
+        struct RestUp { const char* file; uint32_t id; };
+        static const RestUp kSpells[] = {
+            {"FalloutNV.esm", 0x1768BC},      // VMQ03RestUp
+            {"DeadMoney.esm", 0x01402D},      // NVDLC01RestUp
+            {"HonestHearts.esm", 0x010139},   // NVDLC02RestUp
+            {"OldWorldBlues.esm", 0x00C6DC},  // NVDLC03RestUp
+            {"LonesomeRoad.esm", 0x009239},   // NVDLC04RestUp
+        };
+        const size_t index = spell >> 24;
+        if (index >= loadOrder.size())
+            return false;
+        for (const RestUp& r : kSpells)
+            if ((spell & 0xFFFFFF) == r.id && _stricmp(loadOrder[index].c_str(), r.file) == 0)
+                return true;
+        return false;
+    }
+
+    bool SuitQuietEnds(bool quiet, uint32_t now, uint32_t& since)
+    {
+        if (!quiet)
+            since = 0;
+        else if (!since)
+            since = now ? now : 1;
+        else if (now - since >= kSuitQuietMs)
+        {
+            since = 0;
+            return true;
+        }
         return false;
     }
 
@@ -111,7 +148,6 @@ namespace coop
             {"HonestHearts.esm", 0x00E862},   // NVDLC02Eve
             {"HonestHearts.esm", 0x00F2C8},   // NVDLC02MQ04Timer2
             {"OldWorldBlues.esm", 0x00A755},  // NVDLC03Enc
-            {"OldWorldBlues.esm", 0x00BE3D},  // NVDLC03AuralStealthSuitQUEST
         };
         if (!SharesVariablesOf(formId, loadOrder, questMods))
             return false;

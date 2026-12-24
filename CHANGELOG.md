@@ -1,6 +1,35 @@
 # Changelog
 
-## Courier Party, next (protocol 118)
+## Courier Party, next (protocol 120)
+- Fixed: a crash of either game when the other player opened or closed a door that somebody guards, seen in Gomorrah. The
+  mod set the door the same way, and the game then told the guard that nobody had used it.
+- Fixed: a crash of the host's game, seconds or minutes after the players were far apart in the wasteland. A fault in the
+  game itself: when a list of more than 1,024 entries got shorter, it wrote over memory that belonged to something else.
+  The list is that of trees waiting for their distant pictures. The guard is in both games and covers all such lists.
+- Fixed: a rare crash of the friend's game as dead people come into view. The mod gave a body what the host's holds while
+  the game was still putting on its weapon. Now the mod waits with an NPC's or body's things until its model is loaded.
+- Fixed: a rare crash of either game while the physics caught up with changes that had to wait, seen once on the host's
+  while both players travelled. One thread of the game waited for another that waited for it, until its stack was full.
+- Fixed: people in a building only the friend is in could fall through its floor in the host's game, seen in the Tops.
+  They were there before the floor was loaded. Now they stay at their height until it is there.
+- Fixed: a living NPC near the friend could fall through the ground in the host's game while the host was indoors or in
+  another area. The game took them for close to the host, because places far apart can share the same coordinates.
+- Fixed: after a save loads, the friend's game could delete something of its own instead of a dropped item. It went on
+  using item IDs from before the load, and the game gives those out again. This probably also caused a rare crash later on.
+- Fixed: the gates between the parts of the Strip no longer stop working for the friend. When the host used one, it
+  moved away in the friend's game. Gates that moved already, also in a save, are put back.
+- Fixed: a crash of the friend's game seconds after the host loaded a save in the place where they already stood, mostly
+  from the second load there on.
+- Fixed: extra enemies that stood frozen in the friend's game. The host's enemies just outside the friend's loaded area
+  were copied four times a second, and each copy was still there when the friend walked up.
+- Fixed: the extra scorpions the mod left in a save outside Hidden Valley are switched off by themselves once that place
+  loads. Some 300 of them in one heap could crash the game there, also without co-op. Nothing else is touched.
+- Fixed: in the friend's game a copy of one of the host's people no longer leaves through a door by itself while the
+  host's stays. It was lost, and made anew several times a second.
+- Fixed: enemies only the friend saw. Where the host's game had nobody, because its random list gave nothing there or the
+  body was gone, the friend's own stood there frozen. Now it goes, and the check for differences reports such cases.
+- Fixed: companions no longer vanish for the friend when the host travels ahead with them and the friend follows. The
+  friend's game had switched them off where they last stood, and left them off.
 - New: scenes that move the player for good take everyone. These are the starts and ways out of the DLCs (Lonesome Road
   can be entered alone), Dead Money's fountain and casino, both of Zion's endings, Lonesome Road's missile launch and end,
   and the start of the final battle. Whoever is far off is asked first and then brought there. If
@@ -18,11 +47,39 @@
 - Fixed: hiring Orris in Freeside works for a friend. He leads the host, so he took a friend's caps and waited. Now the
   host is asked and brought there, and he walks with everyone. If the host says no, the friend gets the caps back and
   can hire him again.
+- Fixed: a fight against a friend draws in the same people as one against the host. Those who only step back and watch
+  when somebody attacks the host used to attack the friend.
+- Fixed: a hidden kill costs no reputation when only another player is near. The host's game counted the other players'
+  characters as witnesses, so killing an NCR soldier unseen still made the NCR dislike you. A friend's kill now counts
+  as seen when somebody noticed the friend, not the host, and those who saw it turn on the friend.
+- Fixed: somebody who is talking with another NPC fights back when a friend hits them. They lost health and went on
+  talking.
+- Co-op balanced: shops keep the game's own stock of guns, armour, weapon mods and other goods. The Gun Runners'
+  Vendortron had little more than its special guns. Ammo, food and medicine stay scarce in shops, and boxes hold as
+  little as before. A shop shows it when it next gets new stock.
+- Fixed: the Powder Gangers of the prison and the Omertas' bosses turn on a friend as a group, as they do on the host.
+- A friend who fights the Van Graffs, the Legion at the Fort, the Tops' Chairmen, the troopers in Boulder City, the
+  Powder Gangers in Goodsprings or the mercenaries in Jacobstown turns that group on everyone, and moves its quest, as
+  the host does.
 - Fixed: the host's game could crash on going into a building a friend had been in, and the people around a friend in a
   building could stop. The host going through a few other buildings was enough: the game then threw out the friend's.
+- Fixed: a friend's Vault 13 canteen, auto-inject stimpaks and tourniquet work. Only the host's did.
+- Fixed: a friend's stealth suit from Old World Blues speaks and gives its stimpaks and Med-X in a fight. Only the
+  host's did. The suit and auto-inject stimpaks use up nothing while their wearer is down.
+- Fixed: a stimpak or Med-X that the host's suit or auto-inject used was taken from the friend's things as well.
+- Fixed: the healing that the story gives after a DLC's start or end, or in a friend's own talk, reaches the friend.
+- Fixed: a friend's game could crash, very rarely, on looking at the items around them, because the game still listed
+  one it had already removed.
+- Fixed: the host's game could crash, very rarely, when a script asked who had stepped into a place, and that person was
+  no longer in the game.
 - Fixed: a game could crash, very rarely, when an NPC was given a weapon while another part of the game changed it too.
 - Fixed: a game could crash when an NPC who sits or lies down was given another animation, because it went on playing
   the one that had just been thrown away.
+- Fixed: a rare crash while many things came or went at once, because two parts of the game used the physics' list of
+  bodies at the same time.
+- Fixed: a game could close, very rarely, on coming near a sentry turret, because its body was put in the physics over
+  and over.
+- Fixed: a game could crash, rarely, just after a player had travelled, while it cleaned up the NPCs left behind.
 - Fixed: bringing a player to you with the teleporter while they talk to someone closes their conversation first. The game
   could crash.
 - New: a health bar over each friend, under the name. It is in your HUD's colour and turns red below a quarter; while
@@ -37,6 +94,9 @@
   enough away before they leave or meet their end. With the host elsewhere it happened at once, in front of the friend.
 - Fixed: a talk that follows a friend's answer to a message box opens for them, as with the ranger's radio in Hidden
   Valley. Nobody spoke to them before.
+- Fixed: what a friend picks in a message box now happens in the host's game too, in nearly all of the scripts that ask
+  something: the ranger's radio in Hidden Valley, the Nellis solar array, captives to free, wounded troopers to treat.
+  Only the friend's own game did it. The friend's skills and items count and are used up; the world changes once.
 - Fixed: a friend can carry a quest conversation on. The answer a friend picked did its work in the host's game, but
   the friend's game never heard of the script variables it changed, so the same answers came round again. The host's
   game now sends them, the friend's next answers wait for them (a moment, at most 2 seconds), and a line meant to be
@@ -269,8 +329,20 @@
   walk has gone missing now stops and starts a new one.
 - Fixed: people near a friend on the Strip, in Freeside or indoors could be lifted high into the air in the host's game while
   the host was out in the wasteland, and fall when the host went indoors. The friend saw "out of step with the host".
+- Fixed: after a fast travel to a place near the other player, whoever travelled stood still for up to a minute,
+  "waiting" for someone who was already there.
 - Fixed: the game could crash on a loading screen, when it copied a model whose physics body it was just putting in
   the world (FalloutNV.exe+88F2F9).
+- Fixed: Vulpes, with the offer for whoever dealt with Benny, went into the Tops instead of waiting on the Strip when
+  the friend left it before the host. Scripts that wait for the player no longer run where only a friend is.
+- If a save hangs while it loads, the log now says after 12 seconds where the game stands, and a crash report is written
+  after 30. The mod's crash report also works during the first load now; Steam's own took its place before.
+- Fixed: a friend saw somebody's neck stretched far across the ground after the host's game had shot the head off.
+- Fixed: a player who falls through the floor is put back at the entrance by the game, and the other one stays where they
+  are. It was taken for a trip, and moved them too.
+- When your own character isn't drawn, and at each mark, the log says what state it is in (the host saw no body or gun of
+  their own once; the cause isn't known yet).
+- Fixed: people on guard who put their weapon away in the host's game took it out again and again in a friend's.
 
 ## Courier Party 1.0 (based on New Vegas Co-op 0.1.13 by Zyrcxies)
 - A modified version, not the official New Vegas Co-op, under its own name: see README.md for what changed and the

@@ -1,11 +1,13 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/npcs.h"
+#include "game/copy_doors.h"
 #include "game/far_interior.h"
 #include "game/far_cells.h"
 
 #include "coop/copy_kill.h"
 #include "coop/held_spot.h"
+#include "coop/leftover_copies.h"
 #include "coop/copy_revive.h"
 #include "coop/levelled_roll.h"
 #include "coop/npc_share.h"
@@ -14,6 +16,7 @@
 #include "game/addresses.h"
 #include "game/game.h"
 #include "game/internal.h"
+#include "game/model_loading.h"
 #include "game/standins.h"
 #include "log.h"
 
@@ -41,6 +44,7 @@ namespace game
         constexpr uint32_t kArmBodyEveryMs = 2500;   // a weapon that falls from the dying is off the body by then
         constexpr int kArmBodyLooks = 12;
         constexpr uint32_t kMakeEveryMs = 250;
+        constexpr uint32_t kRemakeEveryMs = 5000;   // a copy that was lost twice in a row
         constexpr uint32_t kSettleMs = 1500;
         constexpr uint32_t kReviveAfterMs = 2000;
         constexpr uint32_t kReviveEveryMs = 3000;
@@ -145,7 +149,7 @@ namespace game
                 base = b.leveledBase ? b.leveledBase : b.base;
             else if (b.leveledBase && !net::IsMadeWhilePlaying(b.leveledBase))
                 base = b.leveledBase;
-            if (actor == Player() || standIns.IsStandIn(actor) || !net::IsSharedRef(ref) || !IsEnabled(actor) ||
+            if (actor == Player() || standIns.IsStandIn(actor) || !net::IsSharedRef(ref) || !IsEnabled(actor) || ref == s_labNotHere ||
                 (net::IsMadeWhilePlaying(ref) && (!base || net::IsMadeWhilePlaying(base))))
             {
                 ++notShared;
@@ -355,6 +359,9 @@ namespace game
                     ", its home cell isn't loaded" : "", why != m_notHere.end() ? (std::string("; ") + why->second).c_str() : "");
                 d.about = text;
             }
+            else if (ours && GetPose(ours, at))
+                d.about = std::string(" (") + Name(ours) + ", " +
+                    std::to_string(static_cast<int>(std::hypot(at.x - myPose.x, at.y - myPose.y))) + " away)";
             coop.SawDesync(d);
         };
         const float checkDistance = ShowDistance() - 1000;
@@ -417,6 +424,26 @@ namespace game
                     std::to_string(static_cast<int>(health)) + " here, " + std::to_string(static_cast<int>(npc.health)) +
                     " in the host's game"});
         }
+        // and the other way round: one that lives here and isn't there in the host's game, though that runs the place.
+        // Held still or not, only we see it (marks 4 and 6 of 2026-12-23 gave no warning)
+        coop::Pose hostAt;
+        auto host = coop.Remotes().find(coop::kHostPlayerId);
+        bool hostKnown = host != coop.Remotes().end() && host->second.motion.Newest(hostAt);
+        for (const auto& [ref, h] : m_heldActors)
+        {
+            TESObjectREFR* actor = LookupRef(ref);
+            coop::Pose at;
+            if (!actor || !IsActor(actor) || !IsEnabled(actor) || IsDead(actor) || !GetPose(actor, at) ||
+                at.space != myPose.space || std::hypot(at.x - myPose.x, at.y - myPose.y) > checkDistance)
+                continue;
+            ++m_desyncLooks;
+            // one made while playing here has a number of our own, so the host can't be asked about it
+            bool hostWouldSee = net::IsMadeWhilePlaying(ref) ? hostKnown && hostAt.space == at.space &&
+                std::hypot(at.x - hostAt.x, at.y - hostAt.y) <= checkDistance : h.hereRun;
+            if (hostWouldSee)
+                saw({coop::DesyncKind::Npc, ref, coop::DesyncAspect::There, "here only; in the host's game it is " +
+                    (h.answer.empty() ? std::string("not known") : h.answer)});
+        }
     }
 
     void Npcs::Update(coop::Coop& coop, uint32_t now, const coop::Pose& myPose, const StandIns& standIns)
@@ -425,6 +452,15 @@ namespace game
         QueryPerformanceCounter(&start);
         UpdateCopies(coop, now, myPose, standIns);
         HoldUnshared(coop, now, myPose, standIns);
+#ifdef NVCOOP_LAB
+        // Again and again, as an AI on its way does: the first use only starts to fade it out, one during that lets it go
+        for (auto& [_, m] : m_made)
+            if (TESObjectREFR* copy = s_labDoor && m.usedDoor < 200 ? LookupRef(m.localId) : nullptr; IsSharedCopy(copy))
+            {
+                ++m.usedDoor;
+                game::LabUseDoor(s_labDoor, copy);
+            }
+#endif
         m_updateMs += MsSince(start);
         ++m_updates;
         LogStats(now, coop.Npcs().size());
@@ -462,15 +498,16 @@ namespace game
         for (const coop::Coop::SpotAskFrom& a : coop.TakeNpcSpotAsks())
         {
             std::vector<net::NpcSpot> spots;
-            for (uint32_t ref : a.ask.refs)
+            for (const net::HeldNpc& held : a.ask.held)
             {
+                uint32_t ref = held.ref;
                 net::NpcSpot s;
                 s.ref = ref;
-                TESObjectREFR* actor = LookupRef(ref);
+                TESObjectREFR* actor = ref == s_labNotHere ? nullptr : LookupRef(ref);
                 if (actor && IsActor(actor) && actor != Player())
                 {
                     s.state = net::kSpotExists;
-                    if (!IsEnabled(actor))
+                    if (!IsEnabled(actor) || (actor->flags & layout::kRefDeleted))
                         s.state |= net::kSpotOff;
                     if (IsDead(actor))
                         s.state |= net::kSpotDead;
@@ -486,6 +523,9 @@ namespace game
                             s.state |= net::kSpotRun;
                     }
                 }
+                if (RunsPlace(held.space, held.x, held.y) && (IsInteriorPlace(held.space) ||
+                    IsOutdoorCellLoaded(held.space, held.x, held.y)))
+                    s.state |= net::kSpotHereRun;
                 // each answer once per NPC: what a friend's log says it holds, and why our game doesn't share it
                 std::string text = coop::SpotText(s);
                 if (std::string& said = m_spotSaid[ref]; said != text)
@@ -530,7 +570,8 @@ namespace game
                     std::hypot(actor->posX - myPose.x, actor->posY - myPose.y), text.c_str(), s.known ?
                     (" at " + std::to_string(static_cast<int>(s.x)) + ", " + std::to_string(static_cast<int>(s.y))).c_str() : "");
             }
-            if (coop::GoneForHost(s) && !s_labOld)
+            h->second.hereRun = (s.state & net::kSpotHereRun) != 0;
+            if (coop::GoneForHost(s) && !s_labOld && !s_labKeepOnlyHere)
             {
                 LOG_INFO("NPCs: %s (%08X), held, isn't there for the host: switched off here too", Name(actor), s.ref);
                 m_hidden.insert(s.ref);
@@ -554,7 +595,8 @@ namespace game
             LOG_INFO("NPCs: %s (%08X): the host's game has it out of our view (%.0f, %.0f in %08X)%s", Name(actor),
                 s.ref, s.x, s.y, s.space, moved ? ": ours goes there too" : "; not a place here: held");
         }
-        std::vector<uint32_t> ask, all;
+        std::vector<net::HeldNpc> ask;
+        std::vector<uint32_t> all;
         for (uint32_t ref : m_hidden)
             if (InLoadedPlace(LookupRef(ref), myPose))
                 all.push_back(ref);
@@ -567,7 +609,9 @@ namespace game
                 continue;
             if (ask.size() < net::kMaxNpcSpotAsks)
             {
-                ask.push_back(ref);
+                coop::Pose at{};
+                GetPose(LookupRef(ref), at);
+                ask.push_back({ref, at.space, at.x, at.y});
                 m_spotAskedAt[ref] = now;
             }
         }
@@ -591,8 +635,14 @@ namespace game
             NearbyActors(m_nearby);
             std::vector<coop::LocalActor> nearby;
             nearby.reserve(m_nearby.size());
+            std::vector<TESObjectREFR*> leftovers;
             for (TESObjectREFR* actor : m_nearby)
             {
+                if (IsLeftover(actor, coop, standIns))
+                {
+                    leftovers.push_back(actor);
+                    continue;
+                }
                 coop::LocalActor a;
                 a.ref = RefId(actor);
                 a.playerOrStandIn = actor == Player() || standIns.IsStandIn(actor);
@@ -606,6 +656,8 @@ namespace game
                 a.samePlace = GetPose(actor, at) && at.space == myPose.space;
                 nearby.push_back(a);
             }
+            if (!leftovers.empty())
+                SwitchOffLeftovers(leftovers);
             coop::Holds::Changes changes = m_holds.Look(nearby, coop.Npcs().size() >= coop::kMaxNpcs);
             for (const coop::Holds::Released& r : changes.release)
             {
@@ -735,13 +787,25 @@ namespace game
     {
         for (uint32_t ref : std::vector<uint32_t>(m_hidden.begin(), m_hidden.end()))
         {
-            if (!InLoadedPlace(LookupRef(ref), myPose))
-                continue;   // left behind: it stays off until we are back
-            if (auto shared = coop.Npcs().find(ref); shared != coop.Npcs().end())
+            TESObjectREFR* ours = LookupRef(ref);
+            auto shared = coop.Npcs().find(ref);
+            coop::Pose newest;
+            bool placed = shared != coop.Npcs().end() && shared->second.motion.Newest(newest);
+            if (InLoadedPlace(ours, myPose))
             {
-                if (coop::Pose newest; !shared->second.motion.Newest(newest) || LoadedPlace(newest, myPose))
+                if (shared != coop.Npcs().end() && (!placed || LoadedPlace(newest, myPose)))
                     ShowAgain(ref, "the host shares it now");
+                continue;
             }
+            // Left behind: it stays off there until we are back. But when the host's has come to where we are now, as a
+            // companion does who travels with the host while we follow, ours comes too: moved while it is still off, and
+            // switched on at a later look, once it stands in a place that is loaded.
+            if (s_labLeaveHidden || !ours || !IsActor(ours) || !placed || !LoadedPlace(newest, myPose))
+                continue;
+            LOG_INFO("NPCs: %s (%08X), switched off where we left it, is near us in the host's game now: ours comes here",
+                Name(ours), ref);
+            BringToPlayer(ours);
+            Move(ours, newest);
         }
     }
 
@@ -771,6 +835,9 @@ namespace game
             if (!shared.count(ref) && !InventoryBusy(Find(ref)))
                 Unmake(ref);
         }
+        ParkLost();
+        for (auto it = m_remakeAt.begin(); it != m_remakeAt.end();)
+            it = shared.count(it->first) ? std::next(it) : m_remakeAt.erase(it);
         // a host on a loading screen shares nothing, and often shares the same ones again after it
         auto host = coop.Remotes().find(coop::kHostPlayerId);
         bool hostSilent = host == coop.Remotes().end() ||
@@ -874,6 +941,16 @@ namespace game
             {
                 if (m_made.count(ref))
                     Unmake(ref);
+                continue;
+            }
+            // A copy only stands where our game has the place loaded: anywhere else the game unloads it at once, we made
+            // another four times a second, and each came back as an enemy only we saw once we walked there (session of
+            // 2026-12-23, some 310 of them). It can be near and still not loaded: the loaded cells follow us late.
+            if (made && !s_labLoseCopies && !LoadedPlace(pose, myPose))
+            {
+                if (m_made.count(ref))
+                    Unmake(ref);
+                m_notHere[ref] = "in a place not loaded here";
                 continue;
             }
             // the host's game hands an id it made while playing to a new NPC once the old one is gone, and that one
@@ -1028,7 +1105,7 @@ namespace game
             {
                 coop::CopyRevive& revive = m_revives[ref];
                 bool persistent = (actor->flags & layout::kRefPersistent) != 0;
-                switch (revive.Step(now, m_made.count(ref) != 0, !persistent, InventoryBusy(actor), AiThreadsRunning()))
+                switch (revive.Step(now, m_made.count(ref) != 0, !persistent, GearBusy(actor), AiThreadsRunning()))
                 {
                 case coop::CopyRevive::Do::Remake:
                     LOG_INFO("NPCs: our copy of %s (%08X) is dead but the host's is alive; making a new copy",
@@ -1332,12 +1409,12 @@ namespace game
             TakeBack gifts{RefId(actor), it->second.gaveWeapon, std::move(it->second.rounds)};
             if (gifts.weapon || !gifts.rounds.Empty())
             {
-                if (!InventoryBusy(actor))
+                if (!GearBusy(actor))
                     TakeBackGifts(actor, gifts);
                 else if (m_takeBacks.size() < kMaxTakeBacks)
                 {
                     m_takeBacks.push_back(std::move(gifts));
-                    LOG_DEBUG("NPCs: %08X's body is open on our screen: what we gave it is taken back once it closes",
+                    LOG_DEBUG("NPCs: %08X's body is open on our screen, or its model is loading: what we gave it is taken back after that",
                         ref);
                 }
             }
@@ -1435,10 +1512,17 @@ namespace game
     {
         if (m_made.count(ref))
         {
+            const Made& old = m_made[ref];
             LOG_INFO("NPCs: our copy of %08X is gone; making another", ref);
+            m_lost[old.localId] = {old.ourBase, old.hostRoll};
             m_made.erase(ref);
             m_entries.erase(ref);
+            uint32_t& wait = m_remakeAt[ref];
+            bool again = wait && now - wait < kRemakeEveryMs;   // the one before it went just as fast
+            wait = again ? now + kRemakeEveryMs : now;
         }
+        if (auto wait = m_remakeAt.find(ref); wait != m_remakeAt.end() && !s_labLoseCopies && !coop::IsDue(now, wait->second))
+            return nullptr;
         if (m_made.size() >= coop::kMaxNpcs || !coop::IsDue(now, m_nextMakeAt))
             return nullptr;
         m_nextMakeAt = now + kMakeEveryMs;
@@ -1472,6 +1556,7 @@ namespace game
             SetEnabled(actor, true);
         Made m;
         m.localId = RefId(actor);
+        m.ourBase = actor->baseForm ? actor->baseForm->refID : 0;
         m.from = from;
         m.hostBase = npc.base;
         m.hostRoll = npc.rolled;
@@ -1489,7 +1574,7 @@ namespace game
         ArmedBody& a = m_armedBodies[ref];
         if (a.weapon != weapon)
             a = {weapon, now + kArmBodyEveryMs, 0};
-        if (!weapon || a.looks >= kArmBodyLooks || !coop::IsDue(now, a.nextTry) || InventoryBusy(body))
+        if (!weapon || a.looks >= kArmBodyLooks || !coop::IsDue(now, a.nextTry) || GearBusy(body))
             return;
         a.nextTry = now + kArmBodyEveryMs;
         ++a.looks;
@@ -1547,7 +1632,7 @@ namespace game
         for (auto it = m_takeBacks.begin(); it != m_takeBacks.end();)
         {
             TESObjectREFR* actor = LookupRef(it->ourRef);
-            if (InventoryBusy(actor))
+            if (GearBusy(actor))
             {
                 ++it;
                 continue;
@@ -1566,6 +1651,8 @@ namespace game
         Release(ref);
         if (actor)
             Park(actor, from);
+        else if (made != m_made.end())   // unloaded with its place, as when we travelled away
+            m_lost[made->second.localId] = {made->second.ourBase, made->second.hostRoll};
         m_made.erase(ref);
         m_killed.erase(ref);
         m_nextRevive.erase(ref);
@@ -1574,6 +1661,104 @@ namespace game
         m_piled.erase(ref);
         ++m_unmadeCount;
         LOG_DEBUG("NPCs: parked our copy of %08X", ref);
+    }
+
+    // A copy the game unloaded with its place is back once that place loads, and nothing of ours moves it any more
+    void Npcs::ParkLost()
+    {
+        if (s_labLoseCopies)
+            return;
+        for (auto it = m_lost.begin(); it != m_lost.end();)
+        {
+            TESObjectREFR* actor = LookupRef(it->first);
+            if (!actor)
+            {
+                ++it;
+                continue;
+            }
+            // the game can have given the number to something else since
+            if (IsActor(actor) && actor != Player() && !HostRefOf(it->first) && actor->baseForm &&
+                (actor->baseForm->refID == it->second.base || (it->second.roll && RolledAs(actor) == it->second.roll)) &&
+                IsEnabled(actor))
+            {
+                // The game switches it off a little later, and not at all if its place unloads first, as just after a
+                // load: so it is ours to look for until it is off
+                if (!it->second.told)
+                    LOG_INFO("NPCs: %s (%08X), a copy of ours the game had unloaded, is back: switched off", Name(actor),
+                        it->first);
+                it->second.told = true;
+                Park(actor, 0);
+                ++it;
+                continue;
+            }
+            it = m_lost.erase(it);
+        }
+    }
+
+    void Npcs::KnowLost(const std::map<uint32_t, Lost>& saved)
+    {
+        if (!s_labLoseCopies)
+            m_lost.insert(saved.begin(), saved.end());
+    }
+
+    bool Npcs::IsLeftover(TESObjectREFR* actor, const coop::Coop& coop, const StandIns& standIns) const
+    {
+        coop::LeftoverFacts f;
+        f.ref = RefId(actor);
+        if (s_labLoseCopies || !net::IsMadeWhilePlaying(f.ref) || !actor->baseForm)
+            return false;
+        coop::Pose at;
+        if (!GetPose(actor, at))
+            return false;
+        coop::HostSide side = HostSideOf(f.ref, coop);
+        f.base = actor->baseForm->refID;
+        f.space = at.space;
+        f.x = at.x;
+        f.y = at.y;
+        f.alive = !IsDead(actor);
+        f.enabled = IsEnabled(actor);
+        f.known = side.ourCopy || side.shared || actor == Player() || standIns.IsStandIn(actor);
+        f.follows = IsTeammate(actor);
+        return coop::IsLeftoverCopy(f);
+    }
+
+    void Npcs::CleanLeftovers(const coop::Coop& coop, uint32_t now, const StandIns& standIns)
+    {
+        if (!coop::IsDue(now, m_nextHoldLook))
+            return;
+        m_nextHoldLook = now + kHoldLookEveryMs;
+        NearbyActors(m_nearby);
+        std::vector<TESObjectREFR*> leftovers;
+        for (TESObjectREFR* actor : m_nearby)
+            if (IsLeftover(actor, coop, standIns))
+                leftovers.push_back(actor);
+        if (!coop::TakeLeftovers(leftovers.size(), false, m_heapSeen))
+            return;
+        m_heapSeen = true;
+        SwitchOffLeftovers(leftovers);
+    }
+
+    // Switched off and kept, as every copy of ours that is done with (main.cpp, OnWorldLoaded: deleting them crashed)
+    void Npcs::SwitchOffLeftovers(const std::vector<TESObjectREFR*>& leftovers)
+    {
+        std::string ids;
+        uint32_t fresh = 0;
+        for (TESObjectREFR* actor : leftovers)
+        {
+            // From here on ParkLost looks after it until it is off
+            if (!m_lost.insert({RefId(actor), Lost{actor->baseForm->refID, RolledAs(actor), true}}).second)
+                continue;
+            char one[12];
+            std::snprintf(one, sizeof(one), " %08X", RefId(actor));
+            ids += one;
+            ++fresh;
+            Park(actor, 0);
+        }
+        if (!fresh)
+            return;
+        m_leftovers += fresh;
+        LOG_INFO("NPCs: switched off %u copies of the host's NPCs an earlier version left in this save (%u since the "
+            "start):%s", fresh, m_leftovers, ids.c_str());
     }
 
     TESObjectREFR* Npcs::BodyOf(uint32_t hostRef, uint32_t now) const
@@ -1645,6 +1830,9 @@ namespace game
         m_heldActors.clear();
         m_entries.clear();
         m_made.clear();
+        m_lost.clear();
+        m_heapSeen = false;
+        m_remakeAt.clear();
         m_rerolled.clear();
         m_missing.clear();
         m_missingSince.clear();

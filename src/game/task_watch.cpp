@@ -22,7 +22,6 @@ namespace game
 {
     namespace
     {
-        constexpr uintptr_t kModelLoader = 0x011C3B3C;
         constexpr uint32_t kQueuedReferences = 0x08, kMapLockOwner = 0x20;
         constexpr uint32_t kReferences = 0x08, kState = 0x0C, kObject = 0x28;
         constexpr uint32_t kFormType = 0x04, kFormId = 0x0C;
@@ -86,7 +85,7 @@ namespace game
         {
             __try
             {
-                auto* loader = *reinterpret_cast<uint8_t**>(kModelLoader);
+                auto* loader = *reinterpret_cast<uint8_t**>(addr::kModelLoader);
                 auto* map = loader ? *reinterpret_cast<uint8_t**>(loader + kQueuedReferences) : nullptr;
                 if (!map)
                     return false;

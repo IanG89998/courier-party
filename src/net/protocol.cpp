@@ -631,9 +631,14 @@ namespace net
     Bytes Encode(const NpcSpotAsk& m)
     {
         Writer w(MsgType::NpcSpotAsk);
-        size_t count = w.Count8(m.refs.size(), kMaxNpcSpotAsks);
+        size_t count = w.Count8(m.held.size(), kMaxNpcSpotAsks);
         for (size_t i = 0; i < count; ++i)
-            w.U32(m.refs[i]);
+        {
+            w.U32(m.held[i].ref);
+            w.U32(m.held[i].space);
+            w.F32(m.held[i].x);
+            w.F32(m.held[i].y);
+        }
         return w.Take();
     }
 
@@ -642,13 +647,15 @@ namespace net
         uint8_t count;
         if (!r.U8(count) || count == 0 || count > kMaxNpcSpotAsks)
             return false;
-        m.refs.resize(count);
+        m.held.resize(count);
         for (size_t i = 0; i < count; ++i)
         {
-            if (!r.U32(m.refs[i]) || !IsSharedRef(m.refs[i]) || IsMadeWhilePlaying(m.refs[i]))
+            HeldNpc& h = m.held[i];
+            if (!r.U32(h.ref) || !IsSharedRef(h.ref) || IsMadeWhilePlaying(h.ref) || !r.U32(h.space) || !r.F32(h.x) ||
+                !r.F32(h.y))
                 return false;
             for (size_t j = 0; j < i; ++j)
-                if (m.refs[j] == m.refs[i])
+                if (m.held[j].ref == h.ref)
                     return false;
         }
         return r.AtEnd();
@@ -686,7 +693,7 @@ namespace net
             NpcSpot& s = m.spots[i];
             if (!r.U32(s.ref) || !IsSharedRef(s.ref) || IsMadeWhilePlaying(s.ref) || !r.U8(s.state) ||
                 (s.state & ~kKnownSpotState) != 0 || !r.Flag(s.known) ||
-                ((s.known || s.state) && !(s.state & kSpotExists)))
+                ((s.known || (s.state & ~kSpotHereRun)) && !(s.state & kSpotExists)))
                 return false;
             if (s.known && (!r.U32(s.space) || !r.F32(s.x) || !r.F32(s.y) || !r.F32(s.z)))
                 return false;
@@ -1286,39 +1293,126 @@ namespace net
             !IsMadeWhilePlaying(m.script) && r.Flag(m.in) && r.AtEnd();
     }
 
+    namespace
+    {
+        void WriteCommand(Writer& w, const QuestCommand& m)
+        {
+            w.U8(static_cast<uint8_t>(m.kind));
+            w.U32(m.quest);
+            w.U32(m.number);
+            w.U8(m.on);
+            w.U32(m.script);
+            w.U32(m.source);
+            w.U8(m.onActivate);
+        }
+
+        bool ReadCommand(Reader& r, QuestCommand& m)
+        {
+            uint8_t kind;
+            if (!r.U8(kind) || kind > static_cast<uint8_t>(QuestCommandKind::CompleteQuest) || !r.U32(m.quest) ||
+                m.quest == 0 || IsMadeWhilePlaying(m.quest) || !r.U32(m.number) || !r.U8(m.on) || m.on > 1 ||
+                !r.U32(m.script) || IsMadeWhilePlaying(m.script) || !r.U32(m.source) || !r.U8(m.onActivate) ||
+                m.onActivate > 1)
+                return false;
+            m.kind = static_cast<QuestCommandKind>(kind);
+            switch (m.kind)
+            {
+            case QuestCommandKind::SetStage:
+                return m.number <= 255 && m.on == 0;
+            case QuestCommandKind::ShowObjective:
+            case QuestCommandKind::CompleteObjective:
+                return m.number <= kMaxObjectiveIndex;
+            case QuestCommandKind::CompleteQuest:
+                return m.number == 0 && m.on == 0;
+            }
+            return false;
+        }
+
+        void WriteBits(Writer& w, uint64_t bits)
+        {
+            w.U32(static_cast<uint32_t>(bits));
+            w.U32(static_cast<uint32_t>(bits >> 32));
+        }
+
+        bool ReadBits(Reader& r, uint64_t& bits)
+        {
+            uint32_t low, high;
+            if (!r.U32(low) || !r.U32(high))
+                return false;
+            bits = low | (static_cast<uint64_t>(high) << 32);
+            return true;
+        }
+    }
+
     Bytes Encode(const QuestCommand& m)
     {
         Writer w(MsgType::QuestCommand);
-        w.U8(static_cast<uint8_t>(m.kind));
-        w.U32(m.quest);
-        w.U32(m.number);
-        w.U8(m.on);
-        w.U32(m.script);
-        w.U32(m.source);
-        w.U8(m.onActivate);
+        WriteCommand(w, m);
         return w.Take();
     }
 
-    bool Decode(Reader& r, QuestCommand& m)
+    bool Decode(Reader& r, QuestCommand& m) { return ReadCommand(r, m) && r.AtEnd(); }
+
+    Bytes Encode(const BoxAnswer& m)
     {
-        uint8_t kind;
-        if (!r.U8(kind) || kind > static_cast<uint8_t>(QuestCommandKind::CompleteQuest) || !r.U32(m.quest) ||
-            m.quest == 0 || IsMadeWhilePlaying(m.quest) || !r.U32(m.number) || !r.U8(m.on) || m.on > 1 ||
-            !r.U32(m.script) || IsMadeWhilePlaying(m.script) || !r.U32(m.source) || !r.U8(m.onActivate) ||
-            m.onActivate > 1 || !r.AtEnd())
-            return false;
-        m.kind = static_cast<QuestCommandKind>(kind);
-        switch (m.kind)
+        Writer w(MsgType::BoxAnswer);
+        w.U32(m.ref);
+        w.U32(m.script);
+        w.U8(m.button);
+        size_t count = w.Count8(m.own.size(), kMaxAnswerVars);
+        for (size_t i = 0; i < count; ++i)
         {
-        case QuestCommandKind::SetStage:
-            return m.number <= 255 && m.on == 0;
-        case QuestCommandKind::ShowObjective:
-        case QuestCommandKind::CompleteObjective:
-            return m.number <= kMaxObjectiveIndex;
-        case QuestCommandKind::CompleteQuest:
-            return m.number == 0 && m.on == 0;
+            w.U32(m.own[i].var);
+            WriteBits(w, m.own[i].bits);
         }
-        return false;
+        count = w.Count8(m.facts.size(), kMaxPlayerFacts);
+        for (size_t i = 0; i < count; ++i)
+        {
+            w.U8(m.facts[i].what);
+            w.U32(m.facts[i].arg);
+            uint64_t bits;
+            std::memcpy(&bits, &m.facts[i].value, sizeof(bits));
+            WriteBits(w, bits);
+        }
+        count = w.Count8(m.commands.size(), kMaxAnswerCommands);
+        for (size_t i = 0; i < count; ++i)
+            WriteCommand(w, m.commands[i]);
+        return w.Take();
+    }
+
+    bool Decode(Reader& r, BoxAnswer& m)
+    {
+        uint8_t count;
+        if (!r.U32(m.ref) || !IsSharedRef(m.ref) || IsMadeWhilePlaying(m.ref) || !r.U32(m.script) || !m.script ||
+            IsMadeWhilePlaying(m.script) || !r.U8(m.button) || m.button > kMaxBoxButton || !r.U8(count) ||
+            count > kMaxAnswerVars)
+            return false;
+        m.own.resize(count);
+        for (ScriptVar& v : m.own)
+        {
+            v.form = m.ref;
+            if (!r.U32(v.var) || !v.var || !ReadBits(r, v.bits))
+                return false;
+        }
+        if (!r.U8(count) || count > kMaxPlayerFacts)
+            return false;
+        m.facts.resize(count);
+        for (PlayerFact& f : m.facts)
+        {
+            uint64_t bits;
+            if (!r.U8(f.what) || f.what >= kPlayerQuestions || !r.U32(f.arg) || !ReadBits(r, bits))
+                return false;
+            std::memcpy(&f.value, &bits, sizeof(bits));
+            if (!std::isfinite(f.value))
+                return false;
+        }
+        if (!r.U8(count) || count > kMaxAnswerCommands)
+            return false;
+        m.commands.resize(count);
+        for (QuestCommand& c : m.commands)
+            if (!ReadCommand(r, c))
+                return false;
+        return r.AtEnd();
     }
 
     Bytes Encode(const Progress& m)

@@ -1,6 +1,7 @@
 // New Vegas Co-op by Zyrcxies (https://github.com/Zyrcxies/NewVegasCoop). Reusing this code? See LICENSE: credit and the same license are required.
 
 #include "game/far_interior.h"
+#include "game/far_cells.h"
 #include "game/second_world.h"
 
 #include "game/addresses.h"
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 
 namespace game
@@ -62,6 +64,18 @@ namespace game
 
         std::set<void*> g_ours;
         uint32_t g_oursChanged = 0;
+        std::mutex g_sinceLock;
+        std::map<const void*, uint32_t> g_since;   // g_ours for the game's AI threads: when each was attached
+
+        void NoteOurs(void* cell, bool ours)
+        {
+            ++g_oursChanged;
+            std::lock_guard<std::mutex> lock(g_sinceLock);
+            if (ours)
+                g_since[cell] = GetTickCount();
+            else
+                g_since.erase(cell);
+        }
 
         void* InteriorCell(uint32_t id)
         {
@@ -112,7 +126,10 @@ namespace game
         if (havok)
             reinterpret_cast<void(__thiscall*)(void*)>(layout::kHavokBeforeAttach)(havok);
         if (afterStart == 5)
+        {
+            PlayerElsewhere elsewhere;
             reinterpret_cast<void(__thiscall*)(void*, bool)>(layout::kCellAttachFinish)(cell, true);
+        }
         if (havok)
             reinterpret_cast<void(__thiscall*)(void*, int)>(layout::kHavokAfterAttach)(havok, 0);
         if (void* node = NodeOf(cell))
@@ -140,7 +157,7 @@ namespace game
             return why = "its state is " + std::to_string(state) + " after attaching", false;
         OutOfInteriorBuffer(cell);
         g_ours.insert(cell);
-        ++g_oursChanged;
+        NoteOurs(cell, true);
         return true;
     }
 
@@ -150,7 +167,7 @@ namespace game
         if (!cell || !g_ours.count(cell))
             return why = "not one of ours", false;
         g_ours.erase(cell);
-        ++g_oursChanged;
+        NoteOurs(cell, false);
         SetHidden(cell, false);
         const int state = StateOf(cell);
         if (g_ownBuffer && state != 5 && state != 6)
@@ -178,7 +195,7 @@ namespace game
                 static_cast<TESForm*>(cell)->refID, how, StateOf(cell));
         if (!g_ownBuffer || !g_ours.erase(cell))
             return;
-        ++g_oursChanged;
+        NoteOurs(cell, false);
         LOG_WARN("Far interior %08X: the game %s it (state %d); not ours any more", static_cast<TESForm*>(cell)->refID, how,
             StateOf(cell));
     }
@@ -227,6 +244,13 @@ namespace game
     }
 
     uint32_t FarInteriorsChanged() { return g_oursChanged; }
+
+    int64_t FarInteriorAge(const void* cell)
+    {
+        std::lock_guard<std::mutex> lock(g_sinceLock);
+        auto it = g_since.find(cell);
+        return it == g_since.end() ? -1 : static_cast<int64_t>(GetTickCount() - it->second);
+    }
 
     bool IsInteriorPlace(uint32_t space) { return space && InteriorCell(space) != nullptr; }
 

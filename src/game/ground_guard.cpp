@@ -99,6 +99,8 @@ namespace game
         }
     }
 
+    TESObjectREFR* MoverHere() { return t_mover; }
+
     void KeepToTheirOwnGround()
     {
         if (g_land)

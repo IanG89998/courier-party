@@ -372,6 +372,16 @@ namespace game
                 g_places[i].talkedAt = GetTickCount();
     }
 
+    bool IsGateRef(uint32_t ref)
+    {
+        if (!g_found)
+            FindPlaces();
+        for (const Place& p : g_places)
+            if (p.ref && p.ref == ref)
+                return true;
+        return false;
+    }
+
     void SaidAtGate(uint32_t line)
     {
         for (uint8_t i = 0; i < coop::kGateCount; ++i)

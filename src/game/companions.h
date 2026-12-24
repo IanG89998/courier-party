@@ -17,6 +17,7 @@ namespace game
 
     // the host's game has run this dialogue line, said to an NPC by <player>: Freeside's bodyguards (coop/bodyguards.h)
     void BodyguardLineRan(uint32_t line, uint8_t player);
+    bool GuardIsHired(uint32_t ref);   // by any player
     // the host's: a friend hired Orris, and now everyone is there, or it is off and he can be hired again
     void OrrisWalks(coop::Coop& coop, bool walks);
 

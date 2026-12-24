@@ -3,9 +3,11 @@
 #include "game/game.h"
 #include "game/addresses.h"
 #include "game/internal.h"
+#include "coop/group_fights.h"
 #include "coop/host_npcs.h"
 #include "log.h"
 #include "nvse/PluginAPI.h"
+#include "nvse/GameExtraData.h"
 #include "nvse/GameForms.h"
 #include "nvse/GameObjects.h"
 
@@ -22,7 +24,7 @@ namespace game
 {
     namespace
     {
-        constexpr uint32_t kEventOnDeath = 0x10, kEventOnMurder = 0x20;
+        constexpr uint32_t kEventOnDeath = 0x10, kEventOnMurder = 0x20, kEventOnStartCombat = 0x8000;
         constexpr uint32_t kHeldAtLeastMs = 1000;
 
         struct HeldDeath
@@ -109,8 +111,39 @@ namespace game
 
         using MarkEventFn = bool(__cdecl*)(TESForm*, ExtraDataList*, uint32_t);
 
+        const Script* GroupTurnsScript(ExtraDataList* extra)
+        {
+            const auto* script = static_cast<const ExtraScript*>(extra->GetByType(kExtraData_Script));
+            return script && script->script && coop::GroupTurns(script->script->refID) ? script->script : nullptr;
+        }
+
+        // Those whose fight with a friend has had its event, or since when it is awaited
+        struct Turned { bool done = false; uint32_t since = 0; };
+        std::map<uint32_t, Turned> g_turned;
+        std::mutex g_turnedLock;
+
+        // The host's game: does a friend's character count as the player for this one's script? (coop/group_fights.h)
+        bool TurnsGroup(const TESForm* by, ExtraDataList* extra)
+        {
+            if (!by || !extra || g_friendGame.load(std::memory_order_relaxed) ||
+                !IsStandIn(static_cast<const TESObjectREFR*>(by)))
+                return false;
+            const Script* script = GroupTurnsScript(extra);
+            if (!script)
+                return false;
+            const auto* actor = reinterpret_cast<const TESObjectREFR*>(reinterpret_cast<uint8_t*>(extra) -
+                offsetof(TESObjectREFR, extraDataList));
+            LOG_INFO("NPCs: %08X starts to fight a friend: their group turns on all players (script %08X)", actor->refID,
+                script->refID);
+            std::lock_guard<std::mutex> lock(g_turnedLock);
+            g_turned[actor->refID].done = true;
+            return true;
+        }
+
         bool __cdecl MarkEventHook(TESForm* by, ExtraDataList* extra, uint32_t event)
         {
+            if (event == kEventOnStartCombat && TurnsGroup(by, extra))
+                by = Player();
             if ((event == kEventOnDeath || event == kEventOnMurder) && extra &&
                 g_friendGame.load(std::memory_order_relaxed))
             {
@@ -191,10 +224,62 @@ namespace game
         return g_killFn && g_damageFn && g_markEventFn;
     }
 
+    void KeepHostNpcGuards()
+    {
+        const auto* at = reinterpret_cast<const uint8_t*>(addr::kMarkScriptEvent);
+        int32_t rel;
+        std::memcpy(&rel, at + 1, 4);
+        if (!g_markEventFn || at[0] != 0xE9 ||
+            addr::kMarkScriptEvent + 5 + rel == reinterpret_cast<uintptr_t>(&MarkEventHook))
+            return;
+        static const uint8_t kNone[6] = {};   // it starts with a jump: only that can be taken over
+        HookOver(addr::kMarkScriptEvent, kNone, sizeof(kNone), reinterpret_cast<const void*>(&MarkEventHook), "MarkEvent",
+            g_markEventFn);
+    }
+
+    // The game marks the event as someone picks a target their group has noticed, or as a group that is searching notices
+    // one. Who is noticed in between gets none.
+    void TurnGroupOn(TESObjectREFR* actor, TESObjectREFR* standIn, uint32_t now)
+    {
+        constexpr uint32_t kGameHasMs = 1000;
+        if (!g_markEventFn || !GroupTurnsScript(&actor->extraDataList))
+            return;
+        auto* fight = reinterpret_cast<uint8_t*(__thiscall*)(TESObjectREFR*)>(
+            (*reinterpret_cast<void***>(actor))[process::kVtblCombatController / 4])(actor);
+        void* group = fight ? *reinterpret_cast<void**>(fight + process::kCombatGroup) : nullptr;
+        if (!group || reinterpret_cast<int(__thiscall*)(void*, TESObjectREFR*)>(addr::kCombatGroupKnows)(group, standIn) <= 0)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(g_turnedLock);
+            Turned& turned = g_turned[actor->refID];
+            if (!turned.done && !turned.since)
+                turned.since = now ? now : 1;
+            if (turned.done || now - turned.since < kGameHasMs)
+                return;
+            turned.done = true;
+        }
+        LOG_INFO("NPCs: %08X fights a friend and the game didn't say so: their group turns on all players", actor->refID);
+        reinterpret_cast<MarkEventFn>(addr::kMarkScriptEvent)(Player(), &actor->extraDataList, kEventOnStartCombat);
+    }
+
+    void ForgetTurnedGroups()
+    {
+        std::lock_guard<std::mutex> lock(g_turnedLock);
+        g_turned.clear();
+    }
+
     bool HostRunsActor(TESObjectREFR* actor)
     {
         coop::HostNpcFacts f = FactsOf(actor, nullptr);
         return f.friendGame && (f.hostRuns || f.companion);
+    }
+
+    bool IsSharedCopy(TESObjectREFR* actor)
+    {
+        if (!g_friendGame.load(std::memory_order_relaxed) || !actor || (actor->refID >> 24) != 0xFF)
+            return false;
+        std::lock_guard<std::mutex> lock(g_hostNpcsLock);
+        return g_hostNpcs.count(actor->refID) != 0;
     }
 
     void SetHostNpcs(bool friendGame, const std::vector<std::pair<uint32_t, bool>>& npcs)

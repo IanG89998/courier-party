@@ -22,6 +22,8 @@ namespace game
     bool IsFarInterior(uint32_t space);
     std::vector<const TESObjectCELL*> FarInteriorCells();
     uint32_t FarInteriorsChanged();
+    // any thread: ms since we attached this cell for a friend, or -1 if it isn't one of ours
+    int64_t FarInteriorAge(const void* cell);
     // cellsRefused: a far cell was refused for memory; false: an interior a friend is in was
     bool UpdateFarInteriors(bool hosting, const std::vector<coop::FriendPlace>& friends, coop::Room room, uint32_t now,
         bool cellsRefused);

@@ -16,7 +16,20 @@ namespace game
     bool AttachFarCell(int x, int y, std::string& why);
     bool DetachFarCell(int x, int y, std::string& why);
     bool IsGridCell(int x, int y);
+    bool IsOutdoorCellLoaded(uint32_t world, float x, float y);   // attached, with everything in it
+    std::string GridState();   // for the lab: the middle cell of our loaded cells, how far they reach, and our own cell
     // for an outdoor cell of any world: our own attach, with that cell's physics world (far cells, second_world.cpp)
+    // While one lives, an object's script doesn't run its GameMode block. As the game attaches a cell it runs the scripts
+    // of what is in it, once: what they do on being loaded is for the friend there too, but a GameMode block takes our
+    // player to be there. Vulpes was moved "to the player" into the casino they were still in, once and for good, and
+    // his offer was lost (2026-12-23). These blocks run when our player comes.
+    struct PlayerElsewhere
+    {
+        PlayerElsewhere();
+        ~PlayerElsewhere();
+    private:
+        unsigned long m_before;
+    };
     bool AttachOutdoorCell(void* cell, int x, int y, void* physics, const char* who, std::string& why);
     void* OutdoorCell(void* world, int x, int y, bool create);
     bool IsGridCell(void* cell);

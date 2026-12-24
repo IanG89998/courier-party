@@ -69,6 +69,8 @@ namespace coop
         return lifeState == 1 || lifeState == 2;
     }
     constexpr float kTeleportDistance = 3000;
+    constexpr uint32_t kFallMs = 1000;    // falling this much in this time, and then somewhere else in the same place:
+    constexpr float kFallHeight = 400;    // out of the world, and put back by the game (no stairs go down so fast)
     constexpr float kSamePlaceDistance = 1500;
     constexpr uint32_t kTravelCooldownMs = 5000;
     constexpr size_t kMaxNpcs = net::kMaxNpcsPerMessage;
@@ -85,6 +87,7 @@ namespace coop
     constexpr size_t kMaxQueuedActivatorUses = 16;
     constexpr size_t kMaxQueuedAreaSteps = 64;
     constexpr size_t kMaxQueuedQuestCommands = 32;
+    constexpr size_t kMaxQueuedBoxAnswers = 16;
     constexpr size_t kMaxQueuedItemChanges = 64;
     constexpr size_t kMaxQueuedRefunds = 4096;
     constexpr size_t kMaxQueuedSpotAsks = 8;
@@ -189,6 +192,7 @@ namespace coop
         struct ItemDropFrom { uint8_t playerId; net::ItemDrop drop; };
         struct SpotAskFrom { uint8_t playerId; net::NpcSpotAsk ask; };
         struct ItemMoveFrom { uint8_t playerId; net::ItemMove move; };
+        struct BoxAnswerFrom { uint8_t playerId; net::BoxAnswer answer; };
         struct QuestCommandFrom { uint8_t playerId; net::QuestCommand command; };
         struct DoorUseFrom { uint8_t playerId; net::DoorState door; };
         struct DialogueLineFrom { uint8_t playerId; net::DialogueLine line; };
@@ -248,6 +252,7 @@ namespace coop
         static constexpr uint32_t kSoloTripMs = 60000;
         static constexpr uint32_t kGateTripMs = 120000;
         uint32_t m_soloTo = 0, m_soloAt = 0;
+        std::vector<std::pair<uint32_t, float>> m_heights;   // our player's in the last second: when, and how high
         struct Heading { net::HeadingTo to; uint32_t at; };
         std::map<uint8_t, Heading> m_headings;   // host: friends on their way through a door
         bool m_splitZones = false;
@@ -292,6 +297,7 @@ namespace coop
         std::map<uint32_t, net::ItemState> m_sentItems;
         uint32_t m_lastItemsSent = 0;
         bool m_itemsNew = false;
+        bool m_itemsUnseen = false;   // host: a save loaded and our items haven't been looked at since
         std::vector<ItemTakeFrom> m_itemTakes;
         std::vector<ItemDropFrom> m_itemDrops;
         std::vector<SpotAskFrom> m_spotAsks;
@@ -357,6 +363,7 @@ namespace coop
         std::vector<net::ActivatorUse> m_activatorUses;
         std::vector<std::pair<uint8_t, net::AreaStep>> m_areaSteps;
         std::vector<QuestCommandFrom> m_questCommands;
+        std::vector<BoxAnswerFrom> m_boxAnswers;
         std::vector<net::Progress> m_progress;
         std::vector<net::Reputation> m_reputations;
         std::vector<uint32_t> m_travelMarkers;
@@ -409,6 +416,7 @@ namespace coop
         using SpotAskFrom = SessionState::SpotAskFrom;
         using ItemMoveFrom = SessionState::ItemMoveFrom;
         using QuestCommandFrom = SessionState::QuestCommandFrom;
+        using BoxAnswerFrom = SessionState::BoxAnswerFrom;
         using DoorUseFrom = SessionState::DoorUseFrom;
         using DialogueLineFrom = SessionState::DialogueLineFrom;
         using GreetAskFrom = SessionState::GreetAskFrom;
@@ -558,9 +566,10 @@ namespace coop
         std::vector<net::NpcPose> TakeNpcPoses() { return std::move(m_npcPoses); }
         std::vector<net::ItemCount> TakeItemRefunds() { return std::move(m_refunds); }
         void SetWorldItems(const std::vector<net::ItemState>& items);
+        void ForgetItems();   // a save loads here: IDs made while playing mean other things after it
         std::vector<ItemTakeFrom> TakeItemTakes() { return std::move(m_itemTakes); }
         std::vector<ItemDropFrom> TakeItemDrops() { return std::move(m_itemDrops); }
-        void AskNpcSpots(const std::vector<uint32_t>& refs);
+        void AskNpcSpots(const std::vector<net::HeldNpc>& held);
         std::vector<net::NpcSpot> TakeNpcSpots() { return std::move(m_spotAnswers); }
         std::vector<SpotAskFrom> TakeNpcSpotAsks() { return std::move(m_spotAsks); }
         void AnswerNpcSpots(uint8_t playerId, const std::vector<net::NpcSpot>& spots, bool friendsPlaceRun);
@@ -590,6 +599,8 @@ namespace coop
         std::vector<std::pair<uint8_t, net::AreaStep>> TakeAreaSteps() { return std::move(m_areaSteps); }
         std::vector<net::ActivatorUse> TakeActivatorUses() { return std::move(m_activatorUses); }
         void SendQuestCommand(const net::QuestCommand& command);
+        void SendBoxAnswer(const net::BoxAnswer& answer);
+        std::vector<BoxAnswerFrom> TakeBoxAnswers() { return std::move(m_boxAnswers); }
         std::vector<QuestCommandFrom> TakeQuestCommands() { return std::move(m_questCommands); }
         void ShareProgress(int32_t xp, int32_t karma);
         void SetMyXp(int32_t xp) { m_myXp = xp < 0 ? 0 : xp > net::kMaxXp ? net::kMaxXp : xp; }
